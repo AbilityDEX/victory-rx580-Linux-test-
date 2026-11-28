@@ -719,48 +719,52 @@ float4 warp_ps(V v) : SV_Target {
     float2 mv_d = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0,  inv_fh)), 0).xy;
     float2 mv_u = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0, -inv_fh)), 0).xy;
 
+    // At silhouettes the foreground's motion: the neighbour that moves most.
+    float2 nb = mv;
+    float best = dot(mv, mv);
+    float2 cand_r = mv_r, cand_l = mv_l, cand_d = mv_d, cand_u = mv_u;
+    float s_r = dot(cand_r, cand_r); if (s_r > best * 1.3) { best = s_r; nb = cand_r; }
+    float s_l = dot(cand_l, cand_l); if (s_l > best * 1.3) { best = s_l; nb = cand_l; }
+    float s_d = dot(cand_d, cand_d); if (s_d > best * 1.3) { best = s_d; nb = cand_d; }
+    float s_u = dot(cand_u, cand_u); if (s_u > best * 1.3) { best = s_u; nb = cand_u; }
+    mv = lerp(mv, nb, 0.6);
+
     float2 uv_p = v.uv - mv * t;
     float2 uv_c = v.uv + mv * (1.0 - t);
     bool in_p = (uv_p.x >= 0.0 && uv_p.x <= 1.0 && uv_p.y >= 0.0 && uv_p.y <= 1.0);
     bool in_c = (uv_c.x >= 0.0 && uv_c.x <= 1.0 && uv_c.y >= 0.0 && uv_c.y <= 1.0);
 
+    // Soft weights instead of a per-pixel choice: a hard choice between the
+    // two warped frames broke silhouettes (feet, arms) into blocks.
     float mv_mag = length(mv);
     float tol = max(0.005, 0.25 * mv_mag);
     float2 mv_at_p = flow_tex.SampleLevel(lin, saturate(uv_p), 0).xy;
     float2 mv_at_c = flow_tex.SampleLevel(lin, saturate(uv_c), 0).xy;
-    bool ok_p = in_p && (length(mv_at_p - mv) <= tol);
-    bool ok_c = in_c && (length(mv_at_c - mv) <= tol);
+    float wp = (in_p ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 3.0 * tol, length(mv_at_p - mv)));
+    float wc = (in_c ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 3.0 * tol, length(mv_at_c - mv)));
 
     float spread = length(mv_r - mv_l) + length(mv_d - mv_u);
-    bool coherent = spread <= max(0.014, 0.45 * mv_mag);
+    float lim = max(0.014, 0.45 * mv_mag);
+    float coh = 1.0 - smoothstep(lim, 3.0 * lim, spread);
 
     float3 c0 = prev_tex.SampleLevel(lin, saturate(uv_p), 0).rgb;
     float3 c1 = curr_tex.SampleLevel(lin, saturate(uv_c), 0).rgb;
     float diff = dot(abs(c0 - c1), float3(0.299, 0.587, 0.114));
 
-    // High-confidence bidirectional match: blend warped prev & curr.
-    if (in_p && in_c && ok_p && ok_c && coherent && diff < 0.085) {
-        return float4(lerp(c0, c1, t), 1.0);
-    }
-    // Screen-edge or single-side occlusion: pick the valid warped side (no cross-fade).
-    if (!in_p && in_c) {
-        return float4(c1, 1.0);
-    }
-    if (in_p && !in_c) {
-        return float4(c0, 1.0);
-    }
-    if (ok_p && !ok_c) {
-        return float4(c0, 1.0);
-    }
-    if (!ok_p && ok_c) {
-        return float4(c1, 1.0);
-    }
-    // Failure fallback (high diff or flow disagreement): NEVER cross-fade.
-    // Sample from the temporally nearest real frame (warped if that side is consistent).
-    if (t < 0.5) {
-        return float4(ok_p ? c0 : prev_tex.SampleLevel(lin, v.uv, 0).rgb, 1.0);
-    }
-    return float4(ok_c ? c1 : curr_tex.SampleLevel(lin, v.uv, 0).rgb, 1.0);
+    // One side off the screen: the other alone.
+    float tp = (1.0 - t) * wp + 1e-4 * (in_p ? 1.0 : 0.0);
+    float tc = t * wc + 1e-4 * (in_c ? 1.0 : 0.0);
+    float3 both = (c0 * tp + c1 * tc) / max(tp + tc, 1e-5);
+
+    // Sides that disagree: the one with the larger weight, eased over.
+    float3 one = lerp(c0, c1, smoothstep(0.35, 0.65, tc / max(tp + tc, 1e-5)));
+    float3 warped = lerp(both, one, smoothstep(0.06, 0.16, diff));
+
+    // Where neither side is trusted: the nearest real frame, unwarped.
+    float3 near_real = t < 0.5 ? prev_tex.SampleLevel(lin, v.uv, 0).rgb : curr_tex.SampleLevel(lin, v.uv, 0).rgb;
+    float trust = max(max(wp, wc), coh * 0.5) * (mv_mag < 0.0005 ? 1.0 : saturate(coh + 0.35));
+    trust = saturate(trust * 1.4);
+    return float4(lerp(near_real, warped, trust), 1.0);
 }
 "#;
 
