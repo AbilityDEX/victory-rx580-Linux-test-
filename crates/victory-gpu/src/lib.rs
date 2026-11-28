@@ -142,3 +142,21 @@ pub use watch::{
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+
+/// Whether audio decoding (XMA + Opus APU) is enabled (`VICTORY_AUDIO=off|0`
+/// disables decoding and outputs silence without stalling the title).
+pub fn audio_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_AUDIO").map_or(true, |v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        });
+        if !on {
+            tracing::info!("VICTORY_AUDIO=off: XMA + Opus decoding skipped (silence fast path)");
+        }
+        on
+    })
+}
