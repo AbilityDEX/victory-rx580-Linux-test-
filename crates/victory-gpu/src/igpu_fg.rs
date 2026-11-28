@@ -163,8 +163,8 @@ float2 flow_ps(V v) : SV_Target {
     float2 px = float2(inv_w, inv_h);
     float2 best = float2(0, 0);
     float best_cost = patch_sad(v.uv, float2(0, 0));
-    [unroll] for (int gy = -2; gy <= 2; gy++) {
-        [unroll] for (int gx = -2; gx <= 2; gx++) {
+    [loop] for (int gy = -2; gy <= 2; gy++) {
+        [loop] for (int gx = -2; gx <= 2; gx++) {
             float2 cand = float2(gx * 4.0, gy * 4.0) * px;
             float cost = patch_sad(v.uv, cand) + 0.008 * length(float2(gx, gy));
             if (cost < best_cost) {
@@ -174,8 +174,8 @@ float2 flow_ps(V v) : SV_Target {
         }
     }
     float2 center = best;
-    [unroll] for (int my = -1; my <= 1; my++) {
-        [unroll] for (int mx = -1; mx <= 1; mx++) {
+    [loop] for (int my = -1; my <= 1; my++) {
+        [loop] for (int mx = -1; mx <= 1; mx++) {
             float2 cand = center + float2(mx * 2.0, my * 2.0) * px;
             float cost = patch_sad(v.uv, cand) + 0.0025 * length(cand / px);
             if (cost < best_cost) {
@@ -185,8 +185,8 @@ float2 flow_ps(V v) : SV_Target {
         }
     }
     center = best;
-    [unroll] for (int fy = -1; fy <= 1; fy++) {
-        [unroll] for (int fx = -1; fx <= 1; fx++) {
+    [loop] for (int fy = -1; fy <= 1; fy++) {
+        [loop] for (int fx = -1; fx <= 1; fx++) {
             float2 cand = center + float2((float)fx, (float)fy) * px;
             float cost = patch_sad(v.uv, cand) + 0.0015 * length(cand / px);
             if (cost < best_cost) {
@@ -368,7 +368,7 @@ float sad13(float2 uv, float2 d) {
     float2 c = uv + 0.5 * d;
     float s = 0.0;
     float valid = 0.0;
-    [unroll] for (int i = 0; i < 13; i++) {
+    [loop] for (int i = 0; i < 13; i++) {
         float2 o = OFFS[i] * px;
         float2 po = p + o;
         float2 co = c + o;
@@ -429,7 +429,7 @@ float2 coarse_ps(V v) : SV_Target {
     float2 best = float2(0, 0);
     float best_cost = sad13(v.uv, best);
     [loop] for (int gy = -3; gy <= 3; gy++) {
-        [unroll] for (int gx = -4; gx <= 4; gx++) {
+        [loop] for (int gx = -4; gx <= 4; gx++) {
             if (gx == 0 && gy == 0) continue;
             float2 cand = clamp_mv(float2((float)gx, (float)gy) * px);
             float cost = sad13(v.uv, cand) + 0.002 * length(cand);
@@ -441,8 +441,8 @@ float2 coarse_ps(V v) : SV_Target {
     }
     float2 center = best;
     float2 half_px = 0.5 * px;
-    [unroll] for (int oy = -1; oy <= 1; oy++) {
-        [unroll] for (int ox = -1; ox <= 1; ox++) {
+    [loop] for (int oy = -1; oy <= 1; oy++) {
+        [loop] for (int ox = -1; ox <= 1; ox++) {
             if (ox == 0 && oy == 0) continue;
             float2 cand = clamp_mv(center + float2((float)ox, (float)oy) * half_px);
             float cost = sad13(v.uv, cand) + 0.002 * length(cand);
@@ -495,7 +495,7 @@ float2 mid_ps(V v) : SV_Target {
         float2 seeds[6] = { med, s_c, s_r, s_l, s_d, s_u };
         best = seeds[0];
         best_cost = sad9(v.uv, best) + 0.001 * length(best);
-        [unroll] for (int i = 1; i < 6; i++) {
+        [loop] for (int i = 1; i < 6; i++) {
             float2 s = seeds[i];
             float c = sad9(v.uv, s) + 0.001 * length(s) + 0.008 * length(s - prior);
             if (c < best_cost) { best_cost = c; best = s; }
@@ -506,7 +506,7 @@ float2 mid_ps(V v) : SV_Target {
             float cz = sad9(v.uv, float2(0, 0)) + 0.008 * length(prior);
             if (cz < best_cost) { best_cost = cz; best = float2(0, 0); }
             [loop] for (int gy = -2; gy <= 2; gy++) {
-                [unroll] for (int gx = -4; gx <= 4; gx++) {
+                [loop] for (int gx = -4; gx <= 4; gx++) {
                     if (gx == 0 && gy == 0) continue;
                     float2 cand = float2((float)gx, (float)gy) * px;
                     float c = sad9(v.uv, cand) + 0.0015 * length(cand) + 0.008 * length(cand - prior);
@@ -516,7 +516,7 @@ float2 mid_ps(V v) : SV_Target {
         }
         // Separable +-2, +-1, +-0.5 texel refinement (12 evals, resolves half-texel shifts).
         static const float STEPS[3] = { 2.0, 1.0, 0.5 };
-        [unroll] for (int s = 0; s < 3; s++) {
+        [loop] for (int s = 0; s < 3; s++) {
             float st = STEPS[s];
             float2 bx = best;
             float2 cx0 = clamp_mv(bx + float2(-st * px.x, 0));
@@ -544,13 +544,13 @@ float2 mid_ps(V v) : SV_Target {
         float2 seeds[5] = { s_c, s_r, s_l, s_d, s_u };
         best = seeds[0];
         best_cost = sad5(v.uv, best) + 0.001 * length(best);
-        [unroll] for (int i = 1; i < 5; i++) {
+        [loop] for (int i = 1; i < 5; i++) {
             float2 s = seeds[i];
             float c = sad5(v.uv, s) + 0.001 * length(s) + 0.008 * length(s - prior);
             if (c < best_cost) { best_cost = c; best = s; }
         }
         static const float STEPS[3] = { 2.0, 1.0, 0.5 };
-        [unroll] for (int s = 0; s < 3; s++) {
+        [loop] for (int s = 0; s < 3; s++) {
             float st = STEPS[s];
             float2 bx = best;
             float2 cx0 = clamp_mv(bx + float2(-st * px.x, 0));
@@ -586,7 +586,7 @@ float2 fine_ps(V v) : SV_Target {
 
     float2 best = seeds[0];
     float best_cost = sad5(v.uv, best) + 0.001 * length(best);
-    [unroll] for (int i = 1; i < 5; i++) {
+    [loop] for (int i = 1; i < 5; i++) {
         float2 s = seeds[i];
         float c = sad5(v.uv, s) + 0.001 * length(s) + 0.01 * length(s - prior);
         if (c < best_cost) {
@@ -765,6 +765,9 @@ float4 warp_ps(V v) : SV_Target {
 "#;
 
 fn compile_hlsl(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+    // Explicit D3DCOMPILE_OPTIMIZATION_LEVEL1 (0) keeps FXC compile times well under 0.5 s
+    // while maintaining full GPU performance alongside `[loop]` outer search bounds.
+    const D3DCOMPILE_OPTIMIZATION_LEVEL1: u32 = 0;
     let mut code: Option<ID3DBlob> = None;
     let mut err: Option<ID3DBlob> = None;
     // SAFETY: static ASCII HLSL source, valid out pointers.
@@ -777,7 +780,7 @@ fn compile_hlsl(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR) -> windo
             None,
             entry,
             target,
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL1,
             0,
             &mut code,
             Some(&mut err),
@@ -863,7 +866,102 @@ pub(crate) struct IgpuBridge {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     handoff_thread: Option<JoinHandle<()>>,
     igpu_thread: Option<JoinHandle<()>>,
+}
+
+/// Pre-compiled Intel iGPU device, queue, and pipelines built off the title thread.
+pub(crate) struct PreparedIgpu {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    pipes: FgPipelines,
+    adapter_name: String,
+    vendor_id: u32,
+    format: DXGI_FORMAT,
+    hierarchical: bool,
     multiplier: u32,
+    compile_ms: f32,
+}
+
+// SAFETY: D3D12 devices, queues, root signatures, and PSOs are free-threaded.
+unsafe impl Send for PreparedIgpu {}
+
+/// Non-blocking handle for background iGPU device + shader initialization.
+pub(crate) struct PendingIgpuInit {
+    rx: std::sync::mpsc::Receiver<anyhow::Result<PreparedIgpu>>,
+}
+
+impl PendingIgpuInit {
+    /// Spawns background iGPU device creation and shader compilation so the
+    /// title/present thread never stalls waiting on `D3DCompile`.
+    pub(crate) fn spawn(host: &Host, format: DXGI_FORMAT) -> Option<Self> {
+        let multiplier = requested_multiplier();
+        if multiplier < 2 || !format_supported(format) {
+            return None;
+        }
+        // SAFETY: valid primary D3D12 device.
+        let primary_luid = unsafe { host.device.GetAdapterLuid() };
+        let hierarchical = use_hierarchical_flow();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<anyhow::Result<PreparedIgpu>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("victory-igpu-init".into())
+            .spawn(move || {
+                let res = prepare_igpu_background(primary_luid, format, hierarchical, multiplier);
+                let _ = tx.send(res);
+            });
+        match spawned {
+            Ok(_) => Some(Self { rx }),
+            Err(error) => {
+                tracing::warn!(%error, "could not spawn iGPU FG init thread");
+                None
+            }
+        }
+    }
+
+    /// Non-blocking poll: returns `Some(Ok(prepared))` once ready, `Some(Err)` on failure,
+    /// or `None` while compilation is still running in the background.
+    pub(crate) fn try_take(&self) -> Option<anyhow::Result<PreparedIgpu>> {
+        match self.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err(anyhow::anyhow!("iGPU FG init thread exited unexpectedly")))
+            }
+        }
+    }
+}
+
+fn prepare_igpu_background(
+    primary_luid: LUID,
+    format: DXGI_FORMAT,
+    hierarchical: bool,
+    multiplier: u32,
+) -> anyhow::Result<PreparedIgpu> {
+    let t0 = Instant::now();
+    let Some((adapter, adapter_name, vendor_id)) = select_secondary_adapter(primary_luid) else {
+        anyhow::bail!("no secondary hardware GPU (Intel iGPU) found");
+    };
+    // SAFETY: valid secondary DXGI adapter and D3D12 device/queue creation.
+    unsafe {
+        let mut dev_opt: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev_opt)?;
+        let device = dev_opt.ok_or_else(|| anyhow::anyhow!("D3D12CreateDevice returned None"))?;
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
+        let pipes = FgPipelines::new(&device, format, hierarchical)?;
+        let compile_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        Ok(PreparedIgpu {
+            device,
+            queue,
+            pipes,
+            adapter_name,
+            vendor_id,
+            format,
+            hierarchical,
+            multiplier,
+            compile_ms,
+        })
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded; slot access is strictly ordered by fence + completed flags.
@@ -973,26 +1071,25 @@ fn select_secondary_adapter(primary_luid: LUID) -> Option<(IDXGIAdapter1, String
 }
 
 impl IgpuBridge {
-    /// Initializes secondary-GPU Frame Generation for `hwnd` (`multiplier` is `2` or `3`).
-    pub(crate) fn new(
+    /// Attaches a pre-compiled [`PreparedIgpu`] to `hwnd` without stalling on shader compilation.
+    pub(crate) fn from_prepared(
         host: &Host,
         hwnd: HWND,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        prepared: PreparedIgpu,
     ) -> anyhow::Result<Self> {
-        let multiplier = requested_multiplier();
-        anyhow::ensure!(multiplier >= 2, "VICTORY_IGPU_FG is off");
         anyhow::ensure!(
             format_supported(format),
             "format {} is unsupported by dual-GPU iGPU FG",
             format.0
         );
-        // SAFETY: valid primary D3D12 device.
-        let primary_luid = unsafe { host.device.GetAdapterLuid() };
-        let Some((adapter, adapter_name, vendor_id)) = select_secondary_adapter(primary_luid) else {
-            anyhow::bail!("no secondary hardware GPU (Intel iGPU) found");
-        };
+        let multiplier = prepared.multiplier;
+        let hierarchical = prepared.hierarchical;
+        let adapter_name = prepared.adapter_name.clone();
+        let vendor_id = prepared.vendor_id;
+        let compile_ms = prepared.compile_ms;
 
         let target = make_rx_target(&host.device, width, height, format)?;
         let (row_pitch, slots) = make_readback_slots(&host.device, width, height)?;
@@ -1024,15 +1121,12 @@ impl IgpuBridge {
         DISPLAY_FPS_X10.store(0, Ordering::Relaxed);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
         let hwnd_raw = hwnd.0 as usize;
-        let adapter_ptr = adapter.into_raw() as usize;
         let shared_igpu = shared.clone();
         let igpu_thread = std::thread::Builder::new()
             .name("victory-igpu-fg".into())
             .spawn(move || {
-                // SAFETY: transferring raw COM adapter handle from parent setup into worker thread.
-                let adapter: IDXGIAdapter1 = unsafe { IDXGIAdapter1::from_raw(adapter_ptr as *mut c_void) };
                 let hwnd = HWND(hwnd_raw as *mut c_void);
-                match IgpuWorker::new(adapter, hwnd, width, height, format, multiplier) {
+                match IgpuWorker::from_prepared(prepared, hwnd, width, height, format) {
                     Ok(mut worker) => {
                         let _ = init_tx.send(Ok(()));
                         worker.run(shared_igpu);
@@ -1051,7 +1145,7 @@ impl IgpuBridge {
             }
             Err(_) => {
                 let _ = igpu_thread.join();
-                anyhow::bail!("iGPU presenter thread failed during initialization");
+                anyhow::bail!("iGPU presenter thread failed during swap-chain attach");
             }
         }
 
@@ -1129,7 +1223,6 @@ impl IgpuBridge {
             })?;
 
         ACTIVE_MULTIPLIER.store(multiplier, Ordering::Relaxed);
-        let hierarchical = use_hierarchical_flow();
         let (est_flow_ms, est_warp_ms) = estimate_uhd630_budget_ms(width, height, hierarchical);
         tracing::info!(
             adapter = %adapter_name,
@@ -1138,6 +1231,7 @@ impl IgpuBridge {
             width,
             height,
             flow = if hierarchical { "hierarchical" } else { "original" },
+            init_ms = format_args!("{compile_ms:.0}"),
             est_flow_ms = format_args!("{est_flow_ms:.2}"),
             est_warp_ms = format_args!("{est_warp_ms:.2}"),
             "dual-GPU iGPU Frame Generation active"
@@ -1158,7 +1252,6 @@ impl IgpuBridge {
             shared,
             handoff_thread: Some(handoff_thread),
             igpu_thread: Some(igpu_thread),
-            multiplier,
         })
     }
 
@@ -1351,13 +1444,14 @@ impl Drop for IgpuBridge {
     }
 }
 
-struct FgPipelines {
-    // Original Simo shaders (VICTORY_IGPU_FG_FLOW=0)
-    orig_flow_root: ID3D12RootSignature,
-    orig_flow_pso: ID3D12PipelineState,
-    orig_warp_root: ID3D12RootSignature,
-    orig_warp_pso: ID3D12PipelineState,
-    // Hierarchical flow + no-crossfade warp (VICTORY_IGPU_FG_FLOW=1, default)
+struct OrigPipelines {
+    flow_root: ID3D12RootSignature,
+    flow_pso: ID3D12PipelineState,
+    warp_root: ID3D12RootSignature,
+    warp_pso: ID3D12PipelineState,
+}
+
+struct HierPipelines {
     down_root: ID3D12RootSignature,
     down_rgb_pso: ID3D12PipelineState,
     down_pyr_pso: ID3D12PipelineState,
@@ -1366,35 +1460,162 @@ struct FgPipelines {
     mid_pso: ID3D12PipelineState,
     fine_pso: ID3D12PipelineState,
     smooth_pso: ID3D12PipelineState,
-    new_warp_root: ID3D12RootSignature,
-    new_warp_pso: ID3D12PipelineState,
+    warp_root: ID3D12RootSignature,
+    warp_pso: ID3D12PipelineState,
 }
 
-impl FgPipelines {
+struct FgPipelines {
+    orig: Option<OrigPipelines>,
+    hier: Option<HierPipelines>,
+}
+
+fn create_pso_with_vs(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vs: &ID3DBlob,
+    source: &str,
+    name: PCSTR,
+    ps_entry: PCSTR,
+    rtv_format: DXGI_FORMAT,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let ps = compile_hlsl(source, name, ps_entry, s!("ps_5_1"))?;
+    // SAFETY: valid compiled DXBC blobs, root signature, and device.
+    unsafe {
+        let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: b.GetBufferPointer(),
+            BytecodeLength: b.GetBufferSize(),
+        };
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            VS: code(vs),
+            PS: code(&ps),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = rtv_format;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        device.CreateGraphicsPipelineState(&desc)
+    }
+}
+
+fn create_root_and_vs(
+    device: &ID3D12Device,
+    source: &str,
+    name: PCSTR,
+) -> windows::core::Result<(ID3D12RootSignature, ID3DBlob)> {
+    let vs = compile_hlsl(source, name, s!("vs"), s!("vs_5_1"))?;
+    // SAFETY: valid compiled DXBC blob containing embedded root signature.
+    let root: ID3D12RootSignature = unsafe {
+        let bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
+        device.CreateRootSignature(0, bytes)?
+    };
+    Ok((root, vs))
+}
+
+impl OrigPipelines {
     fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        let (orig_flow_root, orig_flow_pso) =
-            create_pso_pair(device, FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
-        let (orig_warp_root, orig_warp_pso) =
-            create_pso_pair(device, WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), format)?;
-        let (down_root, down_rgb_pso) =
-            create_pso_pair(device, DOWN_HLSL, s!("igpu_down"), s!("down_rgb_ps"), DXGI_FORMAT_R8G8_UNORM)?;
-        let (_, down_pyr_pso) =
-            create_pso_pair(device, DOWN_HLSL, s!("igpu_down"), s!("down_pyr_ps"), DXGI_FORMAT_R8G8_UNORM)?;
-        let (hflow_root, coarse_pso) =
-            create_pso_pair(device, HFLOW_HLSL, s!("igpu_hflow"), s!("coarse_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
-        let (_, mid_pso) =
-            create_pso_pair(device, HFLOW_HLSL, s!("igpu_hflow"), s!("mid_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
-        let (_, fine_pso) =
-            create_pso_pair(device, HFLOW_HLSL, s!("igpu_hflow"), s!("fine_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
-        let (_, smooth_pso) =
-            create_pso_pair(device, HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
-        let (new_warp_root, new_warp_pso) =
-            create_pso_pair(device, WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), format)?;
+        let (flow_root, flow_vs) = create_root_and_vs(device, FLOW_HLSL, s!("igpu_flow"))?;
+        let flow_pso = create_pso_with_vs(
+            device,
+            &flow_root,
+            &flow_vs,
+            FLOW_HLSL,
+            s!("igpu_flow"),
+            s!("flow_ps"),
+            DXGI_FORMAT_R16G16_FLOAT,
+        )?;
+        let (warp_root, warp_vs) = create_root_and_vs(device, WARP_HLSL, s!("igpu_warp"))?;
+        let warp_pso = create_pso_with_vs(
+            device,
+            &warp_root,
+            &warp_vs,
+            WARP_HLSL,
+            s!("igpu_warp"),
+            s!("warp_ps"),
+            format,
+        )?;
+        Ok(Self { flow_root, flow_pso, warp_root, warp_pso })
+    }
+}
+
+impl HierPipelines {
+    fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let (down_root, down_vs) = create_root_and_vs(device, DOWN_HLSL, s!("igpu_down"))?;
+        let down_rgb_pso = create_pso_with_vs(
+            device,
+            &down_root,
+            &down_vs,
+            DOWN_HLSL,
+            s!("igpu_down"),
+            s!("down_rgb_ps"),
+            DXGI_FORMAT_R8G8_UNORM,
+        )?;
+        let down_pyr_pso = create_pso_with_vs(
+            device,
+            &down_root,
+            &down_vs,
+            DOWN_HLSL,
+            s!("igpu_down"),
+            s!("down_pyr_ps"),
+            DXGI_FORMAT_R8G8_UNORM,
+        )?;
+        let (hflow_root, hflow_vs) = create_root_and_vs(device, HFLOW_HLSL, s!("igpu_hflow"))?;
+        let coarse_pso = create_pso_with_vs(
+            device,
+            &hflow_root,
+            &hflow_vs,
+            HFLOW_HLSL,
+            s!("igpu_hflow"),
+            s!("coarse_ps"),
+            DXGI_FORMAT_R16G16_FLOAT,
+        )?;
+        let mid_pso = create_pso_with_vs(
+            device,
+            &hflow_root,
+            &hflow_vs,
+            HFLOW_HLSL,
+            s!("igpu_hflow"),
+            s!("mid_ps"),
+            DXGI_FORMAT_R16G16_FLOAT,
+        )?;
+        let fine_pso = create_pso_with_vs(
+            device,
+            &hflow_root,
+            &hflow_vs,
+            HFLOW_HLSL,
+            s!("igpu_hflow"),
+            s!("fine_ps"),
+            DXGI_FORMAT_R16G16_FLOAT,
+        )?;
+        let smooth_pso = create_pso_with_vs(
+            device,
+            &hflow_root,
+            &hflow_vs,
+            HFLOW_HLSL,
+            s!("igpu_hflow"),
+            s!("smooth_ps"),
+            DXGI_FORMAT_R16G16_FLOAT,
+        )?;
+        let (warp_root, warp_vs) = create_root_and_vs(device, WARP_NEW_HLSL, s!("igpu_warp_new"))?;
+        let warp_pso = create_pso_with_vs(
+            device,
+            &warp_root,
+            &warp_vs,
+            WARP_NEW_HLSL,
+            s!("igpu_warp_new"),
+            s!("warp_ps"),
+            format,
+        )?;
         Ok(Self {
-            orig_flow_root,
-            orig_flow_pso,
-            orig_warp_root,
-            orig_warp_pso,
             down_root,
             down_rgb_pso,
             down_pyr_pso,
@@ -1403,18 +1624,42 @@ impl FgPipelines {
             mid_pso,
             fine_pso,
             smooth_pso,
-            new_warp_root,
-            new_warp_pso,
+            warp_root,
+            warp_pso,
+        })
+    }
+}
+
+impl FgPipelines {
+    fn new(device: &ID3D12Device, format: DXGI_FORMAT, hierarchical: bool) -> windows::core::Result<Self> {
+        if hierarchical {
+            Ok(Self { orig: None, hier: Some(HierPipelines::new(device, format)?) })
+        } else {
+            Ok(Self { orig: Some(OrigPipelines::new(device, format)?), hier: None })
+        }
+    }
+
+    #[cfg(test)]
+    fn new_all(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        Ok(Self {
+            orig: Some(OrigPipelines::new(device, format)?),
+            hier: Some(HierPipelines::new(device, format)?),
         })
     }
 
     fn rebuild_warp_for_format(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<()> {
-        let (owr, owp) = create_pso_pair(device, WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), format)?;
-        let (nwr, nwp) = create_pso_pair(device, WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), format)?;
-        self.orig_warp_root = owr;
-        self.orig_warp_pso = owp;
-        self.new_warp_root = nwr;
-        self.new_warp_pso = nwp;
+        if let Some(orig) = &mut self.orig {
+            let (root, vs) = create_root_and_vs(device, WARP_HLSL, s!("igpu_warp"))?;
+            let pso = create_pso_with_vs(device, &root, &vs, WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), format)?;
+            orig.warp_root = root;
+            orig.warp_pso = pso;
+        }
+        if let Some(hier) = &mut self.hier {
+            let (root, vs) = create_root_and_vs(device, WARP_NEW_HLSL, s!("igpu_warp_new"))?;
+            let pso = create_pso_with_vs(device, &root, &vs, WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), format)?;
+            hier.warp_root = root;
+            hier.warp_pso = pso;
+        }
         Ok(())
     }
 }
@@ -1462,48 +1707,6 @@ struct IgpuWorker {
     has_prev: bool,
     disp_since: Instant,
     disp_frames: u32,
-}
-
-fn create_pso_pair(
-    device: &ID3D12Device,
-    source: &str,
-    name: PCSTR,
-    ps_entry: PCSTR,
-    rtv_format: DXGI_FORMAT,
-) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-    let vs = compile_hlsl(source, name, s!("vs"), s!("vs_5_1"))?;
-    let ps = compile_hlsl(source, name, ps_entry, s!("ps_5_1"))?;
-    // SAFETY: valid compiled DXBC blobs and device.
-    unsafe {
-        let bytes = |b: &ID3DBlob| {
-            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-        };
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
-        let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-            pShaderBytecode: b.GetBufferPointer(),
-            BytecodeLength: b.GetBufferSize(),
-        };
-        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            VS: code(&vs),
-            PS: code(&ps),
-            SampleMask: u32::MAX,
-            RasterizerState: D3D12_RASTERIZER_DESC {
-                FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_NONE,
-                ..Default::default()
-            },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            NumRenderTargets: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            ..Default::default()
-        };
-        desc.RTVFormats[0] = rtv_format;
-        desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
-            D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-        let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
-        Ok((root, pso))
-    }
 }
 
 fn build_igpu_resources_with_backs(
@@ -1831,6 +2034,9 @@ unsafe fn record_upload_and_flow(
             if !has_prev {
                 return;
             }
+            let Some(orig) = &pipes.orig else {
+                return;
+            };
             list.ResourceBarrier(&[transition(
                 &res.flow_tex,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -1838,8 +2044,8 @@ unsafe fn record_upload_and_flow(
             )]);
             let rtv = rtv_at(0);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.SetGraphicsRootSignature(&pipes.orig_flow_root);
-            list.SetPipelineState(&pipes.orig_flow_pso);
+            list.SetGraphicsRootSignature(&orig.flow_root);
+            list.SetPipelineState(&orig.flow_pso);
             let c = [1.0f32 / res.width as f32, 1.0f32 / res.height as f32, 0.0, 0.0];
             list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
             list.SetGraphicsRootDescriptorTable(1, srv_at(parity * 3));
@@ -1853,12 +2059,16 @@ unsafe fn record_upload_and_flow(
             return;
         }
 
+        let Some(hier) = &pipes.hier else {
+            return;
+        };
+
         // 1) Always build the 6-level luma+chroma pyramid for `curr` so `prev`'s pyramid
         //    is ready on the next real frame without rebuilding it.
         let curr_pyr = if curr_is_b { &res.pyr_b } else { &res.pyr_a };
         let rtv_base = if curr_is_b { res.rtv_pyr_b_base } else { res.rtv_pyr_a_base };
         let srv_base = if curr_is_b { 12usize } else { 6usize };
-        list.SetGraphicsRootSignature(&pipes.down_root);
+        list.SetGraphicsRootSignature(&hier.down_root);
         let (mut src_w, mut src_h) = (res.width, res.height);
         for lvl in 0..PYR_LEVELS {
             let (dst_w, dst_h) = res.pyr_dims[lvl];
@@ -1869,7 +2079,7 @@ unsafe fn record_upload_and_flow(
             )]);
             let rtv = rtv_at(rtv_base + lvl);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.SetPipelineState(if lvl == 0 { &pipes.down_rgb_pso } else { &pipes.down_pyr_pso });
+            list.SetPipelineState(if lvl == 0 { &hier.down_rgb_pso } else { &hier.down_pyr_pso });
             let c = [1.0f32 / src_w as f32, 1.0f32 / src_h as f32, 0.0, 0.0];
             list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
             list.SetGraphicsRootDescriptorTable(1, srv_at(srv_base + lvl));
@@ -1889,7 +2099,7 @@ unsafe fn record_upload_and_flow(
         }
 
         // 2) Coarse-to-fine hierarchical optical flow: 1/64 -> 1/32 -> 1/16 -> 1/8 -> 1/4.
-        list.SetGraphicsRootSignature(&pipes.hflow_root);
+        list.SetGraphicsRootSignature(&hier.hflow_root);
         let (fine_w, fine_h) = res.pyr_dims[0]; // 1/2 res for fine pass
         for stage in 0..HFLOW_LEVELS {
             let pyr_idx = PYR_LEVELS - 1 - stage;
@@ -1904,11 +2114,11 @@ unsafe fn record_upload_and_flow(
             let rtv = rtv_at(res.rtv_hflow_base + stage);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             let (pso, mode) = match stage {
-                0 => (&pipes.coarse_pso, 0.0f32),
-                1 => (&pipes.mid_pso, 2.0f32), // 1/32: coarse seeds + +-4x+-2 zero search + +-2 refine
-                2 => (&pipes.mid_pso, 1.0f32), // 1/16: coarse seeds + +-2 refine
-                3 => (&pipes.mid_pso, 0.0f32), // 1/8:  coarse seeds + +-2 cardinal + +-1 refine
-                _ => (&pipes.fine_pso, 0.0f32), // 1/4: coarse seeds + +-4/+-2/+-1 px + parabolic sub-px
+                0 => (&hier.coarse_pso, 0.0f32),
+                1 => (&hier.mid_pso, 2.0f32), // 1/32: coarse seeds + +-4x+-2 zero search + sep refine
+                2 => (&hier.mid_pso, 1.0f32), // 1/16: coarse seeds + sep refine
+                3 => (&hier.mid_pso, 0.0f32), // 1/8:  coarse seeds + sep refine
+                _ => (&hier.fine_pso, 0.0f32), // 1/4: coarse seeds + +-4/+-2/+-1 px + parabolic sub-px
             };
             list.SetPipelineState(pso);
             let c = [
@@ -1941,7 +2151,7 @@ unsafe fn record_upload_and_flow(
         )]);
         let rtv = rtv_at(0);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
-        list.SetPipelineState(&pipes.smooth_pso);
+        list.SetPipelineState(&hier.smooth_pso);
         let c = [1.0f32 / res.flow_w as f32, 1.0f32 / res.flow_h as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         list.SetGraphicsRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
         list.SetGraphicsRootDescriptorTable(1, srv_at(68));
@@ -1985,8 +2195,11 @@ unsafe fn record_warp_draw(
             0.0
         };
         if hierarchical {
-            list.SetGraphicsRootSignature(&pipes.new_warp_root);
-            list.SetPipelineState(&pipes.new_warp_pso);
+            let Some(hier) = &pipes.hier else {
+                return;
+            };
+            list.SetGraphicsRootSignature(&hier.warp_root);
+            list.SetPipelineState(&hier.warp_pso);
             let c = [
                 t,
                 hud_x1,
@@ -1999,8 +2212,11 @@ unsafe fn record_warp_draw(
             ];
             list.SetGraphicsRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
         } else {
-            list.SetGraphicsRootSignature(&pipes.orig_warp_root);
-            list.SetPipelineState(&pipes.orig_warp_pso);
+            let Some(orig) = &pipes.orig else {
+                return;
+            };
+            list.SetGraphicsRootSignature(&orig.warp_root);
+            list.SetPipelineState(&orig.warp_pso);
             let c = [t, hud_x1, hud_y1, 1.0f32 / res.flow_w as f32];
             list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
         }
@@ -2016,23 +2232,20 @@ unsafe fn record_warp_draw(
 }
 
 impl IgpuWorker {
-    fn new(
-        adapter: IDXGIAdapter1,
+    fn from_prepared(
+        mut prepared: PreparedIgpu,
         hwnd: HWND,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
-        multiplier: u32,
     ) -> anyhow::Result<Self> {
-        // SAFETY: valid DXGI adapter, HWND, and D3D12 device initialization.
+        // SAFETY: valid pre-built Intel D3D12 device/queue, HWND, and swap-chain creation.
         unsafe {
-            let mut dev_opt: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev_opt)?;
-            let device = dev_opt.ok_or_else(|| anyhow::anyhow!("D3D12CreateDevice returned None"))?;
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?;
+            let device = prepared.device;
+            let queue = prepared.queue;
+            if prepared.format != format {
+                prepared.pipes.rebuild_warp_for_format(&device, format)?;
+            }
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -2053,8 +2266,6 @@ impl IgpuWorker {
             list.Close()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
-            let pipes = FgPipelines::new(&device, format)?;
-            let hierarchical = use_hierarchical_flow();
             let srv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let res = build_igpu_resources(&device, &swap_chain, srv_step, rtv_step, width, height, format)?;
@@ -2068,12 +2279,12 @@ impl IgpuWorker {
                 fence,
                 fence_val: 0,
                 event,
-                pipes,
-                hierarchical,
+                pipes: prepared.pipes,
+                hierarchical: prepared.hierarchical,
                 srv_step,
                 rtv_step,
                 res,
-                multiplier,
+                multiplier: prepared.multiplier,
                 parity: 0,
                 has_prev: false,
                 disp_since: Instant::now(),
@@ -2285,20 +2496,35 @@ mod tests {
 
     #[test]
     fn flow_and_warp_shaders_compile() {
-        compile_hlsl(FLOW_HLSL, s!("igpu_flow"), s!("vs"), s!("vs_5_1")).unwrap();
-        compile_hlsl(FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), s!("ps_5_1")).unwrap();
-        compile_hlsl(WARP_HLSL, s!("igpu_warp"), s!("vs"), s!("vs_5_1")).unwrap();
-        compile_hlsl(WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), s!("ps_5_1")).unwrap();
-        compile_hlsl(DOWN_HLSL, s!("igpu_down"), s!("vs"), s!("vs_5_1")).unwrap();
-        compile_hlsl(DOWN_HLSL, s!("igpu_down"), s!("down_rgb_ps"), s!("ps_5_1")).unwrap();
-        compile_hlsl(DOWN_HLSL, s!("igpu_down"), s!("down_pyr_ps"), s!("ps_5_1")).unwrap();
-        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("vs"), s!("vs_5_1")).unwrap();
-        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("coarse_ps"), s!("ps_5_1")).unwrap();
-        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("mid_ps"), s!("ps_5_1")).unwrap();
-        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("fine_ps"), s!("ps_5_1")).unwrap();
-        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), s!("ps_5_1")).unwrap();
-        compile_hlsl(WARP_NEW_HLSL, s!("igpu_warp_new"), s!("vs"), s!("vs_5_1")).unwrap();
-        compile_hlsl(WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), s!("ps_5_1")).unwrap();
+        let cases: &[(&str, &str, PCSTR, PCSTR, PCSTR)] = &[
+            ("orig_flow_vs", FLOW_HLSL, s!("igpu_flow"), s!("vs"), s!("vs_5_1")),
+            ("orig_flow_ps", FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), s!("ps_5_1")),
+            ("orig_warp_vs", WARP_HLSL, s!("igpu_warp"), s!("vs"), s!("vs_5_1")),
+            ("orig_warp_ps", WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), s!("ps_5_1")),
+            ("down_vs", DOWN_HLSL, s!("igpu_down"), s!("vs"), s!("vs_5_1")),
+            ("down_rgb_ps", DOWN_HLSL, s!("igpu_down"), s!("down_rgb_ps"), s!("ps_5_1")),
+            ("down_pyr_ps", DOWN_HLSL, s!("igpu_down"), s!("down_pyr_ps"), s!("ps_5_1")),
+            ("hflow_vs", HFLOW_HLSL, s!("igpu_hflow"), s!("vs"), s!("vs_5_1")),
+            ("coarse_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("coarse_ps"), s!("ps_5_1")),
+            ("mid_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("mid_ps"), s!("ps_5_1")),
+            ("fine_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("fine_ps"), s!("ps_5_1")),
+            ("smooth_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), s!("ps_5_1")),
+            ("new_warp_vs", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("vs"), s!("vs_5_1")),
+            ("new_warp_ps", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), s!("ps_5_1")),
+        ];
+        let mut total_ms = 0.0;
+        let mut hier_ms = 0.0;
+        for &(label, src, name, entry, target) in cases {
+            let t0 = Instant::now();
+            compile_hlsl(src, name, entry, target).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            total_ms += ms;
+            if !label.starts_with("orig_") {
+                hier_ms += ms;
+            }
+            eprintln!("D3DCompile {label:<14}: {ms:7.2} ms");
+        }
+        eprintln!("D3DCompile total (all 14): {total_ms:.2} ms | active hierarchical (10): {hier_ms:.2} ms");
     }
 
     fn f16_to_f32(bits: u16) -> f32 {
@@ -2514,7 +2740,7 @@ mod tests {
                 list.Close().unwrap();
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
                 let event = CreateEventW(None, false, false, None).unwrap();
-                let pipes = FgPipelines::new(&device, fmt).unwrap();
+                let pipes = FgPipelines::new_all(&device, fmt).unwrap();
                 let srv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
                 let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
 

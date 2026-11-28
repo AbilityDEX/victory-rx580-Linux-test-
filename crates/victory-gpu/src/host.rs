@@ -9457,10 +9457,14 @@ const BUFFERS: u32 = 2;
 enum PresentOutput {
     Direct(IDXGISwapChain3),
     IgpuFg(crate::igpu_fg::IgpuBridge),
+    /// Transient placeholder while dropping `Direct` to release `hwnd` before attaching `IgpuFg`.
+    Detached,
 }
 
 struct Presenter {
     output: PresentOutput,
+    /// Non-blocking background Intel iGPU device + shader compilation (`VICTORY_IGPU_FG=2|3`).
+    pending_igpu: Option<crate::igpu_fg::PendingIgpuInit>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -9942,6 +9946,50 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        if let Some(pending) = p.pending_igpu.as_ref()
+            && let Some(ready) = pending.try_take()
+        {
+            p.pending_igpu = None;
+            match ready {
+                Ok(prepared) => {
+                    // Drain in-flight primary-GPU presents and clear cached copy lists so
+                    // `Direct`'s swap chain releases `hwnd` cleanly before iGPU attaches.
+                    settle_now(WHY_SYNC);
+                    p.ahead.clear();
+                    p.copy.reset();
+                    p.copy.close();
+                    p.output = PresentOutput::Detached;
+                    match crate::igpu_fg::IgpuBridge::from_prepared(self, p.hwnd, width, height, format, prepared) {
+                        Ok(bridge) => {
+                            p.output = PresentOutput::IgpuFg(bridge);
+                            if p.format != format {
+                                p.composer = None;
+                            }
+                            (p.width, p.height, p.format) = (width, height, format);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "dual-GPU iGPU Frame Generation attach failed; keeping primary GPU");
+                            match self.create_direct_swap_chain(p.hwnd, width, height, format) {
+                                Ok(sc) => {
+                                    p.output = PresentOutput::Direct(sc);
+                                    (p.width, p.height, p.format) = (width, height, format);
+                                }
+                                Err(sc_err) => {
+                                    tracing::warn!(%sc_err, "could not restore primary swap chain");
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "dual-GPU iGPU Frame Generation unavailable; presenting on primary GPU");
+                }
+            }
+        }
+        if matches!(p.output, PresentOutput::Detached) {
+            return None;
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -9961,6 +10009,7 @@ impl Host {
                         .map_err(|e| format!("{e}"))
                 },
                 PresentOutput::IgpuFg(fg) => fg.resize(self, width, height, format).map_err(|e| format!("{e}")),
+                PresentOutput::Detached => Err("swap chain detached".to_owned()),
             };
             match resized {
                 Ok(()) => {
@@ -10005,6 +10054,7 @@ impl Host {
                     b
                 }
                 PresentOutput::IgpuFg(fg) => fg.target.clone(),
+                PresentOutput::Detached => return None,
             };
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -10175,6 +10225,7 @@ impl Host {
                     }
                     slot
                 }
+                PresentOutput::Detached => None,
             };
             copy.close();
             let flown = match slot {
@@ -10210,6 +10261,7 @@ impl Host {
                     fg.pace_frame();
                     windows::Win32::Foundation::S_OK
                 }
+                PresentOutput::Detached => windows::Win32::Foundation::S_OK,
             };
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
@@ -10225,6 +10277,35 @@ impl Host {
         }
     }
 
+    fn create_direct_swap_chain(
+        &self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<IDXGISwapChain3> {
+        // SAFETY: plain DXGI swap-chain creation for our window on the primary queue.
+        unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: BUFFERS,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            factory
+                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                .cast::<IDXGISwapChain3>()
+        }
+    }
+
     fn presenter(
         &self,
         width: u32,
@@ -10236,58 +10317,27 @@ impl Host {
             None => window(width, height)?,
         };
         self.log_video_memory("right before the swap chain is made");
-        let igpu = if crate::igpu_fg::requested_multiplier() >= 2 {
-            match crate::igpu_fg::IgpuBridge::new(self, hwnd, width, height, format) {
-                Ok(bridge) => Some(bridge),
-                Err(error) => {
-                    tracing::warn!(%error, "dual-GPU iGPU Frame Generation unavailable; presenting on primary GPU");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        // SAFETY: plain object creation for our window.
-        unsafe {
-            let output = if let Some(bridge) = igpu {
-                PresentOutput::IgpuFg(bridge)
-            } else {
-                let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-                let desc = DXGI_SWAP_CHAIN_DESC1 {
-                    Width: width,
-                    Height: height,
-                    Format: format,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: BUFFERS,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                    ..Default::default()
-                };
-                let swap_chain = factory
-                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?;
-                PresentOutput::Direct(swap_chain)
-            };
-            let copy = self.new_list()?;
-            copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
-            self.log_video_memory("right after the swap chain is made");
-            Ok(Presenter {
-                output,
-                width,
-                height,
-                format,
-                copy,
-                ahead: Vec::new(),
-                hwnd,
-                meter: Meter::new(),
-                composer: None,
-                panel: panel::Panel::new(),
-            })
-        }
+        // Always start presenting immediately on the primary GPU so the title thread
+        // never stalls waiting for Intel iGPU device creation or HLSL compilation.
+        let swap_chain = self.create_direct_swap_chain(hwnd, width, height, format)?;
+        let pending_igpu = crate::igpu_fg::PendingIgpuInit::spawn(self, format);
+        let copy = self.new_list()?;
+        copy.close();
+        tracing::info!(width, height, format = format.0, "presenting to a window");
+        self.log_video_memory("right after the swap chain is made");
+        Ok(Presenter {
+            output: PresentOutput::Direct(swap_chain),
+            pending_igpu,
+            width,
+            height,
+            format,
+            copy,
+            ahead: Vec::new(),
+            hwnd,
+            meter: Meter::new(),
+            composer: None,
+            panel: panel::Panel::new(),
+        })
     }
 }
 
