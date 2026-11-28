@@ -4746,7 +4746,12 @@ impl Host {
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         // (Once for each buffer, however many copies lie in
                         // it: upstream 641835a4.)
-                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                        if own.is_none()
+                            && before.is_some()
+                            && (!ranges.is_empty()
+                                || (crate::toggled!("VICTORY_COPY_DEST_FIX")
+                                    && looks.as_ref().is_some_and(|l| l.hold(shadow))))
+                        {
                             let raw = shadow.buffer.as_raw();
                             if !transitioned.contains(&raw) {
                                 transitioned.push(raw);
