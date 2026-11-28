@@ -3156,6 +3156,16 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if crate::draw_map::is_recording() {
+            self.record_draw_map(
+                "dispatch",
+                Some(p),
+                u64::from(x) * u64::from(y) * u64::from(z),
+                0,
+                0,
+                false,
+            );
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -3583,6 +3593,16 @@ impl State {
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    if crate::draw_map::is_recording() {
+                        self.record_draw_map(
+                            "mesh",
+                            crate::pipeline::host_pipeline(self.pipeline as This),
+                            u64::from(x.min(65_535)),
+                            0,
+                            0,
+                            false,
+                        );
+                    }
                     true
                 }
                 Err(_) => false,
@@ -3745,6 +3765,10 @@ impl State {
         }
         self.drew(list, Some(p));
         DRAWN.fetch_add(1, Ordering::Relaxed);
+        if crate::draw_map::is_recording() {
+            let tris = u64::from(x) * u64::from(emu.max_primitives);
+            self.record_draw_map("mesh_emu", Some(p), u64::from(x), tris, tris * 3, false);
+        }
         true
     }
 
@@ -4221,6 +4245,17 @@ impl State {
             };
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            if crate::draw_map::is_recording() {
+                let verts = u64::from(count) * u64::from(instances);
+                self.record_draw_map(
+                    "draw",
+                    crate::pipeline::host_pipeline(self.pipeline as This),
+                    0,
+                    verts / 3,
+                    verts,
+                    false,
+                );
+            }
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4326,12 +4361,48 @@ impl State {
             };
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            if crate::draw_map::is_recording() {
+                let verts = u64::from(indices) * u64::from(instances);
+                self.record_draw_map(
+                    "indexed",
+                    crate::pipeline::host_pipeline(self.pipeline as This),
+                    0,
+                    verts / 3,
+                    verts,
+                    false,
+                );
+            }
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    #[inline(never)]
+    fn record_draw_map(
+        &self,
+        kind: &'static str,
+        p: Option<&HostPipeline>,
+        dispatches: u64,
+        tris: u64,
+        verts: u64,
+        indirect_counted: bool,
+    ) {
+        crate::draw_map::record(
+            kind,
+            &self.targets,
+            self.depth,
+            self.depth_state == DEPTH_READ,
+            &self.viewports,
+            p,
+            self.pipeline,
+            dispatches,
+            tris,
+            verts,
+            indirect_counted,
+        );
     }
 }
 
@@ -4806,6 +4877,9 @@ impl State {
                         self.drew(list, Some(p));
                     }
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    if crate::draw_map::is_recording() {
+                        self.record_draw_map("ind_mesh_batch", Some(p), u64::from(max), 0, 0, false);
+                    }
                     return true;
                 }
                 self.flush_emu_batch(list);
@@ -4929,6 +5003,9 @@ impl State {
                 list.keep(&draw_sig);
                 self.drew(list, Some(p));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
+                if crate::draw_map::is_recording() {
+                    self.record_draw_map("ind_mesh_emu", Some(p), u64::from(max), 0, 0, false);
+                }
                 return true;
             }
             self.flush_emu_batch(list);
@@ -5106,6 +5183,16 @@ impl State {
             list.keep(&draw_sig);
             self.drew(list, Some(p));
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            if crate::draw_map::is_recording() {
+                self.record_draw_map(
+                    "ind_mesh_emu",
+                    Some(p),
+                    u64::from(max),
+                    0,
+                    0,
+                    counter.is_some(),
+                );
+            }
             return true;
         }
         self.flush_emu_batch(list);
@@ -5159,6 +5246,15 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        if crate::draw_map::is_recording() {
+            let k = match kind {
+                DRAW => "ind_draw",
+                INDEXED => "ind_idx",
+                MESH => "ind_mesh",
+                _ => "ind_disp",
+            };
+            self.record_draw_map(k, Some(p), u64::from(max), 0, 0, counter.is_some());
         }
         true
     }
