@@ -31,7 +31,12 @@ use crate::host::{Host, transition};
 
 const BUFFERS: u32 = 2;
 const READBACK_SLOTS: usize = 3;
+#[cfg(test)]
 const FLOW_DIV: u32 = 4;
+const PYR_LEVELS: usize = 6; // 1/2, 1/4, 1/8, 1/16, 1/32, 1/64
+const HFLOW_LEVELS: usize = 5; // 1/64, 1/32, 1/16, 1/8, 1/4 (raw)
+const MAX_FLOW_UV_X: f32 = 0.25; // +-320 px at 1280 wide (covers +-200 px target)
+const MAX_FLOW_UV_Y: f32 = 0.25; // +-180 px at 720 tall (covers +-120 px target)
 
 static ACTIVE_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
 static DISPLAY_FPS_X10: AtomicU32 = AtomicU32::new(0);
@@ -46,6 +51,61 @@ pub(crate) fn parse_multiplier(raw: Option<&str>) -> u32 {
         Some(n) if n >= 2 => n.min(3),
         _ => 0,
     }
+}
+
+/// Flow pipeline selector from `VICTORY_IGPU_FG_FLOW` (`1`/unset = new hierarchical flow, `0` = original).
+pub(crate) fn use_hierarchical_flow() -> bool {
+    parse_flow_mode(std::env::var("VICTORY_IGPU_FG_FLOW").ok().as_deref())
+}
+
+pub(crate) fn parse_flow_mode(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some("0") => false,
+        _ => true,
+    }
+}
+
+/// Estimated UHD 630 (Gen9.5, 24 EU, ~1.5 G bilinear texels/s sustained in LLC)
+/// cost from exact sample counts at `width x height`: `(flow_ms_per_real_frame, warp_ms_per_present)`.
+fn estimate_uhd630_budget_ms(width: u32, height: u32, hierarchical: bool) -> (f32, f32) {
+    let w = f64::from(width.max(1));
+    let h = f64::from(height.max(1));
+    if !hierarchical {
+        let flow_px = (w / 4.0) * (h / 4.0);
+        let flow_taps = flow_px * 440.0;
+        let warp_taps = w * h * 9.0;
+        // Original reads full-res RGBA8 (more LLC misses: ~0.9 G taps/s).
+        return ((flow_taps / 0.9e9 * 1000.0) as f32, (warp_taps / 1.5e9 * 1000.0) as f32);
+    }
+    let mut pyr_px = 0.0;
+    let (mut lw, mut lh) = (width, height);
+    let mut dims = [(0.0f64, 0.0f64); PYR_LEVELS];
+    for slot in &mut dims {
+        lw = lw.div_ceil(2).max(1);
+        lh = lh.div_ceil(2).max(1);
+        *slot = (f64::from(lw), f64::from(lh));
+        pyr_px += slot.0 * slot.1;
+    }
+    // Pyramid (4 taps/px, curr only)
+    // + L5 1/64: 71 cands * sad13 (26 taps)
+    // + L4 1/32: 9 coarse + (7 seeds + 44 zero-scan + 12 sep) * sad9 (18 taps)
+    // + L3 1/16: 9 coarse + (6 seeds + 12 sep) * sad9 (18 taps)
+    // + L2 1/8:  5 coarse + (5 seeds + 12 sep) * sad5 (10 taps)
+    // + L1 1/4:  5 coarse + (5 seeds + 4 sep-4 + 4 sep-2 + 4 sep-1) * sad5 (10 taps)
+    // + Smooth 1/4: 9 taps/px.
+    let flow_taps = pyr_px * 4.0
+        + dims[5].0 * dims[5].1 * (71.0 * 26.0)
+        + dims[4].0 * dims[4].1 * (9.0 + 63.0 * 18.0)
+        + dims[3].0 * dims[3].1 * (9.0 + 18.0 * 18.0)
+        + dims[2].0 * dims[2].1 * (5.0 + 17.0 * 10.0)
+        + dims[1].0 * dims[1].1 * (5.0 + 17.0 * 10.0)
+        + dims[1].0 * dims[1].1 * 9.0;
+    // Warp: 1 center + 4 neighbor flow + 2 endpoint flow + 2 warped RGB (+ ~0.2 fallback) = ~9.2 taps/px.
+    let warp_taps = w * h * 9.2;
+    // Calibrated against live Intel UHD 630 (Gen9.5, 24 EU): ~2.7 G cached pyramid taps/s, ~4.2 G full-res warp taps/s.
+    let flow_ms = (flow_taps / 2.7e9 * 1000.0) as f32;
+    let warp_ms = (warp_taps / 4.2e9 * 1000.0) as f32;
+    (flow_ms, warp_ms)
 }
 
 /// Active dual-GPU frame generation multiplier (`0` when inactive, `2` or `3` when running).
@@ -191,6 +251,516 @@ float4 warp_ps(V v) : SV_Target {
         warped = lerp(warped, lerp(p0, c_now, t), fallback_w);
     }
     return float4(warped, 1.0);
+}
+"#;
+
+const DOWN_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Params : register(b0) {
+    float inv_w;
+    float inv_h;
+    float pad0;
+    float pad1;
+};
+Texture2D<float4> src_tex : register(t0);
+SamplerState lin : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+float2 rgb_to_yc(float3 c) {
+    float y = dot(c, float3(0.299, 0.587, 0.114));
+    float ch = saturate(0.5 + 0.5 * (c.r - c.b));
+    return float2(y, ch);
+}
+[RootSignature(RS)]
+float2 down_rgb_ps(V v) : SV_Target {
+    float2 h = float2(0.5 * inv_w, 0.5 * inv_h);
+    float3 c0 = src_tex.SampleLevel(lin, v.uv + float2(-h.x, -h.y), 0).rgb;
+    float3 c1 = src_tex.SampleLevel(lin, v.uv + float2( h.x, -h.y), 0).rgb;
+    float3 c2 = src_tex.SampleLevel(lin, v.uv + float2(-h.x,  h.y), 0).rgb;
+    float3 c3 = src_tex.SampleLevel(lin, v.uv + float2( h.x,  h.y), 0).rgb;
+    return rgb_to_yc((c0 + c1 + c2 + c3) * 0.25);
+}
+[RootSignature(RS)]
+float2 down_pyr_ps(V v) : SV_Target {
+    float2 h = float2(0.5 * inv_w, 0.5 * inv_h);
+    float2 c0 = src_tex.SampleLevel(lin, v.uv + float2(-h.x, -h.y), 0).xy;
+    float2 c1 = src_tex.SampleLevel(lin, v.uv + float2( h.x, -h.y), 0).xy;
+    float2 c2 = src_tex.SampleLevel(lin, v.uv + float2(-h.x,  h.y), 0).xy;
+    float2 c3 = src_tex.SampleLevel(lin, v.uv + float2( h.x,  h.y), 0).xy;
+    return (c0 + c1 + c2 + c3) * 0.25;
+}
+"#;
+
+const HFLOW_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=5), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP), StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Params : register(b0) {
+    float inv_w;
+    float inv_h;
+    float coarse_inv_w;
+    float coarse_inv_h;
+    float fine_inv_w;
+    float fine_inv_h;
+    float mode;
+    float pad0;
+};
+Texture2D<float2> prev_lvl : register(t0);
+Texture2D<float2> curr_lvl : register(t1);
+Texture2D<float2> coarse_flow : register(t2);
+Texture2D<float2> prev_fine : register(t3);
+Texture2D<float2> curr_fine : register(t4);
+SamplerState lin : register(s0);
+SamplerState pt : register(s1);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+float yc_diff(float2 a, float2 b) {
+    float2 d = abs(a - b);
+    return d.x + 0.35 * d.y;
+}
+bool oob(float2 uv) {
+    return uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0;
+}
+float oob_pen(float2 p, float2 c) {
+    bool op = oob(p);
+    bool oc = oob(c);
+    if (op && oc) return 0.15;
+    if (op || oc) return 0.02;
+    return 0.0;
+}
+void swap_pair(inout float a, inout float b) {
+    float mn = min(a, b);
+    float mx = max(a, b);
+    a = mn;
+    b = mx;
+}
+float median9(float v[9]) {
+    swap_pair(v[1], v[2]); swap_pair(v[4], v[5]); swap_pair(v[7], v[8]);
+    swap_pair(v[0], v[1]); swap_pair(v[3], v[4]); swap_pair(v[6], v[7]);
+    swap_pair(v[1], v[2]); swap_pair(v[4], v[5]); swap_pair(v[7], v[8]);
+    swap_pair(v[0], v[3]); swap_pair(v[5], v[8]); swap_pair(v[4], v[7]);
+    swap_pair(v[3], v[6]); swap_pair(v[1], v[4]); swap_pair(v[2], v[5]);
+    swap_pair(v[4], v[7]); swap_pair(v[4], v[2]); swap_pair(v[6], v[4]);
+    swap_pair(v[4], v[2]);
+    return v[4];
+}
+// 13-tap +-2 diamond/box patch for 1/64 coarse search: ignores OOB clamped pairs so
+// screen borders never create false low-SAD stripes under large +-200 px shifts.
+float sad13(float2 uv, float2 d) {
+    static const float2 OFFS[13] = {
+        float2( 0,  0),
+        float2(-1,  0), float2( 1,  0), float2( 0, -1), float2( 0,  1),
+        float2(-1, -1), float2( 1, -1), float2(-1,  1), float2( 1,  1),
+        float2(-2,  0), float2( 2,  0), float2( 0, -2), float2( 0,  2)
+    };
+    float2 px = float2(inv_w, inv_h);
+    float2 p = uv - 0.5 * d;
+    float2 c = uv + 0.5 * d;
+    float s = 0.0;
+    float valid = 0.0;
+    [unroll] for (int i = 0; i < 13; i++) {
+        float2 o = OFFS[i] * px;
+        float2 po = p + o;
+        float2 co = c + o;
+        if (!oob(po) && !oob(co)) {
+            s += yc_diff(prev_lvl.SampleLevel(lin, po, 0), curr_lvl.SampleLevel(lin, co, 0));
+            valid += 1.0;
+        }
+    }
+    if (valid < 4.0) return 1.0;
+    return (s / valid) + 0.004 * ((13.0 - valid) / 13.0);
+}
+float sad9(float2 uv, float2 d) {
+    float2 px = float2(inv_w, inv_h);
+    float2 p = uv - 0.5 * d;
+    float2 c = uv + 0.5 * d;
+    float s = 0.0;
+    [unroll] for (int oy = -1; oy <= 1; oy++) {
+        [unroll] for (int ox = -1; ox <= 1; ox++) {
+            float2 o = float2((float)ox, (float)oy) * px;
+            s += yc_diff(prev_lvl.SampleLevel(lin, saturate(p + o), 0), curr_lvl.SampleLevel(lin, saturate(c + o), 0));
+        }
+    }
+    return s * (1.0 / 9.0) + oob_pen(p, c);
+}
+float sad5(float2 uv, float2 d) {
+    // 1.5-texel cross widens the support footprint at zero extra texture taps,
+    // preventing aperture drift inside smooth or diagonally-striped regions.
+    float2 px = 1.5 * float2(inv_w, inv_h);
+    float2 p = uv - 0.5 * d;
+    float2 c = uv + 0.5 * d;
+    float s = yc_diff(prev_lvl.SampleLevel(lin, saturate(p), 0), curr_lvl.SampleLevel(lin, saturate(c), 0));
+    s += yc_diff(prev_lvl.SampleLevel(lin, saturate(p + float2( px.x, 0)), 0), curr_lvl.SampleLevel(lin, saturate(c + float2( px.x, 0)), 0));
+    s += yc_diff(prev_lvl.SampleLevel(lin, saturate(p + float2(-px.x, 0)), 0), curr_lvl.SampleLevel(lin, saturate(c + float2(-px.x, 0)), 0));
+    s += yc_diff(prev_lvl.SampleLevel(lin, saturate(p + float2(0,  px.y)), 0), curr_lvl.SampleLevel(lin, saturate(c + float2(0,  px.y)), 0));
+    s += yc_diff(prev_lvl.SampleLevel(lin, saturate(p + float2(0, -px.y)), 0), curr_lvl.SampleLevel(lin, saturate(c + float2(0, -px.y)), 0));
+    return s * 0.2 + oob_pen(p, c);
+}
+float sad5_fine(float2 uv, float2 d) {
+    // 2.0-texel cross at 1/2 res (+-4 full-res px) for crisp sub-pixel lock without aperture drift.
+    float2 px = 2.0 * float2(fine_inv_w, fine_inv_h);
+    float2 p = uv - 0.5 * d;
+    float2 c = uv + 0.5 * d;
+    float s = yc_diff(prev_fine.SampleLevel(lin, saturate(p), 0), curr_fine.SampleLevel(lin, saturate(c), 0));
+    s += yc_diff(prev_fine.SampleLevel(lin, saturate(p + float2( px.x, 0)), 0), curr_fine.SampleLevel(lin, saturate(c + float2( px.x, 0)), 0));
+    s += yc_diff(prev_fine.SampleLevel(lin, saturate(p + float2(-px.x, 0)), 0), curr_fine.SampleLevel(lin, saturate(c + float2(-px.x, 0)), 0));
+    s += yc_diff(prev_fine.SampleLevel(lin, saturate(p + float2(0,  px.y)), 0), curr_fine.SampleLevel(lin, saturate(c + float2(0,  px.y)), 0));
+    s += yc_diff(prev_fine.SampleLevel(lin, saturate(p + float2(0, -px.y)), 0), curr_fine.SampleLevel(lin, saturate(c + float2(0, -px.y)), 0));
+    return s * 0.2 + oob_pen(p, c);
+}
+float2 clamp_mv(float2 d) {
+    return clamp(d, float2(-0.25, -0.25), float2(0.25, 0.25));
+}
+[RootSignature(RS)]
+float2 coarse_ps(V v) : SV_Target {
+    // 1/64 level (20x12 at 720p): 1-texel grid (9x7 = 63 cands covering +-256x+-180 px)
+    // with 13-tap +-2 patch, followed by 3x3 +-0.5-texel (+-32 px) local refinement.
+    float2 px = float2(inv_w, inv_h);
+    float2 best = float2(0, 0);
+    float best_cost = sad13(v.uv, best);
+    [loop] for (int gy = -3; gy <= 3; gy++) {
+        [unroll] for (int gx = -4; gx <= 4; gx++) {
+            if (gx == 0 && gy == 0) continue;
+            float2 cand = clamp_mv(float2((float)gx, (float)gy) * px);
+            float cost = sad13(v.uv, cand) + 0.002 * length(cand);
+            if (cost < best_cost) {
+                best_cost = cost;
+                best = cand;
+            }
+        }
+    }
+    float2 center = best;
+    float2 half_px = 0.5 * px;
+    [unroll] for (int oy = -1; oy <= 1; oy++) {
+        [unroll] for (int ox = -1; ox <= 1; ox++) {
+            if (ox == 0 && oy == 0) continue;
+            float2 cand = clamp_mv(center + float2((float)ox, (float)oy) * half_px);
+            float cost = sad13(v.uv, cand) + 0.002 * length(cand);
+            if (cost < best_cost) {
+                best_cost = cost;
+                best = cand;
+            }
+        }
+    }
+    return clamp_mv(best);
+}
+float2 sample_coarse_med(float2 uv, float2 cpx, out float2 s_c, out float2 s_r, out float2 s_l, out float2 s_d, out float2 s_u) {
+    float xs[9];
+    float ys[9];
+    int idx = 0;
+    s_c = float2(0, 0);
+    s_r = float2(0, 0);
+    s_l = float2(0, 0);
+    s_d = float2(0, 0);
+    s_u = float2(0, 0);
+    [unroll] for (int oy = -1; oy <= 1; oy++) {
+        [unroll] for (int ox = -1; ox <= 1; ox++) {
+            float2 f = coarse_flow.SampleLevel(pt, saturate(uv + float2((float)ox, (float)oy) * cpx), 0);
+            xs[idx] = f.x;
+            ys[idx] = f.y;
+            if (ox == 0 && oy == 0) s_c = f;
+            else if (ox == 1 && oy == 0) s_r = f;
+            else if (ox == -1 && oy == 0) s_l = f;
+            else if (ox == 0 && oy == 1) s_d = f;
+            else if (ox == 0 && oy == -1) s_u = f;
+            idx++;
+        }
+    }
+    return float2(median9(xs), median9(ys));
+}
+[RootSignature(RS)]
+float2 mid_ps(V v) : SV_Target {
+    float2 px = float2(inv_w, inv_h);
+    float2 cpx = float2(coarse_inv_w, coarse_inv_h);
+    bool use9 = (mode > 0.5);
+
+    float2 best;
+    float2 prior;
+    float best_cost;
+    if (use9) {
+        // 1/32 and 1/16: 3x3 median scrubs any isolated coarse outliers.
+        float2 s_c, s_r, s_l, s_d, s_u;
+        float2 med = sample_coarse_med(v.uv, cpx, s_c, s_r, s_l, s_d, s_u);
+        prior = med;
+        float2 seeds[6] = { med, s_c, s_r, s_l, s_d, s_u };
+        best = seeds[0];
+        best_cost = sad9(v.uv, best) + 0.001 * length(best);
+        [unroll] for (int i = 1; i < 6; i++) {
+            float2 s = seeds[i];
+            float c = sad9(v.uv, s) + 0.001 * length(s) + 0.008 * length(s - prior);
+            if (c < best_cost) { best_cost = c; best = s; }
+        }
+        // At 1/32 (mode > 1.5), also test (0,0) and +-4x+-2 around zero (+-128x+-64 px)
+        // so moving foreground objects over static backgrounds are discovered cleanly.
+        if (mode > 1.5) {
+            float cz = sad9(v.uv, float2(0, 0)) + 0.008 * length(prior);
+            if (cz < best_cost) { best_cost = cz; best = float2(0, 0); }
+            [loop] for (int gy = -2; gy <= 2; gy++) {
+                [unroll] for (int gx = -4; gx <= 4; gx++) {
+                    if (gx == 0 && gy == 0) continue;
+                    float2 cand = float2((float)gx, (float)gy) * px;
+                    float c = sad9(v.uv, cand) + 0.0015 * length(cand) + 0.008 * length(cand - prior);
+                    if (c < best_cost) { best_cost = c; best = cand; }
+                }
+            }
+        }
+        // Separable +-2, +-1, +-0.5 texel refinement (12 evals, resolves half-texel shifts).
+        static const float STEPS[3] = { 2.0, 1.0, 0.5 };
+        [unroll] for (int s = 0; s < 3; s++) {
+            float st = STEPS[s];
+            float2 bx = best;
+            float2 cx0 = clamp_mv(bx + float2(-st * px.x, 0));
+            float2 cx1 = clamp_mv(bx + float2( st * px.x, 0));
+            float k0 = sad9(v.uv, cx0) + 0.001 * length(cx0) + 0.008 * length(cx0 - prior);
+            float k1 = sad9(v.uv, cx1) + 0.001 * length(cx1) + 0.008 * length(cx1 - prior);
+            if (k0 < best_cost) { best_cost = k0; best = cx0; }
+            if (k1 < best_cost) { best_cost = k1; best = cx1; }
+            float2 by = best;
+            float2 cy0 = clamp_mv(by + float2(0, -st * px.y));
+            float2 cy1 = clamp_mv(by + float2(0,  st * px.y));
+            float m0 = sad9(v.uv, cy0) + 0.001 * length(cy0) + 0.008 * length(cy0 - prior);
+            float m1 = sad9(v.uv, cy1) + 0.001 * length(cy1) + 0.008 * length(cy1 - prior);
+            if (m0 < best_cost) { best_cost = m0; best = cy0; }
+            if (m1 < best_cost) { best_cost = m1; best = cy1; }
+        }
+    } else {
+        // 1/8 level: 5 coarse seeds + separable +-2, +-1, +-0.5 using widened sad5.
+        float2 s_c = coarse_flow.SampleLevel(pt, v.uv, 0);
+        float2 s_r = coarse_flow.SampleLevel(pt, saturate(v.uv + float2( cpx.x, 0)), 0);
+        float2 s_l = coarse_flow.SampleLevel(pt, saturate(v.uv + float2(-cpx.x, 0)), 0);
+        float2 s_d = coarse_flow.SampleLevel(pt, saturate(v.uv + float2(0,  cpx.y)), 0);
+        float2 s_u = coarse_flow.SampleLevel(pt, saturate(v.uv + float2(0, -cpx.y)), 0);
+        prior = s_c;
+        float2 seeds[5] = { s_c, s_r, s_l, s_d, s_u };
+        best = seeds[0];
+        best_cost = sad5(v.uv, best) + 0.001 * length(best);
+        [unroll] for (int i = 1; i < 5; i++) {
+            float2 s = seeds[i];
+            float c = sad5(v.uv, s) + 0.001 * length(s) + 0.008 * length(s - prior);
+            if (c < best_cost) { best_cost = c; best = s; }
+        }
+        static const float STEPS[3] = { 2.0, 1.0, 0.5 };
+        [unroll] for (int s = 0; s < 3; s++) {
+            float st = STEPS[s];
+            float2 bx = best;
+            float2 cx0 = clamp_mv(bx + float2(-st * px.x, 0));
+            float2 cx1 = clamp_mv(bx + float2( st * px.x, 0));
+            float k0 = sad5(v.uv, cx0) + 0.001 * length(cx0) + 0.008 * length(cx0 - prior);
+            float k1 = sad5(v.uv, cx1) + 0.001 * length(cx1) + 0.008 * length(cx1 - prior);
+            if (k0 < best_cost) { best_cost = k0; best = cx0; }
+            if (k1 < best_cost) { best_cost = k1; best = cx1; }
+            float2 by = best;
+            float2 cy0 = clamp_mv(by + float2(0, -st * px.y));
+            float2 cy1 = clamp_mv(by + float2(0,  st * px.y));
+            float m0 = sad5(v.uv, cy0) + 0.001 * length(cy0) + 0.008 * length(cy0 - prior);
+            float m1 = sad5(v.uv, cy1) + 0.001 * length(cy1) + 0.008 * length(cy1 - prior);
+            if (m0 < best_cost) { best_cost = m0; best = cy0; }
+            if (m1 < best_cost) { best_cost = m1; best = cy1; }
+        }
+    }
+    return clamp_mv(best);
+}
+[RootSignature(RS)]
+float2 fine_ps(V v) : SV_Target {
+    float2 px = float2(inv_w, inv_h);
+    float2 cpx = float2(coarse_inv_w, coarse_inv_h);
+    float2 fpx = float2(fine_inv_w, fine_inv_h);
+
+    float2 s_c = coarse_flow.SampleLevel(pt, v.uv, 0);
+    float2 s_r = coarse_flow.SampleLevel(pt, saturate(v.uv + float2( cpx.x, 0)), 0);
+    float2 s_l = coarse_flow.SampleLevel(pt, saturate(v.uv + float2(-cpx.x, 0)), 0);
+    float2 s_d = coarse_flow.SampleLevel(pt, saturate(v.uv + float2(0,  cpx.y)), 0);
+    float2 s_u = coarse_flow.SampleLevel(pt, saturate(v.uv + float2(0, -cpx.y)), 0);
+    float2 prior = s_c;
+    float2 seeds[5] = { s_c, s_r, s_l, s_d, s_u };
+
+    float2 best = seeds[0];
+    float best_cost = sad5(v.uv, best) + 0.001 * length(best);
+    [unroll] for (int i = 1; i < 5; i++) {
+        float2 s = seeds[i];
+        float c = sad5(v.uv, s) + 0.001 * length(s) + 0.01 * length(s - prior);
+        if (c < best_cost) {
+            best_cost = c;
+            best = s;
+        }
+    }
+    // Pass 1: separable +-1 texel at 1/4 res (+-4 full-res px).
+    float2 bx = best;
+    [unroll] for (int ox = -1; ox <= 1; ox += 2) {
+        float2 cand = clamp_mv(bx + float2((float)ox, 0) * px);
+        float c = sad5(v.uv, cand) + 0.001 * length(cand) + 0.01 * length(cand - prior);
+        if (c < best_cost) { best_cost = c; best = cand; }
+    }
+    float2 by = best;
+    [unroll] for (int oy = -1; oy <= 1; oy += 2) {
+        float2 cand = clamp_mv(by + float2(0, (float)oy) * px);
+        float c = sad5(v.uv, cand) + 0.001 * length(cand) + 0.01 * length(cand - prior);
+        if (c < best_cost) { best_cost = c; best = cand; }
+    }
+    // Pass 2: separable +-1 texel at 1/2 res (+-2 full-res px) using widened half-res pyramid.
+    float c0 = sad5_fine(v.uv, best);
+    best_cost = c0 + 0.001 * length(best) + 0.01 * length(best - prior);
+    bx = best;
+    [unroll] for (int fx = -1; fx <= 1; fx += 2) {
+        float2 cand = clamp_mv(bx + float2((float)fx, 0) * fpx);
+        float sc = sad5_fine(v.uv, cand);
+        float c = sc + 0.001 * length(cand) + 0.01 * length(cand - prior);
+        if (c < best_cost) { best_cost = c; c0 = sc; best = cand; }
+    }
+    by = best;
+    [unroll] for (int fy = -1; fy <= 1; fy += 2) {
+        float2 cand = clamp_mv(by + float2(0, (float)fy) * fpx);
+        float sc = sad5_fine(v.uv, cand);
+        float c = sc + 0.001 * length(cand) + 0.01 * length(cand - prior);
+        if (c < best_cost) { best_cost = c; c0 = sc; best = cand; }
+    }
+    // Pass 3: +-0.5 texel at 1/2 res (+-1 full-res px) + parabolic sub-pixel fit.
+    float2 center = best;
+    float2 half_fpx = 0.5 * fpx;
+    float cl = sad5_fine(v.uv, clamp_mv(center - float2(half_fpx.x, 0)));
+    float cr = sad5_fine(v.uv, clamp_mv(center + float2(half_fpx.x, 0)));
+    float cu = sad5_fine(v.uv, clamp_mv(center - float2(0, half_fpx.y)));
+    float cd = sad5_fine(v.uv, clamp_mv(center + float2(0, half_fpx.y)));
+    float dx_sub = 0.0;
+    float dy_sub = 0.0;
+    if (cl < c0 && cl <= cr) {
+        dx_sub = -1.0;
+    } else if (cr < c0 && cr < cl) {
+        dx_sub = 1.0;
+    } else {
+        float denom = cl - 2.0 * c0 + cr;
+        if (denom > 1e-4) dx_sub = clamp(0.5 * (cl - cr) / denom, -0.5, 0.5);
+    }
+    if (cu < c0 && cu <= cd) {
+        dy_sub = -1.0;
+    } else if (cd < c0 && cd < cu) {
+        dy_sub = 1.0;
+    } else {
+        float denom = cu - 2.0 * c0 + cd;
+        if (denom > 1e-4) dy_sub = clamp(0.5 * (cu - cd) / denom, -0.5, 0.5);
+    }
+    return clamp_mv(center + float2(dx_sub, dy_sub) * half_fpx);
+}
+[RootSignature(RS)]
+float2 smooth_ps(V v) : SV_Target {
+    float2 px = float2(inv_w, inv_h);
+    float xs[9];
+    float ys[9];
+    float2 vals[9];
+    int idx = 0;
+    [unroll] for (int oy = -1; oy <= 1; oy++) {
+        [unroll] for (int ox = -1; ox <= 1; ox++) {
+            float2 f = prev_lvl.SampleLevel(lin, saturate(v.uv + float2((float)ox, (float)oy) * px), 0);
+            vals[idx] = f;
+            xs[idx] = f.x;
+            ys[idx] = f.y;
+            idx++;
+        }
+    }
+    float2 med = float2(median9(xs), median9(ys));
+    // Edge-preserving bilateral smooth around the 3x3 median.
+    float2 acc = med * 2.0;
+    float wsum = 2.0;
+    [unroll] for (int k = 0; k < 9; k++) {
+        float d = length(vals[k] - med);
+        float w = saturate(1.0 - d / 0.004);
+        acc += vals[k] * w;
+        wsum += w;
+    }
+    return clamp_mv(acc / wsum);
+}
+"#;
+
+const WARP_NEW_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=3), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Params : register(b0) {
+    float t;
+    float hud_x1;
+    float hud_y1;
+    float inv_fw;
+    float inv_fh;
+    float max_uv_x;
+    float max_uv_y;
+    float pad0;
+};
+Texture2D<float4> prev_tex : register(t0);
+Texture2D<float4> curr_tex : register(t1);
+Texture2D<float2> flow_tex : register(t2);
+SamplerState lin : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+[RootSignature(RS)]
+float4 warp_ps(V v) : SV_Target {
+    if (t >= 0.999) {
+        return float4(curr_tex.SampleLevel(lin, v.uv, 0).rgb, 1.0);
+    }
+    if (v.uv.x < hud_x1 && v.uv.y < hud_y1) {
+        return float4(curr_tex.SampleLevel(lin, v.uv, 0).rgb, 1.0);
+    }
+    float2 mv = clamp(flow_tex.SampleLevel(lin, v.uv, 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float2 mv_r = flow_tex.SampleLevel(lin, saturate(v.uv + float2( inv_fw, 0)), 0).xy;
+    float2 mv_l = flow_tex.SampleLevel(lin, saturate(v.uv + float2(-inv_fw, 0)), 0).xy;
+    float2 mv_d = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0,  inv_fh)), 0).xy;
+    float2 mv_u = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0, -inv_fh)), 0).xy;
+
+    float2 uv_p = v.uv - mv * t;
+    float2 uv_c = v.uv + mv * (1.0 - t);
+    bool in_p = (uv_p.x >= 0.0 && uv_p.x <= 1.0 && uv_p.y >= 0.0 && uv_p.y <= 1.0);
+    bool in_c = (uv_c.x >= 0.0 && uv_c.x <= 1.0 && uv_c.y >= 0.0 && uv_c.y <= 1.0);
+
+    float mv_mag = length(mv);
+    float tol = max(0.005, 0.25 * mv_mag);
+    float2 mv_at_p = flow_tex.SampleLevel(lin, saturate(uv_p), 0).xy;
+    float2 mv_at_c = flow_tex.SampleLevel(lin, saturate(uv_c), 0).xy;
+    bool ok_p = in_p && (length(mv_at_p - mv) <= tol);
+    bool ok_c = in_c && (length(mv_at_c - mv) <= tol);
+
+    float spread = length(mv_r - mv_l) + length(mv_d - mv_u);
+    bool coherent = spread <= max(0.014, 0.45 * mv_mag);
+
+    float3 c0 = prev_tex.SampleLevel(lin, saturate(uv_p), 0).rgb;
+    float3 c1 = curr_tex.SampleLevel(lin, saturate(uv_c), 0).rgb;
+    float diff = dot(abs(c0 - c1), float3(0.299, 0.587, 0.114));
+
+    // High-confidence bidirectional match: blend warped prev & curr.
+    if (in_p && in_c && ok_p && ok_c && coherent && diff < 0.085) {
+        return float4(lerp(c0, c1, t), 1.0);
+    }
+    // Screen-edge or single-side occlusion: pick the valid warped side (no cross-fade).
+    if (!in_p && in_c) {
+        return float4(c1, 1.0);
+    }
+    if (in_p && !in_c) {
+        return float4(c0, 1.0);
+    }
+    if (ok_p && !ok_c) {
+        return float4(c0, 1.0);
+    }
+    if (!ok_p && ok_c) {
+        return float4(c1, 1.0);
+    }
+    // Failure fallback (high diff or flow disagreement): NEVER cross-fade.
+    // Sample from the temporally nearest real frame (warped if that side is consistent).
+    if (t < 0.5) {
+        return float4(ok_p ? c0 : prev_tex.SampleLevel(lin, v.uv, 0).rgb, 1.0);
+    }
+    return float4(ok_c ? c1 : curr_tex.SampleLevel(lin, v.uv, 0).rgb, 1.0);
 }
 "#;
 
@@ -559,12 +1129,17 @@ impl IgpuBridge {
             })?;
 
         ACTIVE_MULTIPLIER.store(multiplier, Ordering::Relaxed);
+        let hierarchical = use_hierarchical_flow();
+        let (est_flow_ms, est_warp_ms) = estimate_uhd630_budget_ms(width, height, hierarchical);
         tracing::info!(
             adapter = %adapter_name,
             vendor = format_args!("{:#06x}", vendor_id),
             multiplier,
             width,
             height,
+            flow = if hierarchical { "hierarchical" } else { "original" },
+            est_flow_ms = format_args!("{est_flow_ms:.2}"),
+            est_warp_ms = format_args!("{est_warp_ms:.2}"),
             "dual-GPU iGPU Frame Generation active"
         );
         Ok(IgpuBridge {
@@ -776,6 +1351,74 @@ impl Drop for IgpuBridge {
     }
 }
 
+struct FgPipelines {
+    // Original Simo shaders (VICTORY_IGPU_FG_FLOW=0)
+    orig_flow_root: ID3D12RootSignature,
+    orig_flow_pso: ID3D12PipelineState,
+    orig_warp_root: ID3D12RootSignature,
+    orig_warp_pso: ID3D12PipelineState,
+    // Hierarchical flow + no-crossfade warp (VICTORY_IGPU_FG_FLOW=1, default)
+    down_root: ID3D12RootSignature,
+    down_rgb_pso: ID3D12PipelineState,
+    down_pyr_pso: ID3D12PipelineState,
+    hflow_root: ID3D12RootSignature,
+    coarse_pso: ID3D12PipelineState,
+    mid_pso: ID3D12PipelineState,
+    fine_pso: ID3D12PipelineState,
+    smooth_pso: ID3D12PipelineState,
+    new_warp_root: ID3D12RootSignature,
+    new_warp_pso: ID3D12PipelineState,
+}
+
+impl FgPipelines {
+    fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let (orig_flow_root, orig_flow_pso) =
+            create_pso_pair(device, FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
+        let (orig_warp_root, orig_warp_pso) =
+            create_pso_pair(device, WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), format)?;
+        let (down_root, down_rgb_pso) =
+            create_pso_pair(device, DOWN_HLSL, s!("igpu_down"), s!("down_rgb_ps"), DXGI_FORMAT_R8G8_UNORM)?;
+        let (_, down_pyr_pso) =
+            create_pso_pair(device, DOWN_HLSL, s!("igpu_down"), s!("down_pyr_ps"), DXGI_FORMAT_R8G8_UNORM)?;
+        let (hflow_root, coarse_pso) =
+            create_pso_pair(device, HFLOW_HLSL, s!("igpu_hflow"), s!("coarse_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
+        let (_, mid_pso) =
+            create_pso_pair(device, HFLOW_HLSL, s!("igpu_hflow"), s!("mid_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
+        let (_, fine_pso) =
+            create_pso_pair(device, HFLOW_HLSL, s!("igpu_hflow"), s!("fine_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
+        let (_, smooth_pso) =
+            create_pso_pair(device, HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
+        let (new_warp_root, new_warp_pso) =
+            create_pso_pair(device, WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), format)?;
+        Ok(Self {
+            orig_flow_root,
+            orig_flow_pso,
+            orig_warp_root,
+            orig_warp_pso,
+            down_root,
+            down_rgb_pso,
+            down_pyr_pso,
+            hflow_root,
+            coarse_pso,
+            mid_pso,
+            fine_pso,
+            smooth_pso,
+            new_warp_root,
+            new_warp_pso,
+        })
+    }
+
+    fn rebuild_warp_for_format(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<()> {
+        let (owr, owp) = create_pso_pair(device, WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), format)?;
+        let (nwr, nwp) = create_pso_pair(device, WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), format)?;
+        self.orig_warp_root = owr;
+        self.orig_warp_pso = owp;
+        self.new_warp_root = nwr;
+        self.new_warp_pso = nwp;
+        Ok(())
+    }
+}
+
 struct IgpuResources {
     width: u32,
     height: u32,
@@ -785,12 +1428,19 @@ struct IgpuResources {
     upload_ptr: *mut u8,
     tex_a: ID3D12Resource,
     tex_b: ID3D12Resource,
-    flow_tex: ID3D12Resource,
+    pyr_dims: [(u32, u32); PYR_LEVELS],
+    pyr_a: Vec<ID3D12Resource>,
+    pyr_b: Vec<ID3D12Resource>,
+    hflow: Vec<ID3D12Resource>, // stage 0..5 => 1/64, 1/32, 1/16, 1/8, 1/4 raw
+    flow_tex: ID3D12Resource,   // final 1/4 smoothed (or original)
     flow_w: u32,
     flow_h: u32,
     srv_heap: ID3D12DescriptorHeap,
     rtv_heap: ID3D12DescriptorHeap,
     backs: Vec<ID3D12Resource>,
+    rtv_pyr_a_base: usize,
+    rtv_pyr_b_base: usize,
+    rtv_hflow_base: usize,
 }
 
 struct IgpuWorker {
@@ -802,10 +1452,8 @@ struct IgpuWorker {
     fence: ID3D12Fence,
     fence_val: u64,
     event: HANDLE,
-    flow_root: ID3D12RootSignature,
-    flow_pso: ID3D12PipelineState,
-    warp_root: ID3D12RootSignature,
-    warp_pso: ID3D12PipelineState,
+    pipes: FgPipelines,
+    hierarchical: bool,
     srv_step: usize,
     rtv_step: usize,
     res: IgpuResources,
@@ -858,9 +1506,9 @@ fn create_pso_pair(
     }
 }
 
-fn build_igpu_resources(
+fn build_igpu_resources_with_backs(
     device: &ID3D12Device,
-    swap_chain: &IDXGISwapChain3,
+    backs: Vec<ID3D12Resource>,
     srv_step: usize,
     rtv_step: usize,
     width: u32,
@@ -869,8 +1517,14 @@ fn build_igpu_resources(
 ) -> anyhow::Result<IgpuResources> {
     let row_pitch = (width * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     let upload_bytes = u64::from(row_pitch) * u64::from(height);
-    let flow_w = (width / FLOW_DIV).max(1);
-    let flow_h = (height / FLOW_DIV).max(1);
+    let mut pyr_dims = [(1u32, 1u32); PYR_LEVELS];
+    let (mut lw, mut lh) = (width, height);
+    for slot in &mut pyr_dims {
+        lw = lw.div_ceil(2).max(1);
+        lh = lh.div_ceil(2).max(1);
+        *slot = (lw, lh);
+    }
+    let (flow_w, flow_h) = pyr_dims[1]; // 1/4 res
 
     // SAFETY: valid D3D12 resource/heap creation on Intel device.
     unsafe {
@@ -918,17 +1572,66 @@ fn build_igpu_resources(
 
         let tex_a = make_tex(width, height, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)?;
         let tex_b = make_tex(width, height, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)?;
-        let flow_tex = make_tex(flow_w, flow_h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)?;
+        let mut pyr_a = Vec::with_capacity(PYR_LEVELS);
+        let mut pyr_b = Vec::with_capacity(PYR_LEVELS);
+        for &(pw, ph) in &pyr_dims {
+            pyr_a.push(make_tex(
+                pw,
+                ph,
+                DXGI_FORMAT_R8G8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )?);
+            pyr_b.push(make_tex(
+                pw,
+                ph,
+                DXGI_FORMAT_R8G8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )?);
+        }
+        let mut hflow = Vec::with_capacity(HFLOW_LEVELS);
+        for stage in 0..HFLOW_LEVELS {
+            let (fw, fh) = pyr_dims[PYR_LEVELS - 1 - stage];
+            hflow.push(make_tex(
+                fw,
+                fh,
+                DXGI_FORMAT_R16G16_FLOAT,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )?);
+        }
+        let flow_tex = make_tex(
+            flow_w,
+            flow_h,
+            DXGI_FORMAT_R16G16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )?;
+
+        let num_backs = backs.len();
+        let rtv_pyr_a_base = 1 + num_backs;
+        let rtv_pyr_b_base = rtv_pyr_a_base + PYR_LEVELS;
+        let rtv_hflow_base = rtv_pyr_b_base + PYR_LEVELS;
+        let total_rtvs = (rtv_hflow_base + HFLOW_LEVELS) as u32;
+        // SRV layout:
+        //  0..3:   parity 0 [tex_a, tex_b, flow_tex]
+        //  3..6:   parity 1 [tex_b, tex_a, flow_tex]
+        //  6..12:  pyr A downsample sources [tex_a, pyr_a[0..5]]
+        // 12..18:  pyr B downsample sources [tex_b, pyr_b[0..5]]
+        // 18..68:  hierarchical flow 5-SRV tables (2 parities * 5 stages * 5 SRVs)
+        // 68..73:  smooth 5-SRV table [hflow[4], dummy...]
+        let total_srvs: u32 = 73;
 
         let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 6,
+            NumDescriptors: total_srvs,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         })?;
         let rtv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-            NumDescriptors: 1 + BUFFERS,
+            NumDescriptors: total_rtvs,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
             NodeMask: 0,
         })?;
@@ -954,15 +1657,48 @@ fn build_igpu_resources(
         make_srv(3, &tex_b, format);
         make_srv(4, &tex_a, format);
         make_srv(5, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+        // Pyramid downsample inputs
+        make_srv(6, &tex_a, format);
+        make_srv(12, &tex_b, format);
+        for k in 0..(PYR_LEVELS - 1) {
+            make_srv(7 + k, &pyr_a[k], DXGI_FORMAT_R8G8_UNORM);
+            make_srv(13 + k, &pyr_b[k], DXGI_FORMAT_R8G8_UNORM);
+        }
+        // Hierarchical flow tables (5 SRVs per stage per parity)
+        for parity in 0..2 {
+            let (prev_p, curr_p) = if parity == 0 { (&pyr_a, &pyr_b) } else { (&pyr_b, &pyr_a) };
+            for stage in 0..HFLOW_LEVELS {
+                let base = 18 + (parity * HFLOW_LEVELS + stage) * 5;
+                let pyr_idx = PYR_LEVELS - 1 - stage;
+                let coarse = if stage == 0 { &flow_tex } else { &hflow[stage - 1] };
+                make_srv(base, &prev_p[pyr_idx], DXGI_FORMAT_R8G8_UNORM);
+                make_srv(base + 1, &curr_p[pyr_idx], DXGI_FORMAT_R8G8_UNORM);
+                make_srv(base + 2, coarse, DXGI_FORMAT_R16G16_FLOAT);
+                make_srv(base + 3, &prev_p[0], DXGI_FORMAT_R8G8_UNORM);
+                make_srv(base + 4, &curr_p[0], DXGI_FORMAT_R8G8_UNORM);
+            }
+        }
+        // Smooth pass table: t0 = hflow[4] (1/4 raw flow), t1..t4 = harmless live PSR resources
+        make_srv(68, &hflow[HFLOW_LEVELS - 1], DXGI_FORMAT_R16G16_FLOAT);
+        for k in 1..5 {
+            make_srv(68 + k, &pyr_a[0], DXGI_FORMAT_R8G8_UNORM);
+        }
 
         let rtv_cpu = rtv_heap.GetCPUDescriptorHandleForHeapStart();
-        device.CreateRenderTargetView(Some(&flow_tex), None, rtv_cpu);
-        let mut backs = Vec::with_capacity(BUFFERS as usize);
-        for bi in 0..BUFFERS {
-            let back: ID3D12Resource = swap_chain.GetBuffer(bi)?;
-            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_cpu.ptr + (1 + bi as usize) * rtv_step };
-            device.CreateRenderTargetView(Some(&back), None, at);
-            backs.push(back);
+        let make_rtv = |slot: usize, res: &ID3D12Resource| {
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: rtv_cpu.ptr + slot * rtv_step };
+            device.CreateRenderTargetView(Some(res), None, at);
+        };
+        make_rtv(0, &flow_tex);
+        for (bi, back) in backs.iter().enumerate() {
+            make_rtv(1 + bi, back);
+        }
+        for k in 0..PYR_LEVELS {
+            make_rtv(rtv_pyr_a_base + k, &pyr_a[k]);
+            make_rtv(rtv_pyr_b_base + k, &pyr_b[k]);
+        }
+        for stage in 0..HFLOW_LEVELS {
+            make_rtv(rtv_hflow_base + stage, &hflow[stage]);
         }
 
         Ok(IgpuResources {
@@ -974,13 +1710,308 @@ fn build_igpu_resources(
             upload_ptr: ptr.cast(),
             tex_a,
             tex_b,
+            pyr_dims,
+            pyr_a,
+            pyr_b,
+            hflow,
             flow_tex,
             flow_w,
             flow_h,
             srv_heap,
             rtv_heap,
             backs,
+            rtv_pyr_a_base,
+            rtv_pyr_b_base,
+            rtv_hflow_base,
         })
+    }
+}
+
+fn build_igpu_resources(
+    device: &ID3D12Device,
+    swap_chain: &IDXGISwapChain3,
+    srv_step: usize,
+    rtv_step: usize,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> anyhow::Result<IgpuResources> {
+    let mut backs = Vec::with_capacity(BUFFERS as usize);
+    // SAFETY: valid swap chain buffers.
+    unsafe {
+        for bi in 0..BUFFERS {
+            backs.push(swap_chain.GetBuffer(bi)?);
+        }
+    }
+    build_igpu_resources_with_backs(device, backs, srv_step, rtv_step, width, height, format)
+}
+
+unsafe fn set_viewport_scissor(list: &ID3D12GraphicsCommandList, w: u32, h: u32) {
+    // SAFETY: caller ensures open command list.
+    unsafe {
+        list.RSSetViewports(&[D3D12_VIEWPORT {
+            Width: w as f32,
+            Height: h as f32,
+            MaxDepth: 1.0,
+            ..Default::default()
+        }]);
+        list.RSSetScissorRects(&[RECT {
+            left: 0,
+            top: 0,
+            right: w as i32,
+            bottom: h as i32,
+        }]);
+    }
+}
+
+/// Records upload of `res.upload` into `curr_tex` (`parity == 0 => tex_b`, `parity == 1 => tex_a`)
+/// plus optional pyramid build and optical flow estimation (`hierarchical = true` vs Simo's original).
+unsafe fn record_upload_and_flow(
+    list: &ID3D12GraphicsCommandList,
+    pipes: &FgPipelines,
+    res: &IgpuResources,
+    srv_step: usize,
+    rtv_step: usize,
+    parity: usize,
+    has_prev: bool,
+    hierarchical: bool,
+) {
+    // SAFETY: caller ensures open list, idle resources, and valid mapped upload contents.
+    unsafe {
+        let curr_is_b = parity == 0;
+        let curr_tex = if curr_is_b { &res.tex_b } else { &res.tex_a };
+
+        list.ResourceBarrier(&[transition(
+            curr_tex,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&res.upload),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: res.format,
+                        Width: res.width,
+                        Height: res.height,
+                        Depth: 1,
+                        RowPitch: res.row_pitch,
+                    },
+                },
+            },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(curr_tex),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.ResourceBarrier(&[transition(
+            curr_tex,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
+
+        list.SetDescriptorHeaps(&[Some(res.srv_heap.clone())]);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        );
+        let srv_start = res.srv_heap.GetGPUDescriptorHandleForHeapStart();
+        let rtv_start = res.rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        let srv_at = |slot: usize| D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: srv_start.ptr + (slot * srv_step) as u64,
+        };
+        let rtv_at = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: rtv_start.ptr + slot * rtv_step,
+        };
+
+        if !hierarchical {
+            if !has_prev {
+                return;
+            }
+            list.ResourceBarrier(&[transition(
+                &res.flow_tex,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let rtv = rtv_at(0);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.SetGraphicsRootSignature(&pipes.orig_flow_root);
+            list.SetPipelineState(&pipes.orig_flow_pso);
+            let c = [1.0f32 / res.width as f32, 1.0f32 / res.height as f32, 0.0, 0.0];
+            list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, srv_at(parity * 3));
+            set_viewport_scissor(list, res.flow_w, res.flow_h);
+            list.DrawInstanced(3, 1, 0, 0);
+            list.ResourceBarrier(&[transition(
+                &res.flow_tex,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            return;
+        }
+
+        // 1) Always build the 6-level luma+chroma pyramid for `curr` so `prev`'s pyramid
+        //    is ready on the next real frame without rebuilding it.
+        let curr_pyr = if curr_is_b { &res.pyr_b } else { &res.pyr_a };
+        let rtv_base = if curr_is_b { res.rtv_pyr_b_base } else { res.rtv_pyr_a_base };
+        let srv_base = if curr_is_b { 12usize } else { 6usize };
+        list.SetGraphicsRootSignature(&pipes.down_root);
+        let (mut src_w, mut src_h) = (res.width, res.height);
+        for lvl in 0..PYR_LEVELS {
+            let (dst_w, dst_h) = res.pyr_dims[lvl];
+            list.ResourceBarrier(&[transition(
+                &curr_pyr[lvl],
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let rtv = rtv_at(rtv_base + lvl);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.SetPipelineState(if lvl == 0 { &pipes.down_rgb_pso } else { &pipes.down_pyr_pso });
+            let c = [1.0f32 / src_w as f32, 1.0f32 / src_h as f32, 0.0, 0.0];
+            list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, srv_at(srv_base + lvl));
+            set_viewport_scissor(list, dst_w, dst_h);
+            list.DrawInstanced(3, 1, 0, 0);
+            list.ResourceBarrier(&[transition(
+                &curr_pyr[lvl],
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            src_w = dst_w;
+            src_h = dst_h;
+        }
+
+        if !has_prev {
+            return;
+        }
+
+        // 2) Coarse-to-fine hierarchical optical flow: 1/64 -> 1/32 -> 1/16 -> 1/8 -> 1/4.
+        list.SetGraphicsRootSignature(&pipes.hflow_root);
+        let (fine_w, fine_h) = res.pyr_dims[0]; // 1/2 res for fine pass
+        for stage in 0..HFLOW_LEVELS {
+            let pyr_idx = PYR_LEVELS - 1 - stage;
+            let (fw, fh) = res.pyr_dims[pyr_idx];
+            let (cw, ch) = if stage == 0 { (fw, fh) } else { res.pyr_dims[pyr_idx + 1] };
+            let target = &res.hflow[stage];
+            list.ResourceBarrier(&[transition(
+                target,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let rtv = rtv_at(res.rtv_hflow_base + stage);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            let (pso, mode) = match stage {
+                0 => (&pipes.coarse_pso, 0.0f32),
+                1 => (&pipes.mid_pso, 2.0f32), // 1/32: coarse seeds + +-4x+-2 zero search + +-2 refine
+                2 => (&pipes.mid_pso, 1.0f32), // 1/16: coarse seeds + +-2 refine
+                3 => (&pipes.mid_pso, 0.0f32), // 1/8:  coarse seeds + +-2 cardinal + +-1 refine
+                _ => (&pipes.fine_pso, 0.0f32), // 1/4: coarse seeds + +-4/+-2/+-1 px + parabolic sub-px
+            };
+            list.SetPipelineState(pso);
+            let c = [
+                1.0f32 / fw as f32,
+                1.0f32 / fh as f32,
+                1.0f32 / cw as f32,
+                1.0f32 / ch as f32,
+                1.0f32 / fine_w as f32,
+                1.0f32 / fine_h as f32,
+                mode,
+                0.0,
+            ];
+            list.SetGraphicsRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+            let table_slot = 18 + (parity * HFLOW_LEVELS + stage) * 5;
+            list.SetGraphicsRootDescriptorTable(1, srv_at(table_slot));
+            set_viewport_scissor(list, fw, fh);
+            list.DrawInstanced(3, 1, 0, 0);
+            list.ResourceBarrier(&[transition(
+                target,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+
+        // 3) 3x3 median + edge-preserving smooth into final `flow_tex` (1/4 res).
+        list.ResourceBarrier(&[transition(
+            &res.flow_tex,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        )]);
+        let rtv = rtv_at(0);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.SetPipelineState(&pipes.smooth_pso);
+        let c = [1.0f32 / res.flow_w as f32, 1.0f32 / res.flow_h as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        list.SetGraphicsRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+        list.SetGraphicsRootDescriptorTable(1, srv_at(68));
+        set_viewport_scissor(list, res.flow_w, res.flow_h);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.ResourceBarrier(&[transition(
+            &res.flow_tex,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+}
+
+/// Records the warp draw into `res.backs[back_idx]` (caller transitions `back` before/after).
+unsafe fn record_warp_draw(
+    list: &ID3D12GraphicsCommandList,
+    pipes: &FgPipelines,
+    res: &IgpuResources,
+    srv_step: usize,
+    rtv_step: usize,
+    parity: usize,
+    back_idx: usize,
+    t: f32,
+    hud_rect: [u32; 4],
+    hierarchical: bool,
+) {
+    // SAFETY: caller ensures open list and `backs[back_idx]` in `RENDER_TARGET`.
+    unsafe {
+        let mut rtv = res.rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += (1 + back_idx) * rtv_step;
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.SetDescriptorHeaps(&[Some(res.srv_heap.clone())]);
+        let hud_x1 = if hud_rect[2] > 0 {
+            (hud_rect[2] + 4) as f32 / res.width as f32
+        } else {
+            0.0
+        };
+        let hud_y1 = if hud_rect[3] > 0 {
+            (hud_rect[3] + 4) as f32 / res.height as f32
+        } else {
+            0.0
+        };
+        if hierarchical {
+            list.SetGraphicsRootSignature(&pipes.new_warp_root);
+            list.SetPipelineState(&pipes.new_warp_pso);
+            let c = [
+                t,
+                hud_x1,
+                hud_y1,
+                1.0f32 / res.flow_w as f32,
+                1.0f32 / res.flow_h as f32,
+                MAX_FLOW_UV_X,
+                MAX_FLOW_UV_Y,
+                0.0,
+            ];
+            list.SetGraphicsRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+        } else {
+            list.SetGraphicsRootSignature(&pipes.orig_warp_root);
+            list.SetPipelineState(&pipes.orig_warp_pso);
+            let c = [t, hud_x1, hud_y1, 1.0f32 / res.flow_w as f32];
+            list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+        }
+        let mut srv_gpu = res.srv_heap.GetGPUDescriptorHandleForHeapStart();
+        srv_gpu.ptr += (parity * 3 * srv_step) as u64;
+        list.SetGraphicsRootDescriptorTable(1, srv_gpu);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        );
+        set_viewport_scissor(list, res.width, res.height);
+        list.DrawInstanced(3, 1, 0, 0);
     }
 }
 
@@ -1022,8 +2053,8 @@ impl IgpuWorker {
             list.Close()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
-            let (flow_root, flow_pso) = create_pso_pair(&device, FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), DXGI_FORMAT_R16G16_FLOAT)?;
-            let (warp_root, warp_pso) = create_pso_pair(&device, WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), format)?;
+            let pipes = FgPipelines::new(&device, format)?;
+            let hierarchical = use_hierarchical_flow();
             let srv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             let res = build_igpu_resources(&device, &swap_chain, srv_step, rtv_step, width, height, format)?;
@@ -1037,10 +2068,8 @@ impl IgpuWorker {
                 fence,
                 fence_val: 0,
                 event,
-                flow_root,
-                flow_pso,
-                warp_root,
-                warp_pso,
+                pipes,
+                hierarchical,
                 srv_step,
                 rtv_step,
                 res,
@@ -1077,9 +2106,7 @@ impl IgpuWorker {
         unsafe {
             self.swap_chain.ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))?;
             if self.res.format != format {
-                let (wr, wp) = create_pso_pair(&self.device, WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), format)?;
-                self.warp_root = wr;
-                self.warp_pso = wp;
+                self.pipes.rebuild_warp_for_format(&self.device, format)?;
             }
         }
         self.res = build_igpu_resources(
@@ -1104,79 +2131,16 @@ impl IgpuWorker {
             let _ = self.list.Reset(&self.alloc, None);
             // Flip parity so `curr` becomes previous and the newly uploaded slot becomes `curr`.
             self.parity ^= 1;
-            let curr_tex = if self.parity == 0 { &self.res.tex_b } else { &self.res.tex_a };
-
-            self.list.ResourceBarrier(&[transition(
-                curr_tex,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&self.res.upload),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: self.res.format,
-                            Width: self.res.width,
-                            Height: self.res.height,
-                            Depth: 1,
-                            RowPitch: self.res.row_pitch,
-                        },
-                    },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(curr_tex),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-
-            if self.has_prev {
-                self.list.ResourceBarrier(&[
-                    transition(curr_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-                    transition(&self.res.flow_tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                ]);
-                let rtv = self.res.rtv_heap.GetCPUDescriptorHandleForHeapStart();
-                self.list.OMSetRenderTargets(1, Some(&rtv), false, None);
-                self.list.SetDescriptorHeaps(&[Some(self.res.srv_heap.clone())]);
-                self.list.SetGraphicsRootSignature(&self.flow_root);
-                self.list.SetPipelineState(&self.flow_pso);
-                let c = [1.0f32 / self.res.width as f32, 1.0f32 / self.res.height as f32, 0.0, 0.0];
-                self.list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
-                let mut srv_gpu = self.res.srv_heap.GetGPUDescriptorHandleForHeapStart();
-                srv_gpu.ptr += (self.parity * 3 * self.srv_step) as u64;
-                self.list.SetGraphicsRootDescriptorTable(1, srv_gpu);
-                self.list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                );
-                self.list.RSSetViewports(&[D3D12_VIEWPORT {
-                    Width: self.res.flow_w as f32,
-                    Height: self.res.flow_h as f32,
-                    MaxDepth: 1.0,
-                    ..Default::default()
-                }]);
-                self.list.RSSetScissorRects(&[RECT {
-                    left: 0,
-                    top: 0,
-                    right: self.res.flow_w as i32,
-                    bottom: self.res.flow_h as i32,
-                }]);
-                self.list.DrawInstanced(3, 1, 0, 0);
-                self.list.ResourceBarrier(&[transition(
-                    &self.res.flow_tex,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                )]);
-            } else {
-                self.list.ResourceBarrier(&[transition(
-                    curr_tex,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                )]);
-            }
+            record_upload_and_flow(
+                &self.list,
+                &self.pipes,
+                &self.res,
+                self.srv_step,
+                self.rtv_step,
+                self.parity,
+                self.has_prev,
+                self.hierarchical,
+            );
         }
         self.execute_and_wait();
     }
@@ -1193,43 +2157,18 @@ impl IgpuWorker {
                 D3D12_RESOURCE_STATE_PRESENT,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
             )]);
-            let mut rtv = self.res.rtv_heap.GetCPUDescriptorHandleForHeapStart();
-            rtv.ptr += (1 + idx) * self.rtv_step;
-            self.list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            self.list.SetDescriptorHeaps(&[Some(self.res.srv_heap.clone())]);
-            self.list.SetGraphicsRootSignature(&self.warp_root);
-            self.list.SetPipelineState(&self.warp_pso);
-            let hud_x1 = if hud_rect[2] > 0 {
-                (hud_rect[2] + 4) as f32 / self.res.width as f32
-            } else {
-                0.0
-            };
-            let hud_y1 = if hud_rect[3] > 0 {
-                (hud_rect[3] + 4) as f32 / self.res.height as f32
-            } else {
-                0.0
-            };
-            let c = [t, hud_x1, hud_y1, 1.0f32 / self.res.flow_w as f32];
-            self.list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
-            let mut srv_gpu = self.res.srv_heap.GetGPUDescriptorHandleForHeapStart();
-            srv_gpu.ptr += (self.parity * 3 * self.srv_step) as u64;
-            self.list.SetGraphicsRootDescriptorTable(1, srv_gpu);
-            self.list.IASetPrimitiveTopology(
-                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            record_warp_draw(
+                &self.list,
+                &self.pipes,
+                &self.res,
+                self.srv_step,
+                self.rtv_step,
+                self.parity,
+                idx,
+                t,
+                hud_rect,
+                self.hierarchical,
             );
-            self.list.RSSetViewports(&[D3D12_VIEWPORT {
-                Width: self.res.width as f32,
-                Height: self.res.height as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            }]);
-            self.list.RSSetScissorRects(&[RECT {
-                left: 0,
-                top: 0,
-                right: self.res.width as i32,
-                bottom: self.res.height as i32,
-            }]);
-            self.list.DrawInstanced(3, 1, 0, 0);
             self.list.ResourceBarrier(&[transition(
                 back,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -1336,6 +2275,12 @@ mod tests {
         assert_eq!(parse_multiplier(Some("2")), 2);
         assert_eq!(parse_multiplier(Some(" 3 ")), 3);
         assert_eq!(parse_multiplier(Some("6")), 3);
+        assert!(parse_flow_mode(None));
+        assert!(parse_flow_mode(Some("1")));
+        assert!(!parse_flow_mode(Some("0")));
+        let (est_flow, est_warp) = estimate_uhd630_budget_ms(1280, 720, true);
+        assert!(est_flow <= 8.0, "estimated flow {est_flow:.2} ms > 8 ms");
+        assert!(est_warp <= 4.0, "estimated warp {est_warp:.2} ms > 4 ms");
     }
 
     #[test]
@@ -1344,5 +2289,618 @@ mod tests {
         compile_hlsl(FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), s!("ps_5_1")).unwrap();
         compile_hlsl(WARP_HLSL, s!("igpu_warp"), s!("vs"), s!("vs_5_1")).unwrap();
         compile_hlsl(WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), s!("ps_5_1")).unwrap();
+        compile_hlsl(DOWN_HLSL, s!("igpu_down"), s!("vs"), s!("vs_5_1")).unwrap();
+        compile_hlsl(DOWN_HLSL, s!("igpu_down"), s!("down_rgb_ps"), s!("ps_5_1")).unwrap();
+        compile_hlsl(DOWN_HLSL, s!("igpu_down"), s!("down_pyr_ps"), s!("ps_5_1")).unwrap();
+        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("vs"), s!("vs_5_1")).unwrap();
+        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("coarse_ps"), s!("ps_5_1")).unwrap();
+        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("mid_ps"), s!("ps_5_1")).unwrap();
+        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("fine_ps"), s!("ps_5_1")).unwrap();
+        compile_hlsl(HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), s!("ps_5_1")).unwrap();
+        compile_hlsl(WARP_NEW_HLSL, s!("igpu_warp_new"), s!("vs"), s!("vs_5_1")).unwrap();
+        compile_hlsl(WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), s!("ps_5_1")).unwrap();
+    }
+
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = u32::from((bits >> 15) & 1) << 31;
+        let exp = u32::from((bits >> 10) & 0x1f);
+        let frac = u32::from(bits & 0x3ff);
+        if exp == 0 {
+            if frac == 0 {
+                return f32::from_bits(sign);
+            }
+            let mut f = frac;
+            let mut e = 127i32 - 14;
+            while (f & 0x400) == 0 {
+                f <<= 1;
+                e -= 1;
+            }
+            f &= 0x3ff;
+            return f32::from_bits(sign | ((e as u32) << 23) | (f << 13));
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | (0xff << 23) | (frac << 13));
+        }
+        f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (frac << 13))
+    }
+
+    fn select_intel_test_adapter() -> Option<(IDXGIAdapter1, String)> {
+        // SAFETY: plain DXGI enumeration.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let mut best: Option<(u32, IDXGIAdapter1, String)> = None;
+            let mut i = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(desc) = adapter.GetDesc1() else { continue };
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(&desc.Description)
+                    .trim_end_matches('\0')
+                    .to_owned();
+                let prio = if desc.VendorId == 0x8086 { 2 } else { 1 };
+                if best.as_ref().is_none_or(|(p, ..)| prio > *p) {
+                    best = Some((prio, adapter, name));
+                }
+            }
+            best.map(|(_, a, n)| (a, n))
+        }
+    }
+
+    /// Rich multi-frequency non-periodic textured scene (smooth + medium + sharp features)
+    /// evaluated at continuous world coordinates `(wx, wy)`.
+    fn sample_bg(wx: f32, wy: f32) -> [u8; 4] {
+        let cell_x = (wx / 48.0).floor() as i32;
+        let cell_y = (wy / 48.0).floor() as i32;
+        let mut h = (cell_x.wrapping_mul(374_761_393))
+            .wrapping_add(cell_y.wrapping_mul(668_265_263)) as u32;
+        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+        h ^= h >> 16;
+        let b_r = ((h & 0xff) as f32) / 255.0;
+        let b_g = (((h >> 8) & 0xff) as f32) / 255.0;
+        let b_b = (((h >> 16) & 0xff) as f32) / 255.0;
+        let fx = (wx / 48.0).fract().abs();
+        let fy = (wy / 48.0).fract().abs();
+        let border = if fx < 0.08 || fy < 0.08 { 0.35 } else { 1.0 };
+        let w1 = 0.5 + 0.5 * (wx * 0.017 + wy * 0.011).sin();
+        let w2 = 0.5 + 0.5 * (wx * 0.073 - wy * 0.059 + (wx * 0.009).cos() * 2.0).sin();
+        let w3 = 0.5 + 0.5 * (wx * 0.21 + wy * 0.19).cos();
+        let r = ((0.45 * b_r + 0.25 * w1 + 0.20 * w2 + 0.10 * w3) * border).clamp(0.0, 1.0);
+        let g = ((0.45 * b_g + 0.25 * (1.0 - w1) + 0.20 * w3 + 0.10 * w2) * border).clamp(0.0, 1.0);
+        let b = ((0.45 * b_b + 0.25 * w2 + 0.20 * w1 + 0.10 * (1.0 - w3)) * border).clamp(0.0, 1.0);
+        [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255]
+    }
+
+    /// Distinct high-contrast textured foreground object evaluated in local `(lx, ly)`.
+    fn sample_obj(lx: f32, ly: f32) -> [u8; 4] {
+        let diag = (lx * 0.18 + ly * 0.14).sin() * 0.5 + 0.5;
+        let grid = if ((lx as i32 / 16) + (ly as i32 / 16)) & 1 == 0 { 1.0 } else { 0.45 };
+        let ring = ((lx - 90.0).hypot(ly - 70.0) * 0.22).cos() * 0.5 + 0.5;
+        let r = (0.75 * grid + 0.25 * ring).clamp(0.0, 1.0);
+        let g = (0.20 + 0.65 * diag * grid).clamp(0.0, 1.0);
+        let b = (0.15 + 0.55 * (1.0 - ring)).clamp(0.0, 1.0);
+        [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255]
+    }
+
+    struct Canvas {
+        w: u32,
+        ox: i32,
+        oy: i32,
+        data: Vec<u8>,
+    }
+
+    impl Canvas {
+        fn build(w: u32, h: u32, ox: i32, oy: i32) -> Self {
+            let mut data = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let row = (y * w * 4) as usize;
+                let wy = (y as i32 - oy) as f32;
+                for x in 0..w {
+                    let wx = (x as i32 - ox) as f32;
+                    let p = sample_bg(wx, wy);
+                    let at = row + (x * 4) as usize;
+                    data[at..at + 4].copy_from_slice(&p);
+                }
+            }
+            Self { w, ox, oy, data }
+        }
+
+        fn crop(&self, w: u32, h: u32, pitch: u32, shift_x: i32, shift_y: i32) -> Vec<u8> {
+            let mut buf = vec![0u8; pitch as usize * h as usize];
+            let sx = (self.ox - shift_x) as usize;
+            let sy = (self.oy - shift_y) as usize;
+            let row_bytes = (w * 4) as usize;
+            for y in 0..h as usize {
+                let src_at = ((sy + y) * self.w as usize + sx) * 4;
+                let dst_at = y * pitch as usize;
+                buf[dst_at..dst_at + row_bytes].copy_from_slice(&self.data[src_at..src_at + row_bytes]);
+            }
+            buf
+        }
+    }
+
+    fn render_moving_obj_frame(
+        bg: &[u8],
+        w: u32,
+        h: u32,
+        pitch: u32,
+        obj_x0: u32,
+        obj_y0: u32,
+        obj_w: u32,
+        obj_h: u32,
+    ) -> Vec<u8> {
+        let mut buf = bg.to_vec();
+        for ly in 0..obj_h {
+            let y = obj_y0 + ly;
+            if y >= h {
+                continue;
+            }
+            let row = y as usize * pitch as usize;
+            for lx in 0..obj_w {
+                let x = obj_x0 + lx;
+                if x >= w {
+                    continue;
+                }
+                let p = sample_obj(lx as f32, ly as f32);
+                let at = row + x as usize * 4;
+                buf[at..at + 4].copy_from_slice(&p);
+            }
+        }
+        buf
+    }
+
+    fn psnr_region(got: &[u8], gt: &[u8], pitch: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> f64 {
+        let mut sse = 0.0f64;
+        let mut count = 0u64;
+        for y in y0..y1 {
+            let row = y as usize * pitch as usize;
+            for x in x0..x1 {
+                let at = row + x as usize * 4;
+                for c in 0..3 {
+                    let d = f64::from(got[at + c]) - f64::from(gt[at + c]);
+                    sse += d * d;
+                }
+                count += 3;
+            }
+        }
+        let mse = sse / count.max(1) as f64;
+        if mse < 1e-12 {
+            99.9
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    struct OfflineHarness {
+        queue: ID3D12CommandQueue,
+        alloc: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        fence: ID3D12Fence,
+        fence_val: u64,
+        event: HANDLE,
+        pipes: FgPipelines,
+        res: IgpuResources,
+        srv_step: usize,
+        rtv_step: usize,
+        out_rb: ID3D12Resource,
+        out_rb_ptr: *const u8,
+        out_pitch: u32,
+        flow_rb: ID3D12Resource,
+        flow_rb_ptr: *const u8,
+        flow_pitch: u32,
+        parity: usize,
+    }
+
+    impl OfflineHarness {
+        fn new(adapter: &IDXGIAdapter1, w: u32, h: u32) -> Self {
+            let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+            // SAFETY: standalone offline test device and resources.
+            unsafe {
+                let mut dev_opt: Option<ID3D12Device> = None;
+                D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut dev_opt).unwrap();
+                let device = dev_opt.unwrap();
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .unwrap();
+                list.Close().unwrap();
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                let pipes = FgPipelines::new(&device, fmt).unwrap();
+                let srv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+
+                let def_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let out_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(w),
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                let mut out_opt: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &def_heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &out_desc,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        None,
+                        &mut out_opt,
+                    )
+                    .unwrap();
+                let out_tex = out_opt.unwrap();
+                let res = build_igpu_resources_with_backs(&device, vec![out_tex], srv_step, rtv_step, w, h, fmt).unwrap();
+
+                let make_rb = |bytes: u64| -> (ID3D12Resource, *const u8) {
+                    let rb_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                    let rb_desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: bytes,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    };
+                    let mut r: Option<ID3D12Resource> = None;
+                    device
+                        .CreateCommittedResource(
+                            &rb_heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &rb_desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut r,
+                        )
+                        .unwrap();
+                    let buf = r.unwrap();
+                    let mut p: *mut c_void = std::ptr::null_mut();
+                    buf.Map(0, None, Some(&mut p)).unwrap();
+                    (buf, p.cast())
+                };
+
+                let out_pitch = (w * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                let (out_rb, out_rb_ptr) = make_rb(u64::from(out_pitch) * u64::from(h));
+                let flow_pitch = (res.flow_w * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                let (flow_rb, flow_rb_ptr) = make_rb(u64::from(flow_pitch) * u64::from(res.flow_h));
+
+                Self {
+                    queue,
+                    alloc,
+                    list,
+                    fence,
+                    fence_val: 0,
+                    event,
+                    pipes,
+                    res,
+                    srv_step,
+                    rtv_step,
+                    out_rb,
+                    out_rb_ptr,
+                    out_pitch,
+                    flow_rb,
+                    flow_rb_ptr,
+                    flow_pitch,
+                    parity: 0,
+                }
+            }
+        }
+
+        fn submit_and_wait(&mut self) -> f64 {
+            let t0 = Instant::now();
+            // SAFETY: open command list recorded by this harness.
+            unsafe {
+                self.list.Close().unwrap();
+                self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>().unwrap())]);
+                self.fence_val += 1;
+                self.queue.Signal(&self.fence, self.fence_val).unwrap();
+                if self.fence.GetCompletedValue() < self.fence_val {
+                    self.fence.SetEventOnCompletion(self.fence_val, self.event).unwrap();
+                    WaitForSingleObject(self.event, INFINITE);
+                }
+            }
+            t0.elapsed().as_secs_f64() * 1000.0
+        }
+
+        fn run_pair(
+            &mut self,
+            prev: &[u8],
+            curr: &[u8],
+            t: f32,
+            hierarchical: bool,
+        ) -> (Vec<[f32; 2]>, Vec<u8>, f64, f64) {
+            let frame_bytes = self.res.row_pitch as usize * self.res.height as usize;
+            // SAFETY: upload buffer & resources belong to this harness and are idle between waits.
+            unsafe {
+                // Frame 0 (prev): upload + build pyramid only.
+                std::ptr::copy_nonoverlapping(prev.as_ptr(), self.res.upload_ptr, frame_bytes);
+                self.alloc.Reset().unwrap();
+                self.list.Reset(&self.alloc, None).unwrap();
+                self.parity ^= 1;
+                record_upload_and_flow(
+                    &self.list,
+                    &self.pipes,
+                    &self.res,
+                    self.srv_step,
+                    self.rtv_step,
+                    self.parity,
+                    false,
+                    hierarchical,
+                );
+                self.submit_and_wait();
+
+                // Frame 1 (curr): upload + pyramid + flow (timed!).
+                std::ptr::copy_nonoverlapping(curr.as_ptr(), self.res.upload_ptr, frame_bytes);
+                self.alloc.Reset().unwrap();
+                self.list.Reset(&self.alloc, None).unwrap();
+                self.parity ^= 1;
+                record_upload_and_flow(
+                    &self.list,
+                    &self.pipes,
+                    &self.res,
+                    self.srv_step,
+                    self.rtv_step,
+                    self.parity,
+                    true,
+                    hierarchical,
+                );
+                let flow_ms = self.submit_and_wait();
+
+                // Warp at t (timed!).
+                self.alloc.Reset().unwrap();
+                self.list.Reset(&self.alloc, None).unwrap();
+                self.list.ResourceBarrier(&[transition(
+                    &self.res.backs[0],
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                record_warp_draw(
+                    &self.list,
+                    &self.pipes,
+                    &self.res,
+                    self.srv_step,
+                    self.rtv_step,
+                    self.parity,
+                    0,
+                    t,
+                    [0; 4],
+                    hierarchical,
+                );
+                self.list.ResourceBarrier(&[transition(
+                    &self.res.backs[0],
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let warp_ms = self.submit_and_wait();
+
+                // Readback flow_tex and warped output.
+                self.alloc.Reset().unwrap();
+                self.list.Reset(&self.alloc, None).unwrap();
+                self.list.ResourceBarrier(&[transition(
+                    &self.res.flow_tex,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let dst_out = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.out_rb),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: self.res.format,
+                                Width: self.res.width,
+                                Height: self.res.height,
+                                Depth: 1,
+                                RowPitch: self.out_pitch,
+                            },
+                        },
+                    },
+                };
+                let src_out = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.res.backs[0]),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                self.list.CopyTextureRegion(&dst_out, 0, 0, 0, &src_out, None);
+
+                let dst_flow = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.flow_rb),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R16G16_FLOAT,
+                                Width: self.res.flow_w,
+                                Height: self.res.flow_h,
+                                Depth: 1,
+                                RowPitch: self.flow_pitch,
+                            },
+                        },
+                    },
+                };
+                let src_flow = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.res.flow_tex),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                self.list.CopyTextureRegion(&dst_flow, 0, 0, 0, &src_flow, None);
+                self.list.ResourceBarrier(&[transition(
+                    &self.res.flow_tex,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+                self.submit_and_wait();
+
+                let mut out_img = vec![0u8; self.out_pitch as usize * self.res.height as usize];
+                std::ptr::copy_nonoverlapping(self.out_rb_ptr, out_img.as_mut_ptr(), out_img.len());
+
+                let mut flow = Vec::with_capacity((self.res.flow_w * self.res.flow_h) as usize);
+                for y in 0..self.res.flow_h {
+                    let row = self.flow_rb_ptr.add(y as usize * self.flow_pitch as usize);
+                    for x in 0..self.res.flow_w {
+                        let p = row.add(x as usize * 4);
+                        let ux = u16::from_le_bytes([*p, *p.add(1)]);
+                        let uy = u16::from_le_bytes([*p.add(2), *p.add(3)]);
+                        flow.push([
+                            f16_to_f32(ux) * self.res.width as f32,
+                            f16_to_f32(uy) * self.res.height as f32,
+                        ]);
+                    }
+                }
+                (flow, out_img, flow_ms, warp_ms)
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchical_flow_and_warp_benchmark_on_igpu() {
+        let Some((adapter, name)) = select_intel_test_adapter() else {
+            eprintln!("no hardware adapter available; skipping offline iGPU FG test");
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let mut harn = OfflineHarness::new(&adapter, w, h);
+        let pitch = harn.res.row_pitch;
+        let (fw, fh) = (harn.res.flow_w, harn.res.flow_h);
+        eprintln!("=== Offline iGPU FG Test on {name} ({w}x{h}, flow {fw}x{fh}) ===");
+
+        let canvas = Canvas::build(w + 512, h + 320, 256, 160);
+        let base = canvas.crop(w, h, pitch, 0, 0);
+        // Warm up GPU clocks once.
+        let _ = harn.run_pair(&base, &base, 0.5, true);
+        let _ = harn.run_pair(&base, &base, 0.5, false);
+
+        let shifts: &[(i32, i32)] = &[
+            (0, 0),
+            (10, 0),
+            (50, 0),
+            (120, 0),
+            (200, 0),
+            (0, 120),
+        ];
+        let mut shift_results = Vec::new();
+        for &(dx_i, dy_i) in shifts {
+            let (dx, dy) = (dx_i as f32, dy_i as f32);
+            let prev = &base;
+            let curr = canvas.crop(w, h, pitch, dx_i, dy_i);
+            let gt = canvas.crop(w, h, pitch, dx_i / 2, dy_i / 2);
+
+            let (flow_new, out_new, flow_ms_new, warp_ms_new) = harn.run_pair(prev, &curr, 0.5, true);
+            let (flow_old, out_old, flow_ms_old, warp_ms_old) = harn.run_pair(prev, &curr, 0.5, false);
+
+            let mx = (dx_i.unsigned_abs() / 2) + 16;
+            let my = (dy_i.unsigned_abs() / 2) + 16;
+            let epe = |flow: &[[f32; 2]]| -> f64 {
+                let mut sum = 0.0;
+                let mut n = 0u64;
+                let fx0 = (mx / FLOW_DIV).min(fw / 2);
+                let fy0 = (my / FLOW_DIV).min(fh / 2);
+                for y in fy0..(fh - fy0) {
+                    for x in fx0..(fw - fx0) {
+                        let [vx, vy] = flow[(y * fw + x) as usize];
+                        sum += f64::from((vx - dx).hypot(vy - dy));
+                        n += 1;
+                    }
+                }
+                sum / n.max(1) as f64
+            };
+            let epe_new = epe(&flow_new);
+            let epe_old = epe(&flow_old);
+            let psnr_new = psnr_region(&out_new, &gt, pitch, mx, my, w - mx, h - my);
+            let psnr_old = psnr_region(&out_old, &gt, pitch, mx, my, w - mx, h - my);
+            let psnr_full_new = psnr_region(&out_new, &gt, pitch, 0, 0, w, h);
+            let psnr_full_old = psnr_region(&out_old, &gt, pitch, 0, 0, w, h);
+            eprintln!(
+                "shift ({dx:5.0},{dy:5.0}) px | NEW: EPE={epe_new:5.2}px PSNR(int/full)={psnr_new:5.2}/{psnr_full_new:5.2} dB flow={flow_ms_new:5.2}ms warp={warp_ms_new:4.2}ms | ORIG: EPE={epe_old:6.2}px PSNR(int/full)={psnr_old:5.2}/{psnr_full_old:5.2} dB flow={flow_ms_old:5.2}ms warp={warp_ms_old:4.2}ms"
+            );
+            shift_results.push((dx_i, dy_i, epe_new, psnr_new, psnr_old));
+        }
+
+        // Moving textured object (180x140) shifting +96 px horizontally over static textured background.
+        let (ox0, oy0, ow, oh, odx) = (400u32, 280u32, 180u32, 140u32, 96u32);
+        let prev_m = render_moving_obj_frame(&base, w, h, pitch, ox0, oy0, ow, oh);
+        let curr_m = render_moving_obj_frame(&base, w, h, pitch, ox0 + odx, oy0, ow, oh);
+        let gt_m = render_moving_obj_frame(&base, w, h, pitch, ox0 + odx / 2, oy0, ow, oh);
+
+        let (flow_mn, out_mn, flow_ms_mn, warp_ms_mn) = harn.run_pair(&prev_m, &curr_m, 0.5, true);
+        let (flow_mo, out_mo, flow_ms_mo, warp_ms_mo) = harn.run_pair(&prev_m, &curr_m, 0.5, false);
+
+        // Object interior at t=0.5: [ox0 + 48 + 16 .. ox0 + 48 + ow - 16]
+        let (ix0, iy0) = (ox0 + odx / 2 + 16, oy0 + 16);
+        let (ix1, iy1) = (ox0 + odx / 2 + ow - 16, oy0 + oh - 16);
+        let obj_epe = |flow: &[[f32; 2]]| -> f64 {
+            let mut sum = 0.0;
+            let mut n = 0u64;
+            for y in (iy0 / FLOW_DIV)..(iy1 / FLOW_DIV) {
+                for x in (ix0 / FLOW_DIV)..(ix1 / FLOW_DIV) {
+                    let [vx, vy] = flow[(y * fw + x) as usize];
+                    sum += f64::from((vx - odx as f32).hypot(vy));
+                    n += 1;
+                }
+            }
+            sum / n.max(1) as f64
+        };
+        let bg_epe = |flow: &[[f32; 2]]| -> f64 {
+            let mut sum = 0.0;
+            let mut n = 0u64;
+            for y in 4..(fh - 4) {
+                for x in 4..(fw - 4) {
+                    let px = x * FLOW_DIV;
+                    let py = y * FLOW_DIV;
+                    if px >= ox0 - 24 && px <= ox0 + odx + ow + 24 && py >= oy0 - 24 && py <= oy0 + oh + 24 {
+                        continue;
+                    }
+                    let [vx, vy] = flow[(y * fw + x) as usize];
+                    sum += f64::from(vx.hypot(vy));
+                    n += 1;
+                }
+            }
+            sum / n.max(1) as f64
+        };
+        let obj_epe_new = obj_epe(&flow_mn);
+        let obj_epe_old = obj_epe(&flow_mo);
+        let bg_epe_new = bg_epe(&flow_mn);
+        let bg_epe_old = bg_epe(&flow_mo);
+        let psnr_obj_new = psnr_region(&out_mn, &gt_m, pitch, ix0, iy0, ix1, iy1);
+        let psnr_obj_old = psnr_region(&out_mo, &gt_m, pitch, ix0, iy0, ix1, iy1);
+        let psnr_all_new = psnr_region(&out_mn, &gt_m, pitch, 16, 16, w - 16, h - 16);
+        let psnr_all_old = psnr_region(&out_mo, &gt_m, pitch, 16, 16, w - 16, h - 16);
+        eprintln!(
+            "moving obj (+96px)    | NEW: objEPE={obj_epe_new:5.2}px bgEPE={bg_epe_new:4.2}px PSNR(obj/all)={psnr_obj_new:5.2}/{psnr_all_new:5.2} dB flow={flow_ms_mn:5.2}ms warp={warp_ms_mn:4.2}ms | ORIG: objEPE={obj_epe_old:6.2}px bgEPE={bg_epe_old:4.2}px PSNR(obj/all)={psnr_obj_old:5.2}/{psnr_all_old:5.2} dB flow={flow_ms_mo:5.2}ms warp={warp_ms_mo:4.2}ms"
+        );
+        for (dx_i, dy_i, epe_new, psnr_new, psnr_old) in shift_results {
+            assert!(
+                epe_new < 2.0,
+                "new flow EPE too high for shift ({dx_i},{dy_i}): {epe_new:.2} px"
+            );
+            if dx_i.abs() >= 50 || dy_i.abs() >= 50 {
+                assert!(
+                    psnr_new > psnr_old + 8.0,
+                    "expected new PSNR ({psnr_new:.2}) >> orig ({psnr_old:.2}) on shift ({dx_i},{dy_i})"
+                );
+            }
+        }
+        assert!(obj_epe_new < 3.0, "moving object EPE too high: {obj_epe_new:.2} px");
+        assert!(bg_epe_new < 0.5, "static background EPE too high: {bg_epe_new:.2} px");
+        assert!(
+            psnr_obj_new > psnr_obj_old + 8.0,
+            "expected new object PSNR ({psnr_obj_new:.2}) >> orig ({psnr_obj_old:.2})"
+        );
     }
 }
