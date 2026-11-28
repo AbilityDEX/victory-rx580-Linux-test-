@@ -4737,6 +4737,9 @@ impl State {
                     ) {
                         return false;
                     }
+                    if crate::toggled!("VICTORY_MESH_BATCH_SYNC") {
+                        list.twins_written();
+                    }
                     let tested = if self.depth_state == DEPTH_READ {
                         self.depth
                     } else {
@@ -4753,6 +4756,9 @@ impl State {
                         ) {
                             return false;
                         }
+                    }
+                    if crate::toggled!("VICTORY_MESH_BATCH_SYNC") {
+                        list.twins_written();
                     }
                     let depth_read = TESTED_DEPTH.get().1;
                     let ctrl = [0u32, capacity, 0, 0];
@@ -4796,6 +4802,9 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         pipeline_raw: self.pipeline,
                     });
+                    if crate::toggled!("VICTORY_MESH_BATCH_SYNC") {
+                        self.drew(list, Some(p));
+                    }
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     return true;
                 }
