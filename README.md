@@ -4,12 +4,36 @@ This branch is **Simo's (@Nharzallah) fork of VIctory** (SimLauncher source, as 
 
 **Not stable yet.** Tested on one PC only (RX 580 8 GB, i5-9600K, 32 GB RAM, Windows 10):
 
-- The GPU can hang (Windows driver reset). Last run: after 22 minutes. An earlier run froze the whole PC and needed a reboot. Save your work before you start it.
-- Stretched meshes near NPCs. Not known yet if the clamp batch causes it: `VICTORY_MESH_CLAMP_BATCH=0` turns that change off.
+- The GPU can hang (Windows driver reset) after 5 to 22 minutes, often in fights and shootings. One run froze the whole PC and needed a reboot. Save your work before you start it.
+- Freezes of 5 to 7 seconds were seen in the last test, cause not known yet.
 - Textures can be missing, and there are stutters when new areas load.
 - About 20 GB of RAM in use.
 
 No game files are included and none will be. You need your own copy.
+
+## Stretched meshes near NPCs
+
+Fixed here by settings, no code change (2026-11-29):
+
+| Settings | Meshes near NPCs | Card busy | Frame time |
+|---|---|---|---|
+| `VICTORY_RELAY=2 VICTORY_CARD_STEPS=2` | stretched | 96% | 156 ms (720p) |
+| `VICTORY_RELAY=1` | clean | 62 to 65% | 206 ms (720p) |
+| `VICTORY_RELAY=2 VICTORY_CARD_STEPS=0` | clean | 64% | 226 ms (720p) |
+| `VICTORY_RELAY=2 VICTORY_CARD_STEPS=0 VICTORY_FILL_TITLE=1` | clean | 86% | 202 ms (1080p) |
+| **`VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 VICTORY_FILL_TITLE=1`** | clean so far | 95% | 175 ms (1080p) |
+
+Medians at 3,800 to 4,400 draws, one RX 580, one session each, scenes not identical, some sessions were being recorded: take the numbers as rough. The cause is the constant fills done on the card (`VICTORY_CARD_STEPS`): about 3,300 of them a frame, with `VICTORY_FILL_TITLE=1` only 0 to 220 are left. "Clean so far" is one session of 9 minutes.
+
+## Running it
+
+`rx580/run_rx580.ps1` has all the settings used in the last test (PowerShell, not as administrator). Build first, put `D3D12Core.dll` in a `D3D12` folder next to `victory.exe`, then:
+
+```powershell
+.\rx580\run_rx580.ps1 -GameDir D:\path\to\game
+```
+
+That is the configuration behind the last row above (5 to 9 fps at 1080p output, 2/3 render scale). It turns sun shadows, sound decoding and many quality settings off; see the switches at the top of the file. The quality patches follow ToLIManl/VIctory-Hydra's engine.rs.
 
 ## What is on top of Simo's source
 
