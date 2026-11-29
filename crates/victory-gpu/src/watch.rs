@@ -339,19 +339,240 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// Page number -> the stamps of the copies that hold it ([`Stamp`]):
+    /// a note of the page takes from each what it said of the page.
+    holders: Holders,
 }
 
-/// Read by many threads at once (a submission's refreshes run on several),
-/// written only to note an answer: the kernel is asked, and view memory
-/// guarded, with the range held in [`ASKING`] and not under this lock. Under
-/// one lock for all of it those threads ran one at a time: 22 of 96 looks at
-/// the submitting thread, and one in six of those at the six threads beside
-/// it, found it waiting for that lock (run pooloff1).
+impl Journal {
+    /// Before a note of `page`: the stamps of the copies that hold it lose
+    /// what they say of it ([`Stamp`]).
+    fn unstamp(&self, page: usize) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let Some(holders) = self.holders.get(&page) else {
+            return;
+        };
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        for holder in holders {
+            // SAFETY: a stamp is in the index from its registration to its
+            // copy's drop, which takes it out under this lock first.
+            let stamp = unsafe { &*holder.stamp };
+            let word = stamp.word.load(Relaxed);
+            if word == 0 {
+                continue;
+            }
+            // The page's bytes as offsets of the copy (its first page may
+            // begin before the copy).
+            let (lo, hi) = ((page * PAGE).saturating_sub(holder.base), (page + 1) * PAGE - holder.base);
+            let (from, to) = Stamp::unpack(word);
+            if from < hi && lo < to {
+                stamp.word.store(0, Release);
+                STAMPS[1].fetch_add(1, Relaxed);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        STAMPS[4].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// Page `page` was found written by asking `now`: the parts in `parts`
+    /// (a bit each). Unstamps any copy holding it before noting.
+    fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        if !self.holders.is_empty() {
+            self.unstamp(page);
+        }
+        self.notes.note(page, parts, now)
+    }
+}
+
+type Holders = std::collections::HashMap<usize, Vec<Holder>, std::hash::BuildHasherDefault<PageHash>>;
+
+/// A copy's stamp in [`Journal::holders`], and the title address its
+/// offsets count from.
+struct Holder {
+    stamp: *const Stamp,
+    base: usize,
+}
+
+// SAFETY: the stamp is atomics, read and written by any thread; it is taken
+// out of the index before its copy is dropped ([`stamp_unregister`]).
+unsafe impl Send for Holder {}
+// SAFETY: as above.
+unsafe impl Sync for Holder {}
+
+/// What of a host copy (offsets `[from, to)`) is known to hold every write
+/// of the title's memory there that the journal holds, packed `from << 32 |
+/// to`; 0 for nothing (`VICTORY_REFRESH_STAMPS`, [`stamps_on`]).
+#[derive(Default)]
+pub(crate) struct Stamp {
+    word: std::sync::atomic::AtomicU64,
+    registered: std::sync::atomic::AtomicBool,
+}
+
+impl Stamp {
+    fn pack(from: usize, to: usize) -> u64 {
+        (from as u64) << 32 | to as u64
+    }
+
+    fn unpack(word: u64) -> (usize, usize) {
+        ((word >> 32) as usize, (word & 0xffff_ffff) as usize)
+    }
+
+    /// Whether the copy is in the index.
+    pub(crate) fn registered(&self) -> bool {
+        self.registered.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether offsets `[from, to)` lie in what the stamp holds.
+    pub(crate) fn covers(&self, from: usize, to: usize) -> bool {
+        let word = self.word.load(std::sync::atomic::Ordering::Acquire);
+        let (f, t) = Stamp::unpack(word);
+        word != 0 && f <= from && to <= t
+    }
+
+    /// Offsets `[from, to)` were found to hold everything: with the
+    /// journal's lock held, so that no note comes between the look and
+    /// this. Joined to what it holds if they touch, else instead of it.
+    fn extend(&self, from: usize, to: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        if from >= to || !self.registered.load(Acquire) {
+            return;
+        }
+        let mut was = self.word.load(Acquire);
+        loop {
+            let (f, t) = Stamp::unpack(was);
+            let now = if was != 0 && f <= to && from <= t { Stamp::pack(f.min(from), t.max(to)) } else { Stamp::pack(from, to) };
+            if now == was {
+                return;
+            }
+            match self.word.compare_exchange_weak(was, now, AcqRel, Acquire) {
+                Ok(_) => {
+                    STAMPS[2].fetch_add(1, Relaxed);
+                    return;
+                }
+                Err(there) => was = there,
+            }
+        }
+    }
+}
+
+/// The most bytes of a copy that is stamped.
+pub(crate) const STAMP_MOST: usize = 64 << 20;
+
+/// Since the last frame line: refreshes skipped by their stamps, stamps
+/// cleared by notes, stamps set or widened, copies registered, and the
+/// nanoseconds of clearing under the journal's write lock.
+pub(crate) static STAMPS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// A copy of `[start, end)` whose stamp is `stamp` goes into the index.
+pub(crate) fn stamp_register(stamp: &Stamp, start: usize, end: usize) {
+    if start >= end || end - start > STAMP_MOST {
+        return;
+    }
+    let mut j = journal_mut();
+    if stamp.registered.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    for page in start / PAGE..end.div_ceil(PAGE) {
+        j.holders.entry(page).or_default().push(Holder { stamp: std::ptr::from_ref(stamp), base: start });
+    }
+    stamp.registered.store(true, std::sync::atomic::Ordering::Release);
+    STAMPS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The copy of `[start, end)` whose stamp is `stamp` is going: out of the index.
+pub(crate) fn stamp_unregister(stamp: &Stamp, start: usize, end: usize) {
+    if !stamp.registered() {
+        return;
+    }
+    let mut j = journal_mut();
+    for page in start / PAGE..end.div_ceil(PAGE) {
+        let gone = j.holders.get_mut(&page).is_some_and(|holders| {
+            holders.retain(|h| !std::ptr::eq(h.stamp, stamp));
+            holders.is_empty()
+        });
+        if gone {
+            j.holders.remove(&page);
+        }
+    }
+    stamp.word.store(0, std::sync::atomic::Ordering::Release);
+    stamp.registered.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether copies keep stamps (`VICTORY_REFRESH_STAMPS=1`). Needs the light refreshes.
+pub(crate) fn stamps_armed() -> bool {
+    #[cfg(test)]
+    if STAMPS_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+        return light();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        let named = crate::ab::bit("VICTORY_REFRESH_STAMPS").is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let named = false;
+        light() && (named || crate::toggled!("VICTORY_REFRESH_STAMPS"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) static STAMPS_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) static SUBMITTING: Mutex<()> = Mutex::new(());
+
+/// Whether a submission's refreshes that their copies' stamps say are fresh are skipped now.
+pub(crate) fn stamps_on() -> bool {
+    if !stamps_armed() {
+        return false;
+    }
+    #[cfg(test)]
+    if STAMPS_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_REFRESH_STAMPS") {
+        return on;
+    }
+    true
+}
+
+static STANDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the submission's standing asking holds, as it stood when taken.
+pub(crate) struct Standing {
+    id: u64,
+    ranges: Vec<(usize, usize)>,
+}
+
+/// The standing asking, for a submission's refreshes ([`Stamp`]).
+pub(crate) fn standing() -> Standing {
+    let j = journal();
+    let id = STANDING.load(std::sync::atomic::Ordering::Acquire);
+    if !j.kept || id == 0 {
+        return Standing { id: 0, ranges: Vec::new() };
+    }
+    Standing { id, ranges: j.ahead.ranges.clone() }
+}
+
+impl Standing {
+    /// Whether the asking still stands and holds `[start, end)`.
+    pub(crate) fn holds(&self, start: usize, end: usize) -> bool {
+        if self.id == 0 || STANDING.load(std::sync::atomic::Ordering::Acquire) != self.id {
+            return false;
+        }
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let past = self.ranges.partition_point(|&(s, _)| s <= first);
+        past != 0 && self.ranges[past - 1].1 >= last
+    }
+}
+
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     notes: Notes::new(),
     ahead: Ahead::new(),
     ahead_asked: 0,
     kept: false,
+    holders: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 
 /// The page ranges of [`Journal::ahead`], by their starts, and for each the
@@ -821,7 +1042,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     j.ahead.set(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
-        j.notes.note(page, parts, now);
+        j.note(page, parts, now);
     }
 }
 
@@ -829,6 +1050,14 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
 /// asking with a number taken now, holding the journal shared and their
 /// parts for writing; the number.
 fn note_shared(written: &[(usize, u16)]) -> u64 {
+    if stamps_armed() && !written.is_empty() {
+        let j = journal();
+        if !j.holders.is_empty() {
+            for &(page, _) in written {
+                j.unstamp(page);
+            }
+        }
+    }
     let j = journal();
     let mut held = j.notes.hold(shards_of_pages(written.iter().map(|w| w.0)), true);
     let now = next_asking();
@@ -1106,16 +1335,18 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         j.ahead_asked = now;
         j.kept = !ahead.is_empty();
         j.ahead.set(ahead);
+        STANDING.store(if j.kept { now } else { 0 }, std::sync::atomic::Ordering::Release);
         return;
     }
     let mut j = journal_mut();
     let now = next_asking();
     j.ahead_asked = now;
     for (page, parts) in written {
-        j.notes.note(page, parts, now);
+        j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
     j.ahead.set(ahead);
+    STANDING.store(if j.kept { now } else { 0 }, std::sync::atomic::Ordering::Release);
 }
 
 /// Diagnostics: the ranges a submission's asking asks about alone
@@ -1171,6 +1402,7 @@ pub(crate) fn ask_once_end() {
     if j.kept {
         j.kept = false;
         j.ahead.clear();
+        STANDING.store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1194,11 +1426,11 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // until the next asking copy the pages again.
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.notes.note(page, WHOLE, now);
+        j.note(page, WHOLE, now);
     }
     for (_, others) in elsewhere(at, len) {
         for other in others {
-            j.notes.note(other / PAGE, WHOLE, now);
+            j.note(other / PAGE, WHOLE, now);
         }
     }
 }
@@ -1336,6 +1568,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         // Renderer port #7: shared, the range's parts held for writing (the
         // range is held too: no other asking notes any of it meanwhile).
         let j = journal();
+        if stamps_armed() && !j.holders.is_empty() {
+            for &(page, _) in &pages {
+                j.unstamp(page);
+            }
+        }
         let mut held = j.notes.hold(shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0)), true);
         let now = next_asking();
         for &(page, parts) in &pages {
@@ -1347,7 +1584,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
-            j.notes.note(page, parts, now);
+            j.note(page, parts, now);
         }
         (now, j.notes.range(first, last))
     };
@@ -1366,7 +1603,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+///
+/// `stamp`: the copy's stamp and the title address its offsets count from,
+/// which takes the range if the answer is yes ([`Stamp`]).
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, stamp: Option<(&Stamp, usize)>) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1381,8 +1621,48 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    let same = (ranged != 0 || taken.iter().all(|&at| at != 0))
+        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
+    // (The journal's lock still held: no note in between.)
+    if same && let Some((stamp, at)) = stamp {
+        stamp.extend(start - at, end - at);
+    }
+    drop(j);
+    same
+}
+
+/// Whether nothing of `[start, end)` can have been written since an asking
+/// noted it in the journal, by the blocks' bits ([`PUBLISHED`]).
+pub(crate) fn published_now(start: usize, end: usize) -> bool {
+    published(start, end)
+}
+
+/// Diagnostics: the asking that last found `page` written (0: none).
+pub(crate) fn last_write(page: usize) -> u64 {
+    journal().notes.range(page, page + 1).into_iter().next().map_or(0, |(_, write)| write)
+}
+
+/// The line of the stamps ([`STAMPS`]), per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamp_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !stamps_armed() {
+        return;
+    }
+    let s: Vec<f64> = STAMPS.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+    let (pages, entries) = {
+        let j = journal();
+        (j.holders.len(), j.holders.values().map(Vec::len).sum::<usize>())
+    };
+    tracing::info!(
+        "refresh stamps per frame (VICTORY_REFRESH_STAMPS {}): {:.0} refreshes skipped, {:.0} stamps cleared by notes ({:.3} ms of it under the journal's write lock), {:.0} set or widened, {:.1} copies registered; {pages} pages, {entries} stamps in the index",
+        if stamps_on() { "on" } else { "off" },
+        s[0],
+        s[1],
+        s[4] / 1e6,
+        s[2],
+        s[3],
+    );
 }
 
 impl Tracked {
@@ -2623,6 +2903,14 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         if port_journal() {
             // Renderer port #7: shared, the parts of its pages held.
             let j = journal();
+            if stamps_armed() && !j.holders.is_empty() {
+                for &(block, _) in &blocks {
+                    j.unstamp(block);
+                }
+                for other in others() {
+                    j.unstamp(other);
+                }
+            }
             let mut held = j.notes.hold(shards_of_pages(blocks.iter().map(|b| b.0).chain(others())), true);
             let now = next_asking();
             noted = now;
@@ -2638,10 +2926,10 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             let now = next_asking();
             noted = now;
             for (block, parts) in blocks {
-                before.push((block, j.notes.note(block, parts, now)));
+                before.push((block, j.note(block, parts, now)));
             }
             for other in others() {
-                j.notes.note(other, WHOLE, now);
+                j.note(other, WHOLE, now);
             }
         }
     }
@@ -3961,6 +4249,212 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// A look at `[start, end)` as a copy beginning at `copy` (on a page
+    /// line), whose pages were taken at `copied`, makes it ([`nothing_new`],
+    /// which stamps on a yes).
+    fn look(stamp: &Stamp, copy: usize, start: usize, end: usize, copied: &[u64]) -> bool {
+        nothing_new(start, end, copy / PAGE, copied, 0, Some((stamp, copy)))
+    }
+
+    /// The submission's asking of `[start, end)`, made until it stands (a
+    /// test beside may end it): the number it stands at.
+    fn standing_asking(start: usize, end: usize) -> u64 {
+        for _ in 0..1000 {
+            ask_once(&[(start, end)]);
+            if let Some((now, _)) = asked(start, end) {
+                return now;
+            }
+            std::thread::yield_now();
+        }
+        panic!("the asking never stood");
+    }
+
+    /// Invariant 2: a look that found nothing new stamps under the journal's
+    /// lock, so a note that comes while looks go on is never followed by a
+    /// stamp of what it noted (the copy did not take the page again, so no
+    /// later look finds it the same either). In view memory, known by its
+    /// bits: submissions' askings (`ask_once`) are made one at a time, and
+    /// other tests make theirs.
+    #[test]
+    fn a_note_beside_looks_leaves_no_stamp_of_its_page() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const PAGES: usize = 4;
+        let (section, p, other) = two_views(PAGES * BLOCK);
+        let (start, end) = (p, p + PAGES * PAGE);
+        let stamp: &'static Stamp = Box::leak(Box::default());
+        stamp_register(stamp, start, end);
+        // The asking the copy took each page at: only ever raised, so a look
+        // that reads some old and some new sees no page newer than it is.
+        let copied: [std::sync::atomic::AtomicU64; PAGES] = Default::default();
+        let take = |now: u64| copied.iter().for_each(|c| c.store(now, Ordering::Relaxed));
+        let stop = AtomicBool::new(false);
+        // Also when an assertion fails here.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        std::thread::scope(|s| {
+            let _stop = Stop(&stop);
+            for t in 0..2 {
+                let (copied, stop) = (&copied, &stop);
+                s.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let copied = copied.each_ref().map(|c| c.load(Ordering::Relaxed));
+                        let (from, to) = if t == 0 { (start, end) } else { (start + PAGE + 100, end - 100) };
+                        look(stamp, start, from, to, &copied);
+                        // (Not so often that nobody else gets the journal.)
+                        std::thread::yield_now();
+                    }
+                });
+            }
+            // The copy takes all of it: the asking that guards it, then one
+            // that finds it clean, whose number the copy took it at.
+            let took = || {
+                writes(start, end, true).expect("a view");
+                writes(start, end, true).expect("a view").0
+            };
+            for round in 0..40 {
+                take(took());
+                let mut stamped = false;
+                for _ in 0..100_000 {
+                    if stamp.covers(0, PAGES * PAGE) {
+                        stamped = true;
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                assert!(stamped, "round {round}: never stamped");
+                let k = round % PAGES;
+                // The title writes the page (the fault opens it), and the
+                // next asking notes it.
+                // SAFETY: the test's view, opened by the handler.
+                unsafe { ((p + k * PAGE + 64) as *mut u8).write_volatile(round as u8) };
+                let (now, told) = writes(start, end, true).expect("a view");
+                let page = (k * PAGE, (k + 1) * PAGE);
+                assert!(
+                    !stamp.covers(page.0, page.0 + 1),
+                    "round {round}: page {k} stamped after its note: stamp {:?}, told {told:?} at {now}, copied {:?}, published {}",
+                    Stamp::unpack(stamp.word.load(Ordering::Relaxed)),
+                    copied.each_ref().map(|c| c.load(Ordering::Relaxed)),
+                    published(start, end),
+                );
+                for _ in 0..200 {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    !stamp.covers(page.0, page.1),
+                    "round {round}: page {k} stamped again with nothing taken: stamp {:?}, journal {:?}, copied {:?}",
+                    Stamp::unpack(stamp.word.load(Ordering::Relaxed)),
+                    (0..PAGES).map(|i| journal().written.get(start / PAGE + i)).collect::<Vec<_>>(),
+                    copied.each_ref().map(|c| c.load(Ordering::Relaxed)),
+                );
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        stamp_unregister(stamp, start, end);
+        drop_views(section, &[p, other], PAGES * BLOCK);
+    }
+
+    /// Invariant 5: a copy's stamp leaves the index when unregistered, and
+    /// says nothing after.
+    #[test]
+    fn an_unregistered_stamp_is_out_of_the_index() {
+        let stamp: &'static Stamp = Box::leak(Box::default());
+        // Far from any test's memory.
+        let (start, end) = ((1 << 45) + 3 * PAGE + 10, (1 << 45) + 6 * PAGE);
+        stamp_register(stamp, start, end);
+        assert!(stamp.registered());
+        let ours = |page: usize| journal().holders.get(&page).is_some_and(|h| h.iter().any(|h| std::ptr::eq(h.stamp, stamp)));
+        assert!((start / PAGE..end.div_ceil(PAGE)).all(ours));
+        stamp.extend(0, 100);
+        stamp_unregister(stamp, start, end);
+        assert!(!stamp.registered() && !stamp.covers(0, 1));
+        assert!(!(start / PAGE..end.div_ceil(PAGE)).any(ours));
+        // A copy too big for a stamp is never registered.
+        stamp_register(stamp, start, start + STAMP_MOST + 1);
+        assert!(!stamp.registered());
+    }
+
+    /// Invariant 4, write-watched memory: what the standing asking holds is
+    /// known while it stands, and not once it ends (a step of ours wrote
+    /// title memory where nobody told the journal).
+    #[test]
+    fn the_standing_asking_holds_its_ranges_until_it_ends() {
+        // SAFETY: a write-watched allocation of the test's, never given back.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let mut held = false;
+        for _ in 0..1000 {
+            let _one = SUBMITTING.lock().unwrap_or_else(|e| e.into_inner());
+            ask_once(&[(p, p + 2 * PAGE)]);
+            let standing = standing();
+            if !standing.holds(p, p + 2 * PAGE) {
+                // (A test beside ended it.)
+                continue;
+            }
+            assert!(!standing.holds(p, p + 3 * PAGE), "more than was asked");
+            ask_once_end();
+            assert!(!standing.holds(p, p + PAGE), "the asking ended");
+            held = true;
+            break;
+        }
+        assert!(held);
+    }
+
+    /// Invariants 1 and 4 for view memory: a copy's stamp of a guarded view
+    /// is known by the blocks' bits; a write through another view of the
+    /// same pages takes the bits, and the next asking's note the stamp; so
+    /// do our own writes told at the other view, and what is landed there
+    /// beside the guards.
+    #[test]
+    fn writes_through_another_view_take_a_stamps_freshness() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let stamp: &'static Stamp = Box::leak(Box::default());
+        stamp_register(stamp, two, two + SIZE);
+        let cleared = || stamp.word.load(std::sync::atomic::Ordering::Relaxed) == 0;
+        // The copy of `two` takes it, and a look stamps it.
+        let take = || {
+            writes(two, two + SIZE, true).expect("a view");
+            let (now, _) = writes(two, two + SIZE, true).expect("a view");
+            assert!(published(two, two + SIZE));
+            assert!(look(stamp, two, two, two + SIZE, &[now, now]));
+            assert!(stamp.covers(0, SIZE) && published_now(two, two + SIZE));
+        };
+        take();
+        // The title writes through the other view: the bits go at once.
+        // SAFETY: the other view, opened by the handler.
+        unsafe { ((one + BLOCK + 8) as *mut u8).write(1) };
+        assert!(!published_now(two + BLOCK, two + SIZE), "the write opened every view");
+        // The next asking notes it, and that takes the stamp.
+        writes(two, two + SIZE, true).expect("a view");
+        assert!(cleared());
+        take();
+        // What shaders wrote, landed beside the guards at the other view.
+        landed_beside(&[one / 4096 + 3], &[(one + 3 * 4096, 16)]);
+        assert!(cleared());
+        take();
+        // A title copy of ours at the other view while an asking stands.
+        let mut told = false;
+        for _ in 0..1000 {
+            // SAFETY: a write-watched allocation of the test's, kept.
+            let w = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+            let _one = SUBMITTING.lock().unwrap_or_else(|e| e.into_inner());
+            standing_asking(w, w + PAGE);
+            wrote(one + BLOCK + 100, 8);
+            ask_once_end();
+            if cleared() {
+                told = true;
+                break;
+            }
+        }
+        assert!(told, "never noted at the other view");
+        stamp_unregister(stamp, two, two + SIZE);
+        drop_views(section, &[one, two], SIZE);
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
