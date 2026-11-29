@@ -705,6 +705,34 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// How badly the two frames agree along `m`, with the patch's own change of
+// brightness taken out: a picture that fades in or out, standing still, agrees
+// best along zero. (Without that a dark fade matched random patches, and the
+// loading screen's picture came out in smears.)
+float mismatch(float2 uv, float2 m) {
+    float2 o = 0.75 * float2(inv_fw, inv_fh);
+    float2 k[5] = { float2(0, 0), float2(o.x, o.y), float2(-o.x, o.y), float2(o.x, -o.y), float2(-o.x, -o.y) };
+    float2 a = uv - m * t;
+    float2 b = uv + m * (1.0 - t);
+    float3 P[5];
+    float3 C[5];
+    float3 mp = 0;
+    float3 mc = 0;
+    [unroll] for (int i = 0; i < 5; i++) {
+        P[i] = prev_tex.SampleLevel(lin, saturate(a + k[i]), 0).rgb;
+        C[i] = curr_tex.SampleLevel(lin, saturate(b + k[i]), 0).rgb;
+        mp += P[i];
+        mc += C[i];
+    }
+    mp *= 0.2;
+    mc *= 0.2;
+    // A fade scales the picture: its contrast too.
+    const float3 L = float3(0.299, 0.587, 0.114);
+    float g = clamp((dot(mc, L) + 0.01) / (dot(mp, L) + 0.01), 0.6, 1.6667);
+    float3 e = 0;
+    [unroll] for (int j = 0; j < 5; j++) e += abs((P[j] - mp) * g - (C[j] - mc));
+    return dot(e, L) * 0.2 + 0.1 * dot(abs(mp * g - mc), L);
+}
 [RootSignature(RS)]
 float4 warp_ps(V v) : SV_Target {
     if (t >= 0.999) {
@@ -727,7 +755,15 @@ float4 warp_ps(V v) : SV_Target {
     float s_l = dot(cand_l, cand_l); if (s_l > best * 1.3) { best = s_l; nb = cand_l; }
     float s_d = dot(cand_d, cand_d); if (s_d > best * 1.3) { best = s_d; nb = cand_d; }
     float s_u = dot(cand_u, cand_u); if (s_u > best * 1.3) { best = s_u; nb = cand_u; }
-    mv = lerp(mv, nb, 0.6);
+    float e_mv = mismatch(v.uv, mv);
+    // Taken only where the frames agree better along it.
+    [branch] if (dot(nb - mv, nb - mv) > 1e-8) {
+        float e_nb = mismatch(v.uv, nb);
+        float take = smoothstep(-0.002, 0.006, e_mv - e_nb);
+        mv = lerp(mv, nb, take);
+        e_mv = lerp(e_mv, e_nb, take);
+    }
+    float e_0 = mismatch(v.uv, float2(0, 0));
 
     float2 uv_p = v.uv - mv * t;
     float2 uv_c = v.uv + mv * (1.0 - t);
@@ -760,10 +796,15 @@ float4 warp_ps(V v) : SV_Target {
     float3 one = lerp(c0, c1, smoothstep(0.35, 0.65, tc / max(tp + tc, 1e-5)));
     float3 warped = lerp(both, one, smoothstep(0.06, 0.16, diff));
 
-    // Where neither side is trusted: the nearest real frame, unwarped.
-    float3 near_real = t < 0.5 ? prev_tex.SampleLevel(lin, v.uv, 0).rgb : curr_tex.SampleLevel(lin, v.uv, 0).rgb;
+    // Where neither side is trusted, or moving explains the frames no better
+    // than standing still: the frames where they stand, blended; the nearest
+    // alone where they differ much (no ghosts).
+    float3 p_0 = prev_tex.SampleLevel(lin, v.uv, 0).rgb;
+    float3 c_0 = curr_tex.SampleLevel(lin, v.uv, 0).rgb;
+    float still = dot(abs(p_0 - c_0), float3(0.299, 0.587, 0.114));
+    float3 near_real = lerp(lerp(p_0, c_0, t), t < 0.5 ? p_0 : c_0, smoothstep(0.06, 0.16, still));
     float trust = max(max(wp, wc), coh * 0.5) * (mv_mag < 0.0005 ? 1.0 : saturate(coh + 0.35));
-    trust = saturate(trust * 1.4);
+    trust = saturate(trust * 1.4) * smoothstep(0.0005 + 0.04 * e_0, 0.002 + 0.18 * e_0, e_0 - e_mv);
     return float4(lerp(near_real, warped, trust), 1.0);
 }
 "#;
@@ -3114,6 +3155,19 @@ mod tests {
         eprintln!(
             "moving obj (+96px)    | NEW: objEPE={obj_epe_new:5.2}px bgEPE={bg_epe_new:4.2}px PSNR(obj/all)={psnr_obj_new:5.2}/{psnr_all_new:5.2} dB flow={flow_ms_mn:5.2}ms warp={warp_ms_mn:4.2}ms | ORIG: objEPE={obj_epe_old:6.2}px bgEPE={bg_epe_old:4.2}px PSNR(obj/all)={psnr_obj_old:5.2}/{psnr_all_old:5.2} dB flow={flow_ms_mo:5.2}ms warp={warp_ms_mo:4.2}ms"
         );
+        let mut fades = Vec::new();
+        // A dark picture that stands still and fades in (the loading screen): the
+        // frame between is the mean of the two.
+        for (from, to) in [(0.10f32, 0.13f32), (0.13, 0.10), (0.30, 0.40), (0.10, 0.105)] {
+            let dim = |k: f32| base.iter().map(|&v| (f32::from(v) * k + 8.0).round() as u8).collect::<Vec<u8>>();
+            let (prev_f, curr_f, gt_f) = (dim(from), dim(to), dim((from + to) * 0.5));
+            let (_, out_fn, _, warp_ms_f) = harn.run_pair(&prev_f, &curr_f, 0.5, true);
+            let (_, out_fo, _, _) = harn.run_pair(&prev_f, &curr_f, 0.5, false);
+            let psnr_fn = psnr_region(&out_fn, &gt_f, pitch, 16, 16, w - 16, h - 16);
+            let psnr_fo = psnr_region(&out_fo, &gt_f, pitch, 16, 16, w - 16, h - 16);
+            eprintln!("still fade {from:.3}->{to:.3} | NEW: PSNR={psnr_fn:5.2} dB warp={warp_ms_f:4.2}ms | ORIG: PSNR={psnr_fo:5.2} dB");
+            fades.push((from, to, psnr_fn));
+        }
         for (dx_i, dy_i, epe_new, psnr_new, psnr_old) in shift_results {
             assert!(
                 epe_new < 2.0,
@@ -3125,6 +3179,9 @@ mod tests {
                     "expected new PSNR ({psnr_new:.2}) >> orig ({psnr_old:.2}) on shift ({dx_i},{dy_i})"
                 );
             }
+        }
+        for (from, to, psnr) in fades {
+            assert!(psnr > 45.0, "a still fade {from:.3}->{to:.3} comes out smeared: {psnr:.2} dB");
         }
         assert!(obj_epe_new < 3.0, "moving object EPE too high: {obj_epe_new:.2} px");
         assert!(bg_epe_new < 0.5, "static background EPE too high: {bg_epe_new:.2} px");
