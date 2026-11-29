@@ -38,7 +38,7 @@ cd victory-proton
 Add `simo` as a profile:
 
 ```bash
-./victory-proton profile add [https://github.com/bymsec/victory-rx580/tree/simo-rx580](https://github.com/bymsec/victory-rx580/tree/simo-rx580) simo
+./victory-proton profile add https://github.com/bymsec/victory-rx580/tree/simo-rx580 simo
 ```
 
 ---
