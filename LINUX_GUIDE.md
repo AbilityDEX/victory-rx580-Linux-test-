@@ -26,7 +26,7 @@ sudo pacman -S mesa git curl
 Clone the repository and follow any setup steps in its `README.md`:
 
 ```bash
-git clone [https://github.com/datingesp-hash/victory-proton.git](https://github.com/datingesp-hash/victory-proton.git)
+git clone https://github.com/datingesp-hash/victory-proton.git
 cd victory-proton
 ./victory-proton setup
 ```
