@@ -1470,6 +1470,62 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// What a list's prelude does ([`HostList::prelude_work`]), decided at
+/// submission and recorded before the list is sent: into the list's own
+/// prelude (allocator, list), the transitions to the copy states, the copies
+/// between depth textures and their twins (depth texture, twin, whether into
+/// the twin), and the transitions to the states the list starts with.
+struct PreludeWork {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+impl PreludeWork {
+    /// Records and closes the prelude. Its host list is not executing: a
+    /// title list's host side comes back to be recorded only after the flight
+    /// that ran it landed ([`crate::list::recycle`]), and this one is sent
+    /// after this. The textures are the list's, which holds them until then.
+    fn record(self) {
+        let PreludeWork { allocator, list, to_copy, syncs, barriers } = self;
+        // SAFETY: as above.
+        let recorded = unsafe {
+            allocator.Reset().and_then(|()| {
+                list.Reset(&allocator, None)?;
+                if !to_copy.is_empty() {
+                    list.ResourceBarrier(&to_copy);
+                }
+                for (depth, twin, colour) in &syncs {
+                    record_twin_copy(&list, &depth.texture, twin, *colour);
+                }
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&barriers);
+                }
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host state prelude did not record ({e})"));
+        }
+    }
+}
+
+/// Whether the preludes of a submission that the sending thread sends
+/// ([`split_send`]) are recorded by that thread, before it sends the lists
+/// (`VICTORY_PRELUDE_OFF_LINE=0`: by the submitting thread, as before).
+/// What they do is still decided by the submitting thread, in the order of
+/// the submissions: the textures' states and the twins' sides.
+///
+/// Their allocators' and lists' resets, the barriers, the twins' copies and
+/// the closes were 6.6 % of the submitting thread's samples in the Series S
+/// cell (noop-mc3-prof2), some 2.3 ms a frame, with the sender idle for 20 ms
+/// and more.
+fn prelude_off_line() -> bool {
+    crate::toggled!("VICTORY_PRELUDE_OFF_LINE")
+}
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -3025,6 +3081,8 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// Its lists' preludes, recorded by the sender ([`prelude_off_line`]).
+    preludes: Vec<PreludeWork>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -6003,6 +6061,12 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
+        // The lists' preludes are lists of the submission: recorded and
+        // closed before any is sent.
+        if !h.preludes.is_empty() {
+            stage.next("sending: the lists' preludes");
+            h.preludes.drain(..).for_each(PreludeWork::record);
+        }
         stage.next("sending: waiting for the heaps' records");
         drop(h.heaps);
         // The slots that waited for a texture's host copy, before the
@@ -6448,11 +6512,22 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        // Published, the lists' preludes are recorded by the sender; what
+        // they do is decided here, in the order of the submissions.
+        let preludes_off_line = publish && prelude_off_line();
+        let mut preludes = Vec::new();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            if preludes_off_line && uploads.is_empty() {
+                if let Some(work) = list.prelude_work() {
+                    #[cfg(feature = "diagnostics")]
+                    marks.push((lists.len(), crate::copystat::Timed::Prelude));
+                    lists.push(work.list.cast().ok());
+                    preludes.push(work);
+                }
+            } else if let Some(prelude) = list.prelude(&uploads) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -6548,6 +6623,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                preludes,
             };
             let sent = Sent {
                 number: this_submission,
@@ -7600,6 +7676,79 @@ impl HostList {
     /// At submission: the list that moves each texture this list uses from
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with. For depth textures with a
+    /// colour twin it first copies the side the list uses as it finds it
+    /// from the other, if a list submitted earlier left it behind. For
+    /// Of [`HostList::prelude`] when `uploads` is empty, decided at
+    /// submission and recorded on the sender thread ([`PreludeWork::record`]).
+    fn prelude_work(&self) -> Option<PreludeWork> {
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut syncs = Vec::new();
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        for u in twins.values() {
+            let real = u.twin.behind.load(Ordering::Relaxed);
+            let mut behind = [real & 1 != 0, real & 2 != 0];
+            for side in [0, 1] {
+                if u.needs[side] && behind[side] {
+                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                    behind = [false; 2];
+                }
+            }
+            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+            u.twin.behind.store(left, Ordering::Relaxed);
+        }
+        drop(twins);
+        let mut to_copy = Vec::new();
+        let mut barriers = Vec::new();
+        let mut copying = std::collections::HashMap::new();
+        for (depth, twin, colour) in &syncs {
+            let (from, to) = if *colour {
+                (depth, &twin.colour)
+            } else {
+                (&twin.colour, depth)
+            };
+            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                let key = std::sync::Arc::as_ptr(texture) as usize;
+                let real = texture.state.load(Ordering::Relaxed);
+                copying.insert(key, state);
+                if real != state {
+                    to_copy.push(transition(&texture.texture, host_state(real), host_state(state)));
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(&texture.texture, host_state(state), host_state(real)));
+                    }
+                }
+            }
+        }
+        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+            let real = copy.state.swap(*last, Ordering::Relaxed);
+            let real = copying.get(key).copied().unwrap_or(real);
+            (real != *first).then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+        }));
+        if barriers.is_empty() && syncs.is_empty() {
+            return None;
+        }
+        let Some((allocator, list)) = self
+            .prelude
+            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .as_ref()
+        else {
+            fail(format_args!("no host list for a state prelude"));
+        };
+        Some(PreludeWork {
+            allocator: allocator.clone(),
+            list: list.clone(),
+            to_copy,
+            syncs,
+            barriers,
+        })
+    }
+
+    /// Transitions the textures this list uses from their real states to the
+    /// states it starts in, and updates their real states to what it leaves
+    /// them in (`None` if none needs changing); if the list uses a depth-buffer
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
