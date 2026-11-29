@@ -143,6 +143,7 @@ pub(crate) fn log(frames: f64) {
             u8::from(taken()),
         );
     }
+    crate::wc::log(frames);
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if s[stat::PIECES] == 0.0 && s[stat::REST] == 0.0 {
         return;

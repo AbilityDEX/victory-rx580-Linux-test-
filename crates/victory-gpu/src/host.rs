@@ -4105,6 +4105,19 @@ fn relay_hand_back(back: &[Declared]) -> RelayBack {
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
         join_ranges(&mut spans, declared.iter().copied());
+        // Write-combined title memory (`crate::wc`): counted, and left out if
+        // asked.
+        let base = shadow.span().0 as usize;
+        spans.retain(|&(from, to)| {
+            let wc = crate::wc::overlap(base + from, to - from);
+            crate::wc::count(crate::wc::SCAN, (to - from) as u64);
+            crate::wc::count(crate::wc::SCAN_WC, wc as u64);
+            if crate::wc::skip_on() && wc == to - from && wc > 0 {
+                crate::wc::count(crate::wc::SKIPPED_SCAN, wc as u64);
+                return false;
+            }
+            true
+        });
         for &(from, to) in &spans {
             shadow.relay_compared(from, to - from);
         }
@@ -5482,6 +5495,15 @@ impl Host {
                                 if land::skip_on() {
                                     continue;
                                 }
+                            }
+                            let title = r.shadow.span().0 as usize + lo;
+                            let wc = crate::wc::overlap(title, hi - lo);
+                            crate::wc::count(crate::wc::FETCH, (hi - lo) as u64);
+                            crate::wc::count(crate::wc::FETCH_WC, wc as u64);
+                            if crate::wc::skip_on() && wc == hi - lo {
+                                crate::wc::count(crate::wc::SKIPPED_FETCH, wc as u64);
+                                seen.insert((copy, lo, hi));
+                                continue;
                             }
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
