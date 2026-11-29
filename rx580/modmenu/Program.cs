@@ -143,7 +143,9 @@ class Menu : Form
         A(o, "Ekran görüntüsü al|Take screenshot", "masaüstüne, menüsüz|to desktop, no menu", Shot);
         A(o, "Dil: Türkçe|Language: English", "dili değiştirir|switch language", () => { en = !en; SaveFile(Auto); });
         A(o, "Tam görüntü (hepsi açık)|Full image (all on)", "bütün geçişler çalışır|every pass runs", () => { foreach (var x in all.Where(x => x.IsGroup && x.Key != "killfx")) x.Off = false; Apply(); });
-        A(o, "Dengeli ayar|Balanced preset", "bulut, RT ve ekran probu kapalı|clouds, RT and screen probes off", () => { foreach (var x in all.Where(x => x.IsGroup && x.Key != "killfx")) x.Off = x.Key is "bvhskin" or "fog" or "sptrace" or "sprays" or "spfilter" or "spinject"; Apply(); });
+        // Balanced: screen probes, probes, reflections, shadows, AO and culling stay on (with them off the player glows
+        // white at night); world probe gather stays off (breaks the night picture); killfx off (GPU hang suspect).
+        A(o, "Dengeli ayar|Balanced preset", "bulut, sis, su, RT, ölüm/kan efektleri kapalı|clouds, fog, water, RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "bvhskin" or "fog" or "fogvol" or "cloudbake" or "probegather" or "dof" or "water" or "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
         foreach (var n in new[] { 1, 2, 3 })
         {
             A(o, $"Kaydet {n}|Save {n}", "şimdiki ayarı saklar|stores the current set", () => { SaveFile(Slot(n)); Say((en ? "saved: " : "kaydedildi: ") + n); });
@@ -377,7 +379,7 @@ class Menu : Form
     [STAThread]
     static void Main()
     {
-        using var one = new Mutex(true, "simo-modmenu", out var first);
+        using var one = new Mutex(true, "victory-rx580-modmenu", out var first);
         if (!first) return;
         ApplicationConfiguration.Initialize();
         Application.Run(new Menu());
