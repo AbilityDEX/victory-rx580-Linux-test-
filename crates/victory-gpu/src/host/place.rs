@@ -158,6 +158,88 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
     })
 }
 
+/// `VICTORY_PLACED_CUT=1` (off by default): where a list reads on the CPU
+/// what a copy at its place in an earlier list of the submission writes
+/// ([`read_by`]), the submission is cut in front of it, instead of waiting
+/// for every flight; what reads the copy's bytes behind the cut is a read of
+/// a flight's writes like any other, done on the card where it can be.
+pub(super) fn cut_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_CUT").is_some_and(|v| v == "1"))
+}
+
+/// Before which of `runs` the submission is cut ([`cut_on`]): the first list
+/// that reads what a waiting copy of an earlier one writes, if no list reads
+/// what a copy of its own writes ahead of it.
+pub(super) fn cut_before_reader(runs: &[&HostList], written: &[(usize, usize)]) -> Option<usize> {
+    if !cut_on() {
+        return None;
+    }
+    let mut earlier: Vec<(usize, usize)> = Vec::new();
+    for (i, list) in runs.iter().enumerate() {
+        let mut own: Vec<(usize, usize)> = Vec::new();
+        for step in &list.deferred().copies {
+            let (at, len) = match step {
+                Step::Placed(p) => {
+                    if p.from.is_some() && touches(&earlier, p.src, p.src + p.len) {
+                        return Some(i);
+                    }
+                    if p.from.is_some() && touches(&own, p.src, p.src + p.len) {
+                        return None;
+                    }
+                    if matches!(p.waits(written), Waits::ForReaders) {
+                        join_ranges(&mut own, [(p.dst, p.dst + p.len)]);
+                    }
+                    continue;
+                }
+                &Step::Copy(_, src, len) => (src, len),
+                &Step::Fill(_, src, len, _) => (src, len),
+                Step::Texture(staging) => staging.memory(),
+                &Step::Host(_, (from, to)) if from < to => (from, to - from),
+                _ => continue,
+            };
+            if touches(&earlier, at, at + len) {
+                return Some(i);
+            }
+            if touches(&own, at, at + len) {
+                return None;
+            }
+        }
+        join_ranges(&mut earlier, own);
+    }
+    None
+}
+
+/// Destinations of copies at their place that were left to the landing in
+/// the last frames, and the frame: what lies there is the card's, not the
+/// title's ([`super::fill_is_titles`]). Frames, not flights: a flight is
+/// landed at the latest a few frames on.
+static LEFT: std::sync::RwLock<Vec<(usize, usize, u64)>> = std::sync::RwLock::new(Vec::new());
+
+/// The copy to `[dst, dst + len)` is left to the landing.
+pub(super) fn left_to_landing(dst: usize, len: usize) {
+    if !cut_on() {
+        return;
+    }
+    let now = crate::frame::current();
+    let mut left = LEFT.write().unwrap_or_else(|e| e.into_inner());
+    left.retain(|&(.., frame)| frame + 8 >= now);
+    match left.iter_mut().find(|l| l.0 == dst && l.1 == dst + len) {
+        Some(l) => l.2 = now,
+        None => left.push((dst, dst + len, now)),
+    }
+}
+
+/// Whether some of `[at, at + len)` was left to the landing of late.
+pub(super) fn left_lately(at: usize, len: usize) -> bool {
+    if !cut_on() {
+        return false;
+    }
+    let now = crate::frame::current();
+    let left = LEFT.read().unwrap_or_else(|e| e.into_inner());
+    left.iter().any(|&(from, to, frame)| frame + 8 >= now && at < to && from < at + len)
+}
+
 /// Diagnostics: the steps found reading what a copy at its place writes
 /// ([`read_by`]) since the last frame line: another such copy, a buffer copy,
 /// a fill, a texture, a step of ours.

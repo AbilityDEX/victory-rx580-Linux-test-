@@ -94,7 +94,34 @@ fn parse(set: &str) -> Set {
 
 fn set() -> Set {
     static SET: OnceLock<Set> = OnceLock::new();
-    *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+    let set = *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()));
+    match (set, live(&LIVE_LEVEL)) {
+        // (Off at the start stays off: programs are looked for then.)
+        (Set::Estimate(_), Some(level)) => Set::Estimate(level),
+        _ => set,
+    }
+}
+
+/// The level and the creases' strength given while the title runs (bits of a
+/// number; NaN: none was), by the file of `VICTORY_SKIP_FILE`.
+static LIVE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+static LIVE_SHADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+
+fn live(of: &std::sync::atomic::AtomicU32) -> Option<f32> {
+    let v = f32::from_bits(of.load(std::sync::atomic::Ordering::Relaxed));
+    v.is_finite().then_some(v)
+}
+
+/// The lines `@ambient=<level>` and `@shade=<strength>` of `text`; what it
+/// does not name is as the variables have it.
+pub(crate) fn read_live(text: &str) {
+    let given = |name: &str| {
+        let value = text.lines().find_map(|l| l.trim().strip_prefix('@')?.strip_prefix(name)?.strip_prefix('='))?;
+        value.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=8.0).contains(v))
+    };
+    for (of, name) in [(&LIVE_LEVEL, "ambient"), (&LIVE_SHADE, "shade")] {
+        of.store(given(name).unwrap_or(f32::NAN).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
@@ -186,7 +213,7 @@ fn frame_ms(role: Role) -> f32 {
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
-    *SET.get_or_init(|| {
+    let [strength, radius] = *SET.get_or_init(|| {
         let mut shade = [1.0, 0.6];
         let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
         for (to, v) in shade.iter_mut().zip(set.split(',')) {
@@ -195,7 +222,8 @@ fn shade() -> [f32; 2] {
             }
         }
         shade
-    })
+    });
+    [live(&LIVE_SHADE).unwrap_or(strength), radius]
 }
 
 const SOURCE: &str = r#"

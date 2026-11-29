@@ -1310,11 +1310,24 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
+    // (0: not given while the title runs; 1: uncapped; by the file of
+    // `VICTORY_SKIP_FILE`, for textures made from then on.)
+    match LIVE_MAX.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => {}
+        1 => return 0,
+        max => return cap_to(desc, u64::from(max)),
+    }
     let max = set.unwrap_or_else(|| match video_memory_percent() {
         0..92 => 1024,
         92..97 => 512,
         _ => 256,
     });
+    cap_to(desc, max)
+}
+
+/// See [`over_cap`]: mips to skip so no side passes `max`.
+#[cfg(windows)]
+fn cap_to(desc: &ResourceDesc, max: u64) -> u32 {
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
         if skip + 1 >= u32::from(desc.mip_levels) {
@@ -1323,6 +1336,19 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         skip += 1;
     }
     skip
+}
+
+/// The largest texture side given while the title runs (`@texmax=<pixels>` of
+/// the file `VICTORY_SKIP_FILE` names; 0: none, as the variable says).
+#[cfg(windows)]
+static LIVE_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The line `@texmax=<pixels>` of `text`.
+#[cfg(windows)]
+pub(crate) fn read_live_max(text: &str) {
+    let given = text.lines().find_map(|l| l.trim().strip_prefix("@texmax=")?.trim().parse::<u32>().ok());
+    let given = given.filter(|v| *v == 1 || (64..=8192).contains(v)).unwrap_or(0);
+    LIVE_MAX.store(given, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The level a host copy begins at for views that start at `first`: one the

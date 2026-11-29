@@ -143,10 +143,30 @@ pub use watch::{
     writing as kernel_will_write,
 };
 
+/// Sound given while the title runs (0: as `VICTORY_AUDIO` says, 1: off, 2:
+/// on), by the line `@audio=<0|1>` of the file `VICTORY_SKIP_FILE` names.
+static LIVE_AUDIO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The line `@audio=<0|1>` of `text`.
+pub(crate) fn read_live_audio(text: &str) {
+    let given = text.lines().find_map(|l| l.trim().strip_prefix("@audio=")?.trim().parse::<u8>().ok());
+    let v = match given {
+        Some(0) => 1,
+        Some(1) => 2,
+        _ => 0,
+    };
+    LIVE_AUDIO.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether audio decoding (XMA + Opus APU) is enabled (`VICTORY_AUDIO=off|0`
 /// disables decoding and outputs silence without stalling the title).
 pub fn audio_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match LIVE_AUDIO.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     *ON.get_or_init(|| {
         let on = std::env::var("VICTORY_AUDIO").map_or(true, |v| {
             !matches!(

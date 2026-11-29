@@ -474,7 +474,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
-        return None;
+        return place::cut_before_reader(runs, &written);
     }
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);

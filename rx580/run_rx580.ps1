@@ -14,6 +14,8 @@ param(
     [switch]$Sound,          # audio decoding is off by default
     [switch]$SunShadow,      # sun shadows are off by default
     [switch]$KeepQuality,    # no LOD / shadow / effect cuts
+    [int]$Fg = 0,            # 2 or 3: frame generation on a second GPU (Intel iGPU); the menu's Frame generation item switches it while running
+    [switch]$NoMenu,         # do not start the mod menu (Numpad 0 shows and hides it)
     [double]$MaxGB = 27,     # the game is closed above this much private memory
     [double]$MinFreeGB = 1.5,
     [switch]$DryRun
@@ -33,13 +35,14 @@ $settings = @{
     BAKE_TEXTURES_MS = '8000'; TEXTURE_NO_WAIT = '1'
     # submission
     RELAY = '2'; CARD_STEPS = '2'; FILL_TITLE = '1'; WIDE_BACK = '1'; CARD_REHASH_RUNS = '1'; JOIN_COPIES = '1'
-    INDIRECT_WINDOW = '1'; RELAY_COPY = '1'; PLACED_ORDER = '1'; INDIRECT_BATCH = '2'; MESH_BATCH = '16'; JOIN_PARTS = '16'
+    INDIRECT_WINDOW = '1'; RELAY_COPY = '1'; PLACED_ORDER = '1'; INDIRECT_BATCH = '2'; MESH_BATCH = '8'; MESH_SLOT_MB = '32'; JOIN_PARTS = '16'; PLACED_CUT = '1'
     CARD_AWAKE = '0'
     # 6 core CPU
-    MAP_THREADS = '1'; TITLE_PRIORITIES = '0'; THIN = '1'; THIN_THREADS = '4'; LAND_THREADS = '2'; PIPELINE_BOOK = '1'
+    MAP_THREADS = '1'; TITLE_HIGHEST = '-1'; THIN = '1'; THIN_THREADS = '4'; LAND_THREADS = '2'; PIPELINE_BOOK = '1'
 }
 foreach ($k in $settings.Keys) { Set-Item "Env:VICTORY_$k" $settings[$k] }
 if (-not $Sound) { $env:VICTORY_AUDIO = 'off' }
+if ($Fg -ge 2) { $env:VICTORY_IGPU_FG = "$Fg" }
 if ($FidelityFxDir) { $env:VICTORY_FIDELITYFX_DIR = $FidelityFxDir }
 
 # In-memory byte patches (address=new:expected); the file on disk is not touched, and a patch is
@@ -95,6 +98,21 @@ if (-not $KeepQuality) {
 }
 $env:VICTORY_PATCH = $patch -join ','
 
+# What the menu switches while the game runs (rx580/skip/skip_*.txt): passes that are left out, or run every 2nd or
+# 4th frame. The set below is what was tested; the menu keeps your own in %LOCALAPPDATA%\victory-rx580.
+$state = Join-Path $env:LOCALAPPDATA 'victory-rx580'
+New-Item -ItemType Directory -Force $state | Out-Null
+$skipFile = Join-Path $state 'skip.txt'
+if (-not (Test-Path (Join-Path $state 'modmenu.json'))) {
+    $first = foreach ($k in 'bvhskin', 'sptrace', 'sprays', 'spfilter', 'spinject', 'killfx') { '%0'; Get-Content (Join-Path $PSScriptRoot "skip\skip_$k.txt") }
+    Set-Content $skipFile $first
+}
+$env:VICTORY_SKIP_FILE = $skipFile
+
+if (-not $DryRun -and -not $NoMenu) {
+    $menu = Join-Path $PSScriptRoot 'modmenu\bin\Release\net8.0-windows\modmenu.exe'
+    if (Test-Path $menu) { Start-Process $menu } else { "no mod menu: dotnet build rx580\modmenu -c Release (.NET 8 SDK)" }
+}
 if (-not $DryRun) {
     # memory watchdog: a run can take 20 GB and more
     $watch = Start-Job -ArgumentList $MaxGB, $MinFreeGB -ScriptBlock {

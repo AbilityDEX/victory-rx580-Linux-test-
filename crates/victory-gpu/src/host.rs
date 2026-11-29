@@ -54,6 +54,22 @@ pub(crate) fn mesh_batch_limit() -> usize {
     })
 }
 
+/// Bytes of one emulated mesh slot: `VICTORY_MESH_SLOT_MB=<8..64>` (default
+/// 8, or 32 where there is one slot). A draw's groups past what its slot
+/// holds are dropped without a word: whole models vanish where the count of
+/// the groups a draw asks for goes over it and back (container stacks in
+/// the port, 2026-11-29: up to 1,248 asked for in a frame line, about 170 to
+/// 340 fit).
+fn mesh_slot_bytes(slots: usize) -> u64 {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *MB.get_or_init(|| std::env::var("VICTORY_MESH_SLOT_MB").ok()?.trim().parse::<u64>().ok());
+    match set {
+        Some(mb) => mb.clamp(8, 64) << 20,
+        None if slots <= 1 => 32 << 20,
+        None => 8 << 20,
+    }
+}
+
 pub(crate) struct MeshEmuBuffers {
     pub(crate) slots: Vec<(ID3D12Resource, u64)>,
     pub(crate) out_buf: ID3D12Resource,
@@ -3057,7 +3073,7 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     });
     #[cfg(feature = "diagnostics")]
     let mode = crate::ab::pick("VICTORY_FILL_TITLE").map_or(mode, |on| if on { 2 } else { 0 });
-    if mode == 0 || len > SMALL {
+    if mode == 0 || len > SMALL || place::left_lately(src, len) {
         return false;
     }
     !crate::watch::landed_lately(src, len, 600) || mode == 1 && crate::watch::written_since_taken(src, len)
@@ -4234,11 +4250,7 @@ impl Host {
         self.mesh_emu
             .get_or_init(|| {
                 let slot_count = mesh_batch_limit();
-                let out_size: u64 = if slot_count <= 1 {
-                    32 << 20
-                } else {
-                    8 << 20
-                };
+                let out_size: u64 = mesh_slot_bytes(slot_count);
                 let heap = D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_DEFAULT,
                     ..Default::default()
@@ -7931,6 +7943,9 @@ impl HostList {
                             batch.refresh_textures();
                         }
                         batch.title_written();
+                    }
+                    if !free {
+                        place::left_to_landing(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));

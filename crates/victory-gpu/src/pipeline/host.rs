@@ -953,6 +953,18 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host emulated mesh pipeline");
+            // The strides seen, the largest so far logged: how many groups of
+            // a draw fit in a slot (`VICTORY_MESH_SLOT_MB`).
+            static LARGEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let stride = emu.group_stride_bytes;
+            if LARGEST.fetch_max(stride, std::sync::atomic::Ordering::Relaxed) < stride {
+                tracing::info!(
+                    stride,
+                    fit_8mb = (8u64 << 20) / u64::from(stride.max(1)),
+                    fit_32mb = (32u64 << 20) / u64::from(stride.max(1)),
+                    "emulated mesh group stride, the largest so far"
+                );
+            }
             crate::host::name(&cs_pso, || format!("{shaders:?} (emu ms cs)"));
             crate::host::name(&pso, || format!("{shaders:?} (emu ms gfx)"));
             return Some(HostPipeline {

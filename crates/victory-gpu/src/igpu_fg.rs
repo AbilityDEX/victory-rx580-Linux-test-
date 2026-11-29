@@ -108,6 +108,18 @@ fn estimate_uhd630_budget_ms(width: u32, height: u32, hierarchical: bool) -> (f3
     (flow_ms, warp_ms)
 }
 
+/// The multiplier asked for while the title runs (0: the started one; 1: no
+/// made frames, the real ones alone; up to the started one), by the line
+/// `@fg=<1|2|3>` of the file `VICTORY_SKIP_FILE` names. The title is started
+/// with the bridge (`VICTORY_IGPU_FG=2|3`) or there is nothing to switch.
+static LIVE_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
+
+/// The line `@fg=<1|2|3>` of `text`.
+pub(crate) fn read_live(text: &str) {
+    let given = text.lines().find_map(|l| l.trim().strip_prefix("@fg=")?.trim().parse::<u32>().ok());
+    LIVE_MULTIPLIER.store(given.filter(|n| (1..=3).contains(n)).unwrap_or(0), Ordering::Relaxed);
+}
+
 /// Active dual-GPU frame generation multiplier (`0` when inactive, `2` or `3` when running).
 pub(crate) fn active_multiplier() -> u32 {
     ACTIVE_MULTIPLIER.load(Ordering::Relaxed)
@@ -2500,9 +2512,13 @@ impl IgpuWorker {
                 continue;
             }
 
-            let step_wait = (ewma_dt / self.multiplier).min(Duration::from_millis(140));
-            for step in 1..self.multiplier {
-                let t = step as f32 / self.multiplier as f32;
+            let multiplier = match LIVE_MULTIPLIER.load(Ordering::Relaxed) {
+                0 => self.multiplier,
+                asked => asked.min(self.multiplier),
+            };
+            let step_wait = (ewma_dt / multiplier).min(Duration::from_millis(140));
+            for step in 1..multiplier {
+                let t = step as f32 / multiplier as f32;
                 self.present_frame(t, hud_rect);
                 let (mtx, cv) = &*shared;
                 let st = mtx.lock().unwrap_or_else(|e| e.into_inner());
