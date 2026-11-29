@@ -54,6 +54,8 @@ mod igpu_fg;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
+mod masked;
+#[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
 mod port;
