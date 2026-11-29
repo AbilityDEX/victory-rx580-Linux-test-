@@ -3567,6 +3567,54 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         );
     }
 
+    /// A batch writes an emulated mesh record as [`record_clamp_emu`] does:
+    /// capped, empty for what the title has not filled, with the draws of
+    /// its vertices; the same record with other vertices is another place.
+    #[test]
+    fn batch_clamps_emulated_mesh_records() {
+        let Some(mut h) = WarpHarness::new() else {
+            return;
+        };
+        let pass = make_from(&h.device, batch::SOURCE).expect("the batched clamp must compile");
+        let (_src, src_ptr, src_gpu) = h.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = h.shared_buffer(256);
+        let (_table, table_ptr, table_gpu) = h.shared_buffer(batch::TABLE);
+        let (back, back_ptr, _) = h.shared_buffer(4096);
+        let dst = h.default_uav(64 << 10);
+        // SAFETY: mapped buffers, which nothing reads yet; an open list.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(src_ptr, 0, 256);
+            let s = std::slice::from_raw_parts_mut(src_ptr.cast::<u32>(), 64);
+            s[0..3].copy_from_slice(&[5, 1, 1]);
+            s[8..11].copy_from_slice(&[0, 1, 1]);
+            s[16..19].copy_from_slice(&[5000, 1, 1]);
+            s[24..27].copy_from_slice(&[u32::MAX; 3]);
+            batch::record(&pass, &h.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            let mut table = batch::Table::new(table_ptr, 0, [1, 0, 0, 0]);
+            let last = batch::emu(768, 64).unwrap();
+            for r in 0..4u64 {
+                assert_eq!(table.place_emu(1, r * 32, EMU_MESH_KIND, last), Some(r * 64));
+            }
+            assert_eq!(table.place_emu(1, 0, EMU_MESH_KIND, batch::emu(300, 9).unwrap()), Some(256));
+            assert_eq!(table.place_emu(1, 0, EMU_MESH_KIND, last), Some(0));
+            assert_eq!(table.place(1, 0, 10), Some(320));
+            h.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            h.list.CopyBufferRegion(&back, 0, &dst, 0, 1024);
+        }
+        h.submit_and_wait();
+        // SAFETY: the list has run; mapped words.
+        let out = unsafe { std::slice::from_raw_parts(back_ptr.cast::<u32>(), 96) };
+        let emu = |n: u32, verts: u32| [n, u32::from(n > 0), u32::from(n > 0), 0, 192, n, 0, 0, 384, n, 0, 0, verts, n, 0, 0];
+        assert_eq!(out[0..16], emu(5, 768));
+        assert_eq!(out[16..32], emu(0, 768));
+        assert_eq!(out[32..48], emu(64, 768));
+        assert_eq!(out[48..64], emu(0, 768));
+        assert_eq!(out[64..80], emu(5, 300));
+        assert_eq!(out[80..83], [5, 1, 1], "a native mesh record");
+        assert_eq!(batch::emu(1 << 16, 1), None);
+    }
+
     /// What clamps of a frame cost on the card one by one and in batches
     /// (ignored: a measurement): 2,355 executions of an empty dispatch, in
     /// 49 lists' worth of runs, as in the captured frame.

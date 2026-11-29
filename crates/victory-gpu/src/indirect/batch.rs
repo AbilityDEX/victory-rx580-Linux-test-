@@ -21,8 +21,9 @@ use crate::host::transition;
 pub(crate) const JOBS: u32 = 256;
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
-/// The bytes of a clamped record's place in the scratch buffer.
-pub(crate) const SLOT: u32 = 32;
+/// The bytes of a clamped record's place in the scratch buffer (an emulated
+/// mesh record's `super::EMU_MESH_SLOT_BYTES`).
+pub(crate) const SLOT: u32 = 64;
 /// The source buffers a pass can read.
 pub(crate) const SOURCES: usize = 4;
 /// The most executions charged by one job: the most a record costs (2^26)
@@ -37,7 +38,9 @@ ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
 // The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
-// record's offset in the source; its place in the scratch buffer; nothing.
+// record's offset in the source; its place in the scratch buffer; of an
+// emulated mesh record (kind 11) the vertices of a group (bits 0-15) and the
+// most groups that run (16-31).
 ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
@@ -100,8 +103,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
+            if (kind == 11) {
+                record[0] = min(record[0], job.w >> 16);
+            }
             record[1] = min(record[1], 1u);
             record[2] = min(record[2], 1u);
+            if (kind == 11 && (record[0] == 0 || record[1] == 0 || record[2] == 0)) {
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+            }
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;
@@ -176,6 +187,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
     }
+    if (kind == 11) {
+        dst_args.Store(job.z + 12, 0u);
+        dst_args.Store4(job.z + 16, uint4(192u, record[0], 0u, 0u));
+        dst_args.Store4(job.z + 32, uint4(384u, record[0], 0u, 0u));
+        dst_args.Store4(job.z + 48, uint4(job.w & 0xffffu, record[0], 0u, 0u));
+    }
 }
 "#;
 
@@ -187,6 +204,12 @@ pub(crate) fn words(kind: u32) -> Option<u32> {
 /// A job's first word.
 pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
     source | (kind << 4) | (words(kind).unwrap_or(0) << 8) | (times << 16)
+}
+
+/// The last word of an emulated mesh record's job: the vertices of one of its
+/// groups and the most groups that run. `None` if they do not fit.
+pub(crate) fn emu(verts: u32, capacity: u32) -> Option<u32> {
+    (verts <= 0xffff).then(|| verts | capacity.min(65_535) << 16)
 }
 
 /// The jobs of a pass as the CPU fills them ([`SOURCE`]), and where it
@@ -202,8 +225,8 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The job of a record (source, offset, kind, [`emu`]).
+    known: std::collections::HashMap<(u32, u32, u32, u32), u32>,
 }
 
 impl Table {
@@ -224,10 +247,16 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.place_emu(id, offset, kind, 0)
+    }
+
+    /// [`Table::place`] with a job's last word ([`emu`]; 0 for every kind but
+    /// an emulated mesh record's).
+    pub(crate) fn place_emu(&mut self, id: u64, offset: u64, kind: u32, last: u32) -> Option<u64> {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let key = (source, offset, kind, last);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&i) = self.known.get(&key)
@@ -250,7 +279,7 @@ impl Table {
             to.write_volatile(job(source, kind, 1));
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
+            to.add(3).write_volatile(last);
             table.write_volatile(i + 1);
         }
         Some(place(i))

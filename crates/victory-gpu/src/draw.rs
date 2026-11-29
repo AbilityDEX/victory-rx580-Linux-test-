@@ -405,6 +405,13 @@ fn batches() -> u8 {
     })
 }
 
+/// Whether emulated mesh draws' records are clamped in those batches too
+/// (`VICTORY_MESH_CLAMP_BATCH=0`: each on its own or in windows, as before).
+fn mesh_batches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_CLAMP_BATCH").is_none_or(|v| v != "0"))
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -4419,7 +4426,10 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+        if p.is_none_or(|p| {
+            p.stages.iter().any(|stage| stage.translated().stores)
+                || p.mesh_emu.as_ref().is_some_and(|e| e.cs_stage.translated().stores)
+        }) {
             self.batch = None;
         }
         if let Some(p) = p
@@ -4450,7 +4460,7 @@ impl State {
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
-        kind: u32,
+        (kind, last): (u32, u32),
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -4464,7 +4474,7 @@ impl State {
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
+            && let Some(at) = b.table.place_emu(id, offset, kind, last)
         {
             return Some((b.scratch.clone(), at));
         }
@@ -4472,7 +4482,7 @@ impl State {
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = table.place(id, offset, kind)?;
+        let at = table.place_emu(id, offset, kind, last)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
     }
@@ -4614,10 +4624,24 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        // Emulated mesh draws bypass `indirect/batch.rs` so they use the Polaris CS->GFX ring.
-        let batch = if !is_emu_mesh && batches() > 0 && max == 1 && count.is_none() {
+        // Emulated mesh draws too ([`mesh_batches`]): a clamp of their own was
+        // a dispatch between two full waits, and ended the CS->GFX ring's
+        // batch before it was full.
+        let in_batch = batches() > 0 && max == 1 && count.is_none();
+        let batch = if let Some((_, capacity, verts)) = emu_single_info {
+            // A record's place in a batch is its own: its vertices are in the
+            // record, in the slot that size reads.
+            match crate::indirect::batch::emu(verts, capacity) {
+                Some(last) if in_batch && mesh_batches() => {
+                    args.refresh(list, arguments, len);
+                    self.batched(list, &args, arguments, (crate::indirect::EMU_MESH_KIND, last))
+                        .map(|(s, at)| (s, at, emu_draw_suboffset(verts, verts).unwrap_or(48)))
+                }
+                _ => None,
+            }
+        } else if !is_emu_mesh && in_batch {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, (kind, 0)).map(|(s, at)| (s, at, 0))
         } else {
             None
         };
@@ -4678,7 +4702,7 @@ impl State {
                 };
                 (w.scratch.clone(), slot_at, draw_sub)
             });
-        let (bounded, at, draw_sub) = match batch.map(|(s, a)| (s, a, 0)).or(hit) {
+        let (bounded, at, draw_sub) = match batch.or(hit) {
             Some(hit) => hit,
             None => {
                 // A record a short step after the last window's last one
