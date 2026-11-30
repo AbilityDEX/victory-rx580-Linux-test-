@@ -626,19 +626,22 @@ class Menu : Form
             var card = new RectangleF(18, y, Wd - 36, 58);
             Fill(g, Card, card, 10);
             Color sc = noLog || !tail.FpsSeen ? Dim : building ? Warn : Good;
+            bool making = tail.BeingMade > 0;
             string head = noLog ? (en ? "No game log found" : "Oyun logu bulunamadı")
                 : !tail.FpsSeen ? (en ? "Waiting for the game..." : "Oyun bekleniyor...")
-                : building ? (en ? "Building pipelines" : "Pipeline'lar yapılıyor")
+                : making ? (en ? "Building pipelines" : "Pipeline'lar yapılıyor")
+                : building ? (en ? "Some draws have no pipeline" : "Bazı çizimlerin pipeline'ı yok")
                 : (en ? "All pipelines ready" : "Bütün pipeline'lar hazır");
             string sub2 = noLog ? (en ? "start the game from Old Wolf" : "oyunu Old Wolf'tan aç")
-                : building ? (en ? $"{tail.BeingMade} in progress · hair/objects may be missing" : $"{tail.BeingMade} tanesi yapılıyor · saç/nesne eksik olabilir")
+                : making ? (en ? $"{tail.BeingMade} in progress · objects may be missing" : $"{tail.BeingMade} tanesi yapılıyor · nesne eksik olabilir")
+                : building ? (en ? $"{tail.Dropped} draws a frame skipped, none being built" : $"karede {tail.Dropped} çizim atlanıyor, yapılan yok")
                 : tail.FpsSeen ? (en ? "no stutter from shader building" : "shader kaynaklı takılma yok") : "";
             using (var dot = new SolidBrush(sc)) g.FillEllipse(dot, card.X + 14, card.Y + 15, 9, 9);
             using (var hb = new SolidBrush(sc)) using (var fh = new Font("Segoe UI Semibold", 11f)) g.DrawString(head, fh, hb, card.X + 30, card.Y + 8);
             g.DrawString(sub2, fSmall, dim, card.X + 30, card.Y + 30);
             var bar = new RectangleF(card.X + 14, card.Bottom - 7, card.Width - 28, 3);
             Fill(g, Color.FromArgb(22, 255, 255, 255), bar, 1.5f);
-            if (building)
+            if (making)
             {
                 float seg = bar.Width * 0.28f;
                 float t = (float)(DateTime.Now.TimeOfDay.TotalMilliseconds % 1600 / 1600.0);
@@ -646,6 +649,7 @@ class Menu : Form
                 var s = RectangleF.Intersect(bar, new RectangleF(x0, bar.Y, seg, bar.Height));
                 if (s.Width > 1) Fill(g, Warn, s, 1.5f);
             }
+            else if (building) Fill(g, Color.FromArgb(150, Warn), bar, 1.5f);
             else if (tail.FpsSeen && !noLog) Fill(g, Good, bar, 1.5f);
             y += 68;
         }
