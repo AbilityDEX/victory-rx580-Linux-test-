@@ -5745,7 +5745,8 @@ const WINDOW: u64 = 4 << 20;
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
-        let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        // 512 KiB unless set (rx580: measured -1.2 GB of windows at 6 min in simo33 vs simo32; =4096 is the old grid).
+        let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).or(Some(512));
         grid(kb)
     })
 }
@@ -5775,7 +5776,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
 /// lower in the cell later makes a longer tail, which every ask from then
 /// on takes, and the shorter one goes when nothing holds it any more.
-/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`. A longer tail is another
+/// shortcut: on unless `VICTORY_WINDOW_TAILS=0` (rx580). A longer tail is another
 /// host buffer than the shorter one: what was bound to the shorter stays
 /// right only because every list brings up to date the copy it bound
 /// (`draw.rs` keeps a root view's copy with its slot). It pays only
@@ -5784,7 +5785,8 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    // rx580: on unless VICTORY_WINDOW_TAILS=0 (pays with the 512 KiB grid, the default now).
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_none_or(|v| v != "0"))
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,

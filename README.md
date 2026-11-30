@@ -19,6 +19,7 @@ It is built on **Simo's ([@Nharzallah](https://x.com/Nharzallah)) fork of [VIcto
 | **Game files** | Your own copy of the Xbox Series game folder. It must contain `game_scarlett_master.exe`. |
 | **Windows** | Windows 10 or 11, 64-bit |
 | **RAM** | **32 GB.** The game uses 20-23 GB. 16 GB is not enough. |
+| **Page file** | **On, on an SSD.** The game commits about 32 GB, so RAM + page file should be at least 40 GB: leave it on *System managed*, or with 16-24 GB RAM set a fixed page file of 24 GB or more. Too small a page file closes the game with an out-of-memory error. The launcher checks it. |
 | **Graphics card** | Tested on AMD Radeon RX 580 8 GB only. Other DirectX 12 cards may work, nothing promised. Keep your GPU driver up to date. |
 | **Disk space** | About 2 GB free on the C: drive (shader cache + saves) |
 | **.NET 8 Desktop Runtime** | Free from Microsoft, see step 2 |

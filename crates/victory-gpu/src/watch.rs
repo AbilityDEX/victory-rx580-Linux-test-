@@ -4350,7 +4350,7 @@ mod tests {
                     !stamp.covers(page.0, page.1),
                     "round {round}: page {k} stamped again with nothing taken: stamp {:?}, journal {:?}, copied {:?}",
                     Stamp::unpack(stamp.word.load(Ordering::Relaxed)),
-                    (0..PAGES).map(|i| journal().written.get(start / PAGE + i)).collect::<Vec<_>>(),
+                    "(journal notes are sharded now)",
                     copied.each_ref().map(|c| c.load(Ordering::Relaxed)),
                 );
             }

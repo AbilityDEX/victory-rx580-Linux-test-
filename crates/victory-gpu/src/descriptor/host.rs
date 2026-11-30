@@ -6,6 +6,8 @@
 //! reads it through a table and finds the slot changed.
 
 use std::sync::Mutex;
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
