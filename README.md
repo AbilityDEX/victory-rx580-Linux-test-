@@ -92,6 +92,7 @@ Do not see it? Click once into the game window, check Num Lock, and make sure no
 | **Upscaler: Title 2/3 (Default)** | The game's own upscaler at 2/3 size. Fastest, use this. |
 | **Upscaler: Title Native (1.0x)** | Full size, sharper, slower |
 | **Upscaler: FSR Quality (0.67x)** | AMD FSR. Always runs at 1920x1080 (the only size the game's FSR accepts). Much slower on an RX 580. |
+| **Memory watchdog** | On by default: closes the game before your RAM runs out, so Windows does not freeze. You can turn it off (a warning asks first), but then the whole PC can freeze and need a hard reset. Only for 32 GB+ RAM with nothing important open. Prepare always keeps it on. |
 
 ---
 
@@ -103,7 +104,7 @@ Do not see it? Click once into the game window, check Num Lock, and make sure no
 | Asks for .NET / does not open | Install the **.NET 8 Desktop Runtime x64** (step 2) |
 | Game files not verified | In step 5 pick the folder that **directly** contains that file, not its parent |
 | Very low fps at the start, missing hair | Normal for the first 10-20 minutes, see the note in step 7 |
-| Game closes by itself after a while | Old Wolf's memory guard closed it to stop Windows from freezing (above 27 GB used or under 1.5 GB free RAM). Close the browser and other big programs. |
+| Game closes by itself after a while | Old Wolf's memory guard closed it to stop Windows from freezing (above 27 GB used or under 1.5 GB free RAM). Close the browser and other big programs. If you have lots of RAM you can turn the watchdog off in the Advanced view, at your own risk. |
 | Black screen / picture freezes / screen flickers and the game dies | GPU hang (the driver resets). Restart the game. If it happens again and again, reboot the PC. |
 | Freezes in the prison scene of **New Game** | Known problem on RX 580. Save often; loading an existing save skips that scene. |
 | Crash while loading with FSR | Switch the upscaler back to **Title 2/3 (Default)** |
