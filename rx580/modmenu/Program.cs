@@ -27,6 +27,8 @@ static class W
     [DllImport("kernel32")] public static extern bool ReadProcessMemory(IntPtr h, IntPtr a, byte[] b, IntPtr n, out IntPtr r);
     [DllImport("kernel32")] public static extern bool WriteProcessMemory(IntPtr h, IntPtr a, byte[] b, IntPtr n, out IntPtr r);
     [DllImport("kernel32")] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32")] public static extern bool VirtualProtectEx(IntPtr h, IntPtr a, IntPtr n, uint p, out uint old);
+    [DllImport("kernel32")] public static extern bool FlushInstructionCache(IntPtr h, IntPtr a, IntPtr n);
     public struct R { public int L, T, Rt, B; }
 }
 
@@ -38,6 +40,12 @@ class Item
     public float[] Steps;       // sayi ayari
     public int At = -1;         // secili basamak (-1: dokunulmadi)
     public long Rva;            // oyun bellegindeki adres (0: canli dosyadan)
+    // Baslaticinin kalite yamasi bu degeri oyunun ayar fonksiyonunda sabit bir sayiyla yeniden yaziyor:
+    // o sabitin adresi (Imm) ve yamali komutun bilinen baslangici (ImmAt'te ImmHead). Menu ikisini de yazar,
+    // yoksa oyun her ayar turunda menunun degerini ezer (kucuk nesne eleme ~1 s sonra geri donuyordu).
+    public long Imm, ImmAt;
+    public string ImmHead;
+    public bool GameStep;       // oyun adimi: deger ms, iki komutun okudugu sabit degisir
     public Action Run;          // eylem
     public Func<string> Info;   // yalniz gosterilen deger (SHADERS sayfasi)
     public Func<int> Tone;      // 0 notr, 1 iyi, 2 uyari, 3 kotu
@@ -176,6 +184,7 @@ class Menu : Form
     void G(string pg, string key, string name, string note, bool off = false) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Off = off });
     void V(string pg, string key, string name, string note, long rva, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Rva = rva, Steps = s });
     void L(string pg, string key, string name, string note, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Live = key, Steps = s });
+    void Patched(long imm, long at, string head) { var x = all[^1]; x.Imm = imm; x.ImmAt = at; x.ImmHead = head; }
     void A(string pg, string name, string note, Action a) => all.Add(new Item { Page = pg, Key = "act:" + name, Name = name, Note = note, Run = a });
     void I(string pg, string name, string note, Func<string> val, Func<int> tone = null) => all.Add(new Item { Page = pg, Key = "info:" + name, Name = name, Note = note, Info = val, Tone = tone ?? (() => 0) });
 
@@ -212,8 +221,14 @@ class Menu : Form
         G(x9, "farshadow", "Uzak gölge|Far shadows", "kazanç yok|no gain");
         G(x9, "rt", "RT çözümleme|RT resolve", "kazanç yok|no gain");
         V(m, "lod", "Nesne detay mesafesi|Object detail distance", "büyük = uzak detaylı ama yavaş|higher = more detail, slower", 0xa15e200, 0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f);
+        Patched(0x224360b, 0x224360f, "8905EBABF107"); // mov eax, imm ; mov [lod], eax
         V(m, "small", "Küçük nesne eleme|Small object culling", "küçük = daha çok nesne, yavaş|lower = more objects, slower", 0x684984c, 0.5f, 1f, 1.5f, 2f, 2.5f, 3.5f, 5f, 7f);
+        Patched(0x2243657, 0x2243651, "C705F1616004"); // mov dword [small], imm
         V(m, "veh", "Araç detay kısıntısı|Vehicle detail cut", "küçük = detaylı, yavaş|lower = more detail, slower", 0x8fe0850, 0f, 0.5f, 1f, 1.5f, 2f, 3f);
+        Patched(0x2243726, 0x2243720, "C70526D1D906"); // mov dword [veh], imm
+        all.Add(new Item { Page = m, Key = "step", Name = "Düşük fps'te oyun hızı (ms)|Game speed at low fps (ms)",
+            Note = "67 = oyunun kendisi: 15 fps altında ağır çekim; 100+ = dünya gerçek hızda (fikir: El1xr / Mandy)|67 = the game's own: slow motion under 15 fps; 100+ = world at real speed (idea: El1xr / Mandy)",
+            GameStep = true, Steps = new[] { 67f, 100f, 125f, 200f } });
         L(i, "ambient", "Ortam ışığı gücü|Ambient light", "siyah gölgeyi açar (yeni exe)|lifts black shadows (new exe)", 0.3f, 0.6f, 0.8f, 1f, 1.3f, 1.6f, 2f, 3f);
         L(i, "texmax", "Doku sınırı (piksel)|Texture size limit", "1 = sınırsız; yeni yüklenen dokularda geçerli|1 = no limit; applies to new textures", 1f, 256f, 512f, 1024f, 2048f, 4096f);
         L(i, "shade", "Köşe karartma|Crease shading", "yeni exe ile çalışır|needs the new exe", 0f, 0.3f, 0.6f, 1f);
@@ -447,6 +462,46 @@ class Menu : Form
         return k;
     }
 
+    /// Writes bytes over the title's code (the page is made writable for the write, then put back).
+    bool WriteCode(long rva, byte[] bytes)
+    {
+        if (!codeOk) return false;
+        var h = W.OpenProcess(0x438, false, pid);
+        if (h == IntPtr.Zero) return false;
+        var a = (IntPtr)(modBase + rva);
+        bool k = W.VirtualProtectEx(h, a, (IntPtr)bytes.Length, 0x40, out uint old);
+        k = k && W.WriteProcessMemory(h, a, bytes, (IntPtr)bytes.Length, out _);
+        W.VirtualProtectEx(h, a, (IntPtr)bytes.Length, old, out _);
+        W.FlushInstructionCache(h, a, (IntPtr)bytes.Length);
+        W.CloseHandle(h);
+        return k;
+    }
+
+    // The game moves its world clamp(frame time, ..., 1/15 s) per frame (+0x2226040): below 15 fps the world runs
+    // slow. The two loads of that ceiling (vmovss xmm, [rip+disp32]) are pointed at another constant the image has.
+    // Places and constants from ProjectLeonida/mandy hooks.rs (after kylepelham/El1xr 9372c47f, GPL-3.0), 1.0.2.1.
+    static readonly (long at, string op)[] StepLoads = { (0x2226045, "C5FA101D"), (0x2226833, "C5FA1005") };
+    static readonly (int ms, float v, long rva)[] StepConsts = { (67, 1f / 15f, 0x6159ec0), (100, 0.1f, 0x6159dfc), (125, 0.125f, 0x615a6b8), (200, 0.2f, 0x6159f8c) };
+
+    bool SetGameStep(int ms)
+    {
+        if (!codeOk) return false;
+        var c = StepConsts.FirstOrDefault(s => s.ms == ms);
+        if (c.rva == 0) return false;
+        // Every constant must hold its value, and each load must point at one of them: else this is another build.
+        foreach (var s in StepConsts)
+            if (Read(s.rva, 4) is not { } b || BitConverter.ToSingle(b) != s.v) return false;
+        foreach (var (at, op) in StepLoads)
+        {
+            if (Read(at, 8) is not { } b || Convert.ToHexString(b, 0, 4) != op) return false;
+            long target = at + 8 + BitConverter.ToInt32(b, 4);
+            if (!StepConsts.Any(s => s.rva == target)) return false;
+        }
+        foreach (var (at, _) in StepLoads)
+            if (!WriteCode(at + 4, BitConverter.GetBytes((int)(c.rva - (at + 8))))) return false;
+        return true;
+    }
+
     void Apply()
     {
         try
@@ -460,7 +515,14 @@ class Menu : Form
             foreach (var x in all.Where(x => x.Live != null && x.At >= 0)) t.Append('@').Append(x.Live).Append('=').Append(x.Steps[x.At].ToString(Inv)).Append('\n');
             if (run != null) { Directory.CreateDirectory(Path.GetDirectoryName(SkipFile)); File.WriteAllText(SkipFile, t.ToString()); }
             foreach (var x in all.Where(x => x.Rva != 0 && x.At >= 0 && modBase != 0))
+            {
                 if (!WriteF(x.Rva, x.Steps[x.At])) Say((en ? "write failed: " : "yazılamadı: ") + T(x.Name));
+                // Kalite yamasi takiliysa (baslaticinin varsayilani) onun sabiti de: oyun geri yazinca da bizim deger kalsin.
+                if (x.Imm != 0 && codeOk && Read(x.ImmAt, x.ImmHead.Length / 2) is { } head && Convert.ToHexString(head) == x.ImmHead)
+                    WriteCode(x.Imm, BitConverter.GetBytes(x.Steps[x.At]));
+            }
+            foreach (var x in all.Where(x => x.GameStep && x.At >= 0 && modBase != 0))
+                if (!SetGameStep((int)x.Steps[x.At])) Say((en ? "write failed: " : "yazılamadı: ") + T(x.Name));
             SaveFile(Auto);
             hist.Clear(); // ortalama yeni ayarla baslasin
         }
