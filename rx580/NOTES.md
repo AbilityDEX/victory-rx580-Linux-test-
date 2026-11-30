@@ -39,7 +39,7 @@ The skip groups (`rx580/skip`) hold shader hashes only. Where they came from: th
 
 ## Mod menu
 
-`rx580/modmenu` (.NET 8 SDK: `dotnet build rx580/modmenu -c Release`). `run_rx580.ps1` starts it. Numpad 0 shows and hides it, 8/2 move, 4/6 change, 5 select, 7/9 change the page. English and Turkish (Tools page). It changes passes (off, every 2nd or 4th frame), object and vehicle detail, ambient light, the largest texture size, sound and frame generation while the game runs, and saves your set. Groups on the Risky page leave ghosts or black areas when off: a pass that makes something is off while another that shows it still runs.
+`rx580/modmenu` (.NET 8 SDK: `dotnet build rx580/modmenu -c Release`). `run_rx580.ps1` starts it. Numpad 0 (or top-row 0, F8, Insert) shows and hides it, 8/2 move, 4/6 change, 5 select, 7/9 change the page; without a number pad the arrows, Enter and Tab / Page Up / Page Down do the same (only while the menu is open). English and Turkish (Tools page). It changes passes (off, every 2nd or 4th frame), object and vehicle detail, ambient light, the largest texture size, sound and frame generation while the game runs, and saves your set. Groups on the Risky page leave ghosts or black areas when off: a pass that makes something is off while another that shows it still runs.
 
 ## Running it
 

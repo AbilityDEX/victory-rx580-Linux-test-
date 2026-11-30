@@ -1,5 +1,5 @@
 // A menu over the game: switches groups of passes off or to every 2nd/4th frame while it runs (the file
-// VICTORY_SKIP_FILE names) and changes a few detail values in the game's memory. Numpad 0 shows/hides it.
+// VICTORY_SKIP_FILE names) and changes a few detail values in the game's memory. Numpad 0 / 0 / F8 / Insert shows/hides it; numpad or arrows + Enter + Tab drive it.
 // The SHADERS page reads the run's log (--log) and the shader cache (--cache) to show what is being built.
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
@@ -146,7 +146,7 @@ class Menu : Form
 
     readonly List<Item> all = new();
     readonly string[] pages;
-    readonly W.Hook hook;
+    readonly W.Hook hook, mouseHook;
     readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
     readonly Queue<(DateTime t, float ms)> hist = new();
     readonly LogTail tail = new();
@@ -165,10 +165,13 @@ class Menu : Form
         get
         {
             var p = base.CreateParams;
-            p.ExStyle |= 0x08000000 | 0x80 | 0x8 | 0x80000 | 0x20; // odak almaz, ustte, tiklama gecirir
+            p.ExStyle |= 0x08000000 | 0x80 | 0x8 | 0x80000 | 0x20; // odak almaz, ustte, tiklama gecirir (fare kancadan gelir)
             return p;
         }
     }
+
+    // Son cizimdeki sekme ve satir kutulari (fare icin).
+    readonly List<(RectangleF r, int n)> tabHits = new(), rowHits = new();
 
     void G(string pg, string key, string name, string note, bool off = false) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Off = off });
     void V(string pg, string key, string name, string note, long rva, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Rva = rva, Steps = s });
@@ -262,6 +265,8 @@ class Menu : Form
         timer.Start();
         hook = OnKey;
         W.SetWindowsHookEx(13, hook, W.GetModuleHandleW(null), 0);
+        mouseHook = OnMouse;
+        W.SetWindowsHookEx(14, mouseHook, W.GetModuleHandleW(null), 0);
     }
 
     string T(string t) { int k = t.IndexOf('|'); return k < 0 ? t : en ? t[(k + 1)..] : t[..k]; }
@@ -316,7 +321,7 @@ class Menu : Form
             int vk = Marshal.ReadInt32(l);
             bool ext = (Marshal.ReadInt32(l, 8) & 1) != 0;
             bool down = w == (IntPtr)0x100 || w == (IntPtr)0x104;
-            if (vk == 0x2D || vk == 0x60) // Insert ya da Numpad 0
+            if (vk == 0x2D || vk == 0x60 || vk == 0x30 || vk == 0x77) // Insert, Numpad 0, ust sira 0, F8 (numpad'siz klavyeler)
             {
                 if (down) { open = !open; Visible = open; }
                 return (IntPtr)1;
@@ -331,12 +336,19 @@ class Menu : Form
         return W.CallNextHookEx(IntPtr.Zero, c, w, l);
     }
 
-    // Numpad tusu (NumLock acik ya da kapali), degilse -1.
+    // Menu acikken tusu numpad karsiligina cevirir, degilse -1. Numpad (NumLock acik/kapali) ve
+    // numpad'siz klavyeler icin: ok tuslari, Enter, Tab / PageUp / PageDown. Kapaliyken hepsi oyuna gider.
     static int Num(int vk, bool ext)
     {
         if (vk >= 0x60 && vk <= 0x69) return vk - 0x60;
-        if (ext) return -1;
-        return vk switch { 0x26 => 8, 0x28 => 2, 0x25 => 4, 0x27 => 6, 0x0C => 5, 0x24 => 7, 0x21 => 9, _ => -1 };
+        return vk switch
+        {
+            0x26 => 8, 0x28 => 2, 0x25 => 4, 0x27 => 6, // oklar (numpad oklari da)
+            0x0C => 5, 0x0D => 5,                        // numpad 5 (NumLock kapali), Enter
+            0x24 when !ext => 7, 0x21 when !ext => 9,   // numpad 7 / 9 (NumLock kapali)
+            0x21 => 7, 0x22 when ext => 9, 0x09 => 9,   // gercek PageUp / PageDown, Tab
+            _ => -1
+        };
     }
 
     void Press(int k)
@@ -597,12 +609,15 @@ class Menu : Form
 
         // sekmeler (sigmazsa alt satira)
         float tx = 18, ty = 98;
+        tabHits.Clear();
+        rowHits.Clear();
         for (int n = 0; n < pages.Length; n++)
         {
             string s = T(pages[n]);
             float w = g.MeasureString(s, fTab).Width + 12;
             if (tx + w > Wd - 18) { tx = 18; ty += 30; }
             var r = new RectangleF(tx, ty, w, 24);
+            tabHits.Add((r, n));
             if (n == page)
             {
                 Fill(g, Accent, r, 12);
@@ -661,6 +676,7 @@ class Menu : Form
         {
             var it = rows[n];
             bool on = n == row;
+            rowHits.Add((new RectangleF(12, y, Wd - 24, rh - 2), n));
             if (on)
             {
                 Fill(g, SelBg, new RectangleF(12, y, Wd - 24, rh - 2), 8);
@@ -702,8 +718,8 @@ class Menu : Form
             return;
         }
         var keys = en
-            ? new[] { ("0", "show"), ("8 2", "move"), ("4 6", "change"), ("5", "select"), ("7 9", "page") }
-            : new[] { ("0", "aç/kapa"), ("8 2", "gez"), ("4 6", "değiştir"), ("5", "seç"), ("7 9", "sayfa") };
+            ? new[] { ("0 F8", "show"), ("↑↓", "move"), ("←→", "change"), ("Enter", "select"), ("Tab", "page") }
+            : new[] { ("0 F8", "aç/kapa"), ("↑↓", "gez"), ("←→", "değiştir"), ("Enter", "seç"), ("Tab", "sayfa") };
         float kx = 18;
         foreach (var (k, label) in keys)
         {
@@ -718,6 +734,59 @@ class Menu : Form
     }
 
     protected override void OnPaint(PaintEventArgs e) => Draw(e.Graphics);
+
+    // Fare (oyun fareyi kilitlemediginde, F1 ile fare bakisi kapaliyken). Pencere tiklama gecirir;
+    // menunun ustundeki tiklamalari bu kanca alir ve yutar, yoksa oyun sol tiki "A" (onay/kosma) sayar.
+    IntPtr OnMouse(int c, IntPtr w, IntPtr l)
+    {
+        int msg = (int)w;
+        if (c >= 0 && open && Visible && msg is 0x201 or 0x202 or 0x204 or 0x205 or 0x207 or 0x208 or 0x20A)
+        {
+            var pt = new Point(Marshal.ReadInt32(l), Marshal.ReadInt32(l, 4));
+            if (Bounds.Contains(pt))
+            {
+                var p = new Point(pt.X - Left, pt.Y - Top);
+                if (msg == 0x201) BeginInvoke(() => Click(p, false));
+                else if (msg == 0x204) BeginInvoke(() => Click(p, true));
+                else if (msg == 0x20A) { int d = (short)(Marshal.ReadInt32(l, 8) >> 16); BeginInvoke(() => Wheel(p, d)); }
+                return (IntPtr)1;
+            }
+        }
+        return W.CallNextHookEx(IntPtr.Zero, c, w, l);
+    }
+
+    // sekmeye tikla = sayfa; satira tikla = sec; degere sol tik = ac/kapa ya da arttir, sag tik = azalt.
+    void Click(Point p, bool right)
+    {
+        foreach (var (r, n) in tabHits)
+            if (r.Contains(p)) { page = n; row = 0; Invalidate(); return; }
+        foreach (var (r, n) in rowHits)
+            if (r.Contains(p) && n < Rows.Count)
+            {
+                row = n;
+                var x = Rows[n];
+                bool onValue = p.X > Width - 160;
+                if (x.Run != null && !right) Press(5);
+                else if (onValue && x.IsGroup) Press(right ? 6 : 5);
+                else if (onValue && x.Steps != null) Press(right ? 4 : 6);
+                else Invalidate();
+                return;
+            }
+    }
+
+    // tekerlek bir satirin ustunde = degeri degistir.
+    void Wheel(Point p, int delta)
+    {
+        foreach (var (r, n) in rowHits)
+            if (r.Contains(p) && n < Rows.Count)
+            {
+                row = n;
+                var x = Rows[n];
+                if (x.Steps != null || x.IsGroup) Press(delta > 0 ? 6 : 4);
+                else Invalidate();
+                return;
+            }
+    }
 
     // Ornek verilerle cizer (tasarim icin, oyunsuz).
     void RenderPreview(string file, int pg, bool tr)

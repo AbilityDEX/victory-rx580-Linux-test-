@@ -67,15 +67,21 @@ The game window opens. The first start takes longer than later ones.
 
 The mod menu opens with the game. With it you turn effects on/off **while playing** to trade looks for fps.
 
-| Key (number pad, **Num Lock on**) | Does |
-|---|---|
-| **Numpad 0** (or **Insert**) | Show / hide the menu |
-| **Numpad 8 / 2** | Move up / down |
-| **Numpad 4 / 6** | Change the value |
-| **Numpad 5** | Select |
-| **Numpad 7 / 9** | Previous / next page |
+Works with or without a number pad:
 
-Do not see it? Click once into the game window, check Num Lock, and make sure no other mod menu is open. The menu can be switched to Turkish on the Tools page.
+| No number pad | Number pad | Does |
+|---|---|---|
+| **0** (top row) or **F8** | **Numpad 0** (or **Insert**) | Show / hide the menu |
+| **Arrow up / down** | **Numpad 8 / 2** | Move up / down |
+| **Arrow left / right** | **Numpad 4 / 6** | Change the value |
+| **Enter** | **Numpad 5** | Select |
+| **Tab** (next) or **Page Up / Page Down** | **Numpad 7 / 9** | Previous / next page |
+
+**Mouse** (when the game is not holding the mouse; F1 or middle click frees it): click a tab to change the page, click ON/OFF to switch it, left click a value to raise it and right click to lower it, or scroll over a row. Clicks on the menu do not reach the game.
+
+While the menu is open these keys go to the menu, not the game (close it to use the arrows and Enter in the game again).
+
+Do not see it? Click once into the game window and make sure no other mod menu is open. The menu can be switched to Turkish on the Tools page.
 
 ---
 
