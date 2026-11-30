@@ -2,6 +2,9 @@
 
 A guide to installing and running **Simo-RX580** using **victory-proton** on Linux.
 
+> [!NOTE]
+> Community guide by LuigiTheJokesterAlvarez (PR #10), not tested by us on Linux. It uses the separate [victory-proton](https://github.com/datingesp-hash/victory-proton) script. The settings in step 4 are the ones that worked for its author; they may lag behind the Windows launcher (for example they keep sun shadows off).
+
 ---
 
 ## Prerequisites
@@ -38,7 +41,7 @@ cd victory-proton
 Add `simo` as a profile:
 
 ```bash
-./victory-proton profile add https://github.com/bymsec/victory-rx580/tree/simo-rx580 simo
+./victory-proton profile add https://github.com/bymsec/victory-rx580/tree/main simo
 ```
 
 ---

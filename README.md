@@ -139,6 +139,10 @@ To open these, press **Win + R**, type `%LOCALAPPDATA%` and press Enter.
 - Skip lists partly from Dathinel/victory-4gb and vix0e0e/VIctory-LITE
 - RX 580 settings, mod menu and the Old Wolf launcher: bymsec
 
+## Linux
+
+Old Wolf is Windows only. For Linux (Proton) there is a community guide: **[LINUX_GUIDE.md](LINUX_GUIDE.md)** (not tested by us).
+
 ## For developers
 
 Technical notes, measurements and all `VICTORY_*` switches: **[rx580/NOTES.md](rx580/NOTES.md)**. Build with `cargo build --release -p victory`, run with `rx580/run_rx580.ps1`.
