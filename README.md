@@ -29,7 +29,7 @@ It is built on **Simo's ([@Nharzallah](https://x.com/Nharzallah)) fork of [VIcto
 
 **Step 1: Download Old Wolf**
 
-Go to **[Releases](https://github.com/bymsec/victory-rx580/releases/latest)** and download `OldWolf-rx580-simo.zip` (under *Assets*).
+Go to **[Releases](https://github.com/bymsec/victory-rx580/releases)**, take the newest version at the top and download `OldWolf-rx580-simo.zip` (under *Assets*).
 
 **Step 2: Install .NET 8 Desktop Runtime** (once)
 
