@@ -1,98 +1,147 @@
-# victory-rx580: simo-rx580 branch
+# Old Wolf: GTA VI on PC with an old GPU (RX 580)
 
-This branch is **Simo's (@Nharzallah) fork of VIctory** (SimLauncher source, as received 2026-11-28) with RX 580 changes on top. The main work is Simo's. VIctory itself is by Marvisak and contributors. License: GPL-3.0-or-later.
+**Old Wolf** is a free Windows launcher that runs your own copy of the Xbox Series version of GTA VI on a PC, tuned for older graphics cards like the **AMD Radeon RX 580 8 GB**. You click **Play**, it starts the game with the right settings.
 
-**Not stable yet.** Tested on one PC only (RX 580 8 GB, i5-9600K, 32 GB RAM, Windows 10):
+It is built on **Simo's ([@Nharzallah](https://x.com/Nharzallah)) fork of [VIctory](https://github.com/Marvisak/VIctory)**, the Xbox Series runtime by Marvisak and contributors.
 
-- The GPU can hang (Windows driver reset), seen 5 to 39 minutes in. In the last sessions it came some 25 seconds after the effect shown when someone dies was drawn; with that effect left out (`killfx` below, the default) two sessions with kills had no hang. Two sessions are no proof. One run froze the whole PC and needed a reboot: save your work.
-- Textures can be missing or blurry, and there are stutters when new areas load.
-- About 20 to 23 GB of RAM in use, 8 GB card: 6 to 6.6 GB of it.
-- 10 to 13 fps at 1080p output in daylight with the tested set (2/3 render scale), clouds on.
+> [!WARNING]
+> **Experimental.** Expect low fps (about 10-18), slow first minutes, missing textures and possible GPU freezes. **Save your work before you play.**
 
-No game files are included and none will be. You need your own copy.
-
-## Stretched meshes near NPCs
-
-Fixed here by settings, no code change (2026-11-29):
-
-| Settings | Meshes near NPCs | Card busy | Frame time |
-|---|---|---|---|
-| `VICTORY_RELAY=2 VICTORY_CARD_STEPS=2` | stretched | 96% | 156 ms (720p) |
-| `VICTORY_RELAY=1` | clean | 62 to 65% | 206 ms (720p) |
-| `VICTORY_RELAY=2 VICTORY_CARD_STEPS=0` | clean | 64% | 226 ms (720p) |
-| `VICTORY_RELAY=2 VICTORY_CARD_STEPS=0 VICTORY_FILL_TITLE=1` | clean | 86% | 202 ms (1080p) |
-| **`VICTORY_RELAY=2 VICTORY_CARD_STEPS=2 VICTORY_FILL_TITLE=1`** | clean so far | 95% | 175 ms (1080p) |
-
-Medians at 3,800 to 4,400 draws, one RX 580, one session each, scenes not identical, some sessions were being recorded: take the numbers as rough. The cause is the constant fills done on the card (`VICTORY_CARD_STEPS`): about 3,300 of them a frame, with `VICTORY_FILL_TITLE=1` only 0 to 220 are left. "Clean so far" is one session of 9 minutes.
-
-## What changed on 29 November 2026
-
-| Problem | Change | Measured (one RX 580) |
-|---|---|---|
-| Models and objects appear and vanish | `VICTORY_MESH_SLOT_MB=32`: an emulated mesh draw's groups past its output slot (8 MB) were dropped without a word. The slot holds 202 to 780 groups of the sizes the title uses, it asked for up to 1,248 | gone for the user in one session after it; Wyrchik pointed at the output capacity on an RX 580 |
-| Stalls of 2 to 17 seconds, the whole PC starved | `VICTORY_TITLE_HIGHEST=-1`: the title's six or seven "highest" job threads polled all six cores, the threads that submit the frame waited (priority inversion) | frozen log lines (over 600 ms) 22 of 32 before, 0 of 300 and 0 of 319 after |
-| Ray tracing work that shows nothing on a card without it | skip lists, live through `VICTORY_SKIP_FILE` | about 15 to 20 ms for the screen probes, 10 ms for the rest, a scene at a time |
-
-The skip groups (`rx580/skip`) hold shader hashes only. Where they came from: the lists of `Dathinel/victory-4gb` (`bvh_skinning`, light probes) and trustno1-coder's, by way of `vix0e0e/VIctory-LITE`, and groups by shader name of ours. A pass can also run every 2nd or 4th frame (`%2` and `%4` lines).
-
-`TemporalResolve` of the screen probes must run: our ambient light hangs on it, without it everything is black in daylight.
-
-## Mod menu
-
-`rx580/modmenu` (.NET 8 SDK: `dotnet build rx580/modmenu -c Release`). `run_rx580.ps1` starts it. Numpad 0 shows and hides it, 8/2 move, 4/6 change, 5 select, 7/9 change the page. English and Turkish (Tools page). It changes passes (off, every 2nd or 4th frame), object and vehicle detail, ambient light, the largest texture size, sound and frame generation while the game runs, and saves your set. Groups on the Risky page leave ghosts or black areas when off: a pass that makes something is off while another that shows it still runs.
-
-## Running it
-
-`rx580/run_rx580.ps1` has all the settings used in the last test (PowerShell, not as administrator). Build first, put `D3D12Core.dll` in a `D3D12` folder next to `victory.exe`, then:
-
-```powershell
-.\rx580\run_rx580.ps1 -GameDir D:\path\to\game
-```
-
-That is the configuration behind the last row above (5 to 9 fps at 1080p output, 2/3 render scale). It turns sun shadows, sound decoding and many quality settings off; see the switches at the top of the file. The quality patches follow ToLIManl/VIctory-Hydra's engine.rs.
-
-## What is on top of Simo's source
-
-| Change | Switch |
-|---|---|
-| Emulated mesh draws go through the batched indirect clamp | `VICTORY_MESH_CLAMP_BATCH=0` to turn off |
-| Skip intro movies, audio decoding off | `VICTORY_SKIP_MOVIES=1`, `VICTORY_AUDIO=off` |
-| Barrier and flag fixes meant against GPU hangs (hangs still happen) | `VICTORY_COPY_DEST_FIX`, `VICTORY_CARD_STEPS_SRV`, `VICTORY_MESH_BATCH_SYNC` |
-| One-frame draw breakdown | `VICTORY_DRAW_MAP=<file>` |
-| Leaving out draws and dispatches by shader, live | `VICTORY_SKIP_FILE=<file>`, `VICTORY_SKIP_PIPELINES=<hash,..>` |
-| Ambient light level, texture size limit, sound and frame generation from that file | `@ambient=`, `@texmax=`, `@audio=`, `@fg=` lines |
-| Cut a submission in front of a reader of a copy at its place (experiment) | `VICTORY_PLACED_CUT=1` |
-| Frame generation on a second GPU (Intel iGPU), experiment, tears at low fps; `@fg=1` in the skip file turns the made frames off | `VICTORY_IGPU_FG`, `VICTORY_IGPU_FG_FLOW` |
-| Agility SDK exports and in-memory byte patches (from LilBigJP/ztrx-ps5-save-import) | `VICTORY_PATCH` |
-
-Some parts are ported from other VIctory forks; see the commit messages and code comments.
-
-`SimLauncher.ps1.ref` is Simo's launcher script, kept as a reference. It is not a runnable package in this branch.
+> [!IMPORTANT]
+> **No game files are included and none ever will be.** You need your own legally owned copy of the game files.
 
 ---
 
-# SimLauncher Core (Source Code)
+## 1. What you need
 
-Rust workspace for `SimLauncherCore.exe`, licensed under **GNU GPL-3.0-or-later** (see [LICENSE](LICENSE)).
+| | |
+|---|---|
+| **Game files** | Your own copy of the Xbox Series game folder. It must contain `game_scarlett_master.exe`. |
+| **Windows** | Windows 10 or 11, 64-bit |
+| **RAM** | **32 GB.** The game uses 20-23 GB. 16 GB is not enough. |
+| **Graphics card** | Tested on AMD Radeon RX 580 8 GB only. Other DirectX 12 cards may work, nothing promised. Keep your GPU driver up to date. |
+| **Disk space** | About 2 GB free on the C: drive (shader cache + saves) |
+| **.NET 8 Desktop Runtime** | Free from Microsoft, see step 2 |
 
-## Build Requirements
+---
 
-- Windows 10/11 (x86_64)
-- Rust toolchain specified in [rust-toolchain.toml](rust-toolchain.toml) (`stable`, edition 2024)
-- MSVC C++ build tools (`link.exe`)
+## 2. Install, step by step
 
-## Build Release Binary
+**Step 1: Download Old Wolf**
 
-```powershell
-cargo build --release
-Copy-Item .\target\release\victory.exe ..\bin\SimLauncherCore.exe -Force
-```
+Go to **[Releases](https://github.com/bymsec/victory-rx580/releases/latest)** and download `OldWolf-rx580-simo.zip` (under *Assets*).
 
-## Run Tests
+**Step 2: Install .NET 8 Desktop Runtime** (once)
 
-```powershell
-cargo test -p victory-loader --lib resolution
-cargo test -p victory-gpu --lib igpu_fg::tests
-cargo test -p victory-gpu --lib panel::tests
-cargo test -p victory-hle --lib lifecycle
-```
+Open [dotnet.microsoft.com/download/dotnet/8.0](https://dotnet.microsoft.com/download/dotnet/8.0). In the **.NET Desktop Runtime** row, click **x64** under *Windows*, then run the installer. Skip this if you already have it: Old Wolf tells you if it is missing.
+
+**Step 3: Unzip**
+
+Right-click the zip, choose **Extract All...**, pick a normal folder like `C:\Games\OldWolf`.
+Do **not** run it from inside the zip, and do not put it in `Program Files`.
+
+**Step 4: Start `OldWolf.exe`**
+
+Double-click `OldWolf.exe` in the folder you extracted.
+- If Windows shows **"Windows protected your PC"**, click **More info**, then **Run anyway**. The launcher is not signed, that is why.
+- Do **not** use *Run as administrator*.
+
+**Step 5: Pick your game folder**
+
+Click **Select** (in the Advanced view: **Browse**) and choose the folder that has `game_scarlett_master.exe` in it. You should see **"Game files verified"**. The button then says **Change**, in case you want to pick another folder later.
+
+**Step 6: Click Prepare** (only the first time)
+
+This translates the game's shaders for your PC. It takes a while (step 1 alone was about 6.5 minutes on our PC) and runs at low priority. Wait until both steps are done.
+
+**Step 7: Click Play**
+
+The game window opens. The first start takes longer than later ones.
+
+> [!NOTE]
+> **The first 10-20 minutes are slow** (around 3 fps, hair or objects can be missing). The game is still building graphics pipelines. It gets better and stays better on the next starts.
+
+---
+
+## 3. In the game: the mod menu
+
+The mod menu opens with the game. With it you turn effects on/off **while playing** to trade looks for fps.
+
+| Key (number pad, **Num Lock on**) | Does |
+|---|---|
+| **Numpad 0** (or **Insert**) | Show / hide the menu |
+| **Numpad 8 / 2** | Move up / down |
+| **Numpad 4 / 6** | Change the value |
+| **Numpad 5** | Select |
+| **Numpad 7 / 9** | Previous / next page |
+
+Do not see it? Click once into the game window, check Num Lock, and make sure no other mod menu is open. The menu can be switched to Turkish on the Tools page.
+
+---
+
+## 4. Launcher settings
+
+**Basic** view (default): set **Quality** to **Balanced** (default) or **Performance** (smaller window, more fps) and press Play. Fine for most people.
+
+**Advanced** view (button at the top) has more options. These apply when the game starts, not while it runs:
+
+| Setting | What it does |
+|---|---|
+| **Sun shadows** | On by default. Off can give a bit more fps outdoors, but the game looks flat. |
+| **Output resolution** | Window size: 1280x720 (default), 1664x936, 1920x1080 |
+| **Upscaler: Title 2/3 (Default)** | The game's own upscaler at 2/3 size. Fastest, use this. |
+| **Upscaler: Title Native (1.0x)** | Full size, sharper, slower |
+| **Upscaler: FSR Quality (0.67x)** | AMD FSR. Always runs at 1920x1080 (the only size the game's FSR accepts). Much slower on an RX 580. |
+
+---
+
+## 5. Problems and fixes
+
+| Problem | Fix |
+|---|---|
+| "Windows protected your PC" | **More info** -> **Run anyway** |
+| Asks for .NET / does not open | Install the **.NET 8 Desktop Runtime x64** (step 2) |
+| Game files not verified | In step 5 pick the folder that **directly** contains that file, not its parent |
+| Very low fps at the start, missing hair | Normal for the first 10-20 minutes, see the note in step 7 |
+| Game closes by itself after a while | Old Wolf's memory guard closed it to stop Windows from freezing (above 27 GB used or under 1.5 GB free RAM). Close the browser and other big programs. |
+| Black screen / picture freezes / screen flickers and the game dies | GPU hang (the driver resets). Restart the game. If it happens again and again, reboot the PC. |
+| Freezes in the prison scene of **New Game** | Known problem on RX 580. Save often; loading an existing save skips that scene. |
+| Crash while loading with FSR | Switch the upscaler back to **Title 2/3 (Default)** |
+| Mod menu does not appear | Num Lock on, click into the game window, close any other mod menu |
+
+**Still stuck?** Click **Logs** in the launcher, take the newest `run.log`, and open an [issue](https://github.com/bymsec/victory-rx580/issues) with your GPU, RAM and what happened. This is a hobby project: no promises on fixes.
+
+---
+
+## 6. Where your files are / uninstall
+
+Nothing is written into your game folder.
+
+| What | Where |
+|---|---|
+| Saves | `%LOCALAPPDATA%\OldWolf\data-simo` |
+| Shader cache | `%LOCALAPPDATA%\OldWolf\cache-simo` |
+| Launcher settings and logs | `%LOCALAPPDATA%\OldWolf` |
+| Mod menu settings | `%LOCALAPPDATA%\victory-rx580` |
+
+To open these, press **Win + R**, type `%LOCALAPPDATA%` and press Enter.
+**Uninstall:** delete the Old Wolf folder, then `%LOCALAPPDATA%\OldWolf` (this deletes your saves too) and `%LOCALAPPDATA%\victory-rx580`.
+
+---
+
+## Credits
+
+- **Simo ([@Nharzallah](https://x.com/Nharzallah))**: the runtime is Simo's fork of VIctory; the main work is Simo's
+- **[VIctory](https://github.com/Marvisak/VIctory)**: Xbox Series runtime by Marvisak and contributors
+- **[Biskwit/VIctory-reloaded](https://github.com/Biskwit/VIctory-reloaded)**: submit-thread speedups
+- **[ToLIManl/VIctory-Hydra](https://github.com/ToLIManl/VIctory-Hydra)**: quality patch ideas and addresses
+- Skip lists partly from Dathinel/victory-4gb and vix0e0e/VIctory-LITE
+- RX 580 settings, mod menu and the Old Wolf launcher: bymsec
+
+## For developers
+
+Technical notes, measurements and all `VICTORY_*` switches: **[rx580/NOTES.md](rx580/NOTES.md)**. Build with `cargo build --release -p victory`, run with `rx580/run_rx580.ps1`.
+
+## License
+
+**GPL-3.0-or-later**, see [LICENSE](LICENSE). The source of every released `victory.exe` is in this repository (each release names its commit).
