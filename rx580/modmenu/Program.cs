@@ -1,7 +1,10 @@
 // A menu over the game: switches groups of passes off or to every 2nd/4th frame while it runs (the file
 // VICTORY_SKIP_FILE names) and changes a few detail values in the game's memory. Numpad 0 shows/hides it.
+// The SHADERS page reads the run's log (--log) and the shader cache (--cache) to show what is being built.
 using System.Diagnostics;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -36,7 +39,9 @@ class Item
     public int At = -1;         // secili basamak (-1: dokunulmadi)
     public long Rva;            // oyun bellegindeki adres (0: canli dosyadan)
     public Action Run;          // eylem
-    public bool IsGroup => Steps == null && Run == null;
+    public Func<string> Info;   // yalniz gosterilen deger (SHADERS sayfasi)
+    public Func<int> Tone;      // 0 notr, 1 iyi, 2 uyari, 3 kotu
+    public bool IsGroup => Steps == null && Run == null && Info == null;
 }
 
 class Saved
@@ -47,31 +52,108 @@ class Saved
     public bool? En { get; set; }
 }
 
+/// Follows the run's log as it grows: shaders translated, pipelines made/loaded and the ones still being made.
+sealed class LogTail
+{
+    static readonly Regex Ansi = new(@"\x1b\[[0-9;]*m", RegexOptions.Compiled);
+    static readonly Regex Fps = new(@"(\d+) draws/frame, dropped (\d+) without a host pipeline \((\d+) being made\)", RegexOptions.Compiled);
+    static readonly Regex Known = new(@"known from earlier runs pipelines=(\d+) shaders=(\d+)", RegexOptions.Compiled);
+    static readonly Regex MadeLoaded = new(@" made=(\d+) loaded=(\d+)", RegexOptions.Compiled);
+
+    public string Path;
+    long pos;
+    string carry = "";
+    public int Translated, Created, BeingMade, Dropped, Draws, KnownPipes, KnownShaders, Made, Loaded;
+    public bool FpsSeen;
+
+    public void Poll()
+    {
+        if (Path == null || !File.Exists(Path)) return;
+        using var fs = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < pos) { pos = 0; carry = ""; Translated = Created = BeingMade = Dropped = Draws = Made = Loaded = 0; FpsSeen = false; }
+        long left = Math.Min(fs.Length - pos, 64L << 20);
+        if (left <= 0) return;
+        fs.Seek(pos, SeekOrigin.Begin);
+        var buf = new byte[left];
+        int got = 0, n;
+        while (got < buf.Length && (n = fs.Read(buf, got, buf.Length - got)) > 0) got += n;
+        pos += got;
+        string text = carry + Encoding.UTF8.GetString(buf, 0, got);
+        int last = text.LastIndexOf('\n');
+        if (last < 0) { carry = text; return; }
+        carry = text[(last + 1)..];
+        foreach (var line in text[..last].Split('\n')) Line(line);
+    }
+
+    void Line(string s)
+    {
+        if (s.IndexOf('\x1b') >= 0) s = Ansi.Replace(s, "");
+        if (s.Contains("shader translated")) { Translated++; return; }
+        if (s.Contains("host pipeline shaders=")) { Created++; return; }
+        if (s.Contains("ms/frame"))
+        {
+            var m = Fps.Match(s);
+            if (m.Success)
+            {
+                Draws = int.Parse(m.Groups[1].Value);
+                Dropped = int.Parse(m.Groups[2].Value);
+                BeingMade = int.Parse(m.Groups[3].Value);
+                FpsSeen = true;
+            }
+            return;
+        }
+        if (s.Contains("known from earlier runs"))
+        {
+            var m = Known.Match(s);
+            if (m.Success) { KnownPipes = int.Parse(m.Groups[1].Value); KnownShaders = int.Parse(m.Groups[2].Value); }
+            return;
+        }
+        if (s.Contains(" made=") && s.Contains("loaded="))
+        {
+            var m = MadeLoaded.Match(s);
+            if (m.Success) { Made = Math.Max(Made, int.Parse(m.Groups[1].Value)); Loaded = Math.Max(Loaded, int.Parse(m.Groups[2].Value)); }
+        }
+    }
+}
+
 class Menu : Form
 {
-    // modmenu.exe [--groups <folder with skip_*.txt>] [--skip <skip file>] [--process <name>] ; without them: this folder's
-    // ..\\skip and %LOCALAPPDATA%\victory-rx580\skip.txt, process "victory".
+    // modmenu.exe [--groups <folder with skip_*.txt>] [--skip <skip file>] [--process <name>] [--log <run.log>] [--cache <cache dir>]
+    // without them: this folder's ..\\skip, %LOCALAPPDATA%\victory-rx580\skip.txt, process "victory", the newest run log,
+    // %LOCALAPPDATA%\OldWolf\cache-simo. --preview <png> [--page <n>] [--tr] draws the menu with sample data and exits.
     static string Arg(string name, string otherwise)
     {
         var a = Environment.GetCommandLineArgs();
         int k = Array.IndexOf(a, "--" + name);
         return k > 0 && k + 1 < a.Length ? a[k + 1] : otherwise;
     }
-    static readonly string State = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory-rx580");
+    static readonly string Local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    static readonly string State = Path.Combine(Local, "victory-rx580");
     static readonly string Boot = Arg("groups", Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "skip")));
     static readonly string SkipFile = Arg("skip", Path.Combine(State, "skip.txt"));
     static readonly string GameProcess = Arg("process", "victory");
+    static readonly string LogArg = Arg("log", null);
+    static readonly string CacheDir = Arg("cache", Path.Combine(Local, "OldWolf", "cache-simo"));
     static readonly string Auto = Path.Combine(State, "modmenu.json");
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+    const string ShaderPage = "SHADER|SHADERS";
+
+    // renkler
+    static readonly Color Bg1 = Color.FromArgb(22, 24, 31), Bg2 = Color.FromArgb(12, 13, 17), Line = Color.FromArgb(40, 255, 255, 255);
+    static readonly Color Accent = Color.FromArgb(255, 150, 66), TextC = Color.FromArgb(234, 237, 243), Dim = Color.FromArgb(132, 140, 154);
+    static readonly Color SelBg = Color.FromArgb(36, 41, 53), Card = Color.FromArgb(27, 30, 39);
+    static readonly Color Good = Color.FromArgb(108, 226, 148), Warn = Color.FromArgb(255, 196, 86), Bad = Color.FromArgb(255, 110, 110), Neutral = Color.FromArgb(210, 214, 224);
 
     readonly List<Item> all = new();
     readonly string[] pages;
     readonly W.Hook hook;
     readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
     readonly Queue<(DateTime t, float ms)> hist = new();
-    int page, row, pid;
-    bool open = true, codeOk, en = true;
-    long modBase;
+    readonly LogTail tail = new();
+    readonly bool preview;
+    int page, row, pid, ticks;
+    bool open = true, codeOk, en = true, counting;
+    long modBase, cacheFiles = -1, cacheBytes;
     float ms;
     IntPtr game;
     string run, info = "";
@@ -92,18 +174,21 @@ class Menu : Form
     void V(string pg, string key, string name, string note, long rva, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Rva = rva, Steps = s });
     void L(string pg, string key, string name, string note, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Live = key, Steps = s });
     void A(string pg, string name, string note, Action a) => all.Add(new Item { Page = pg, Key = "act:" + name, Name = name, Note = note, Run = a });
+    void I(string pg, string name, string note, Func<string> val, Func<int> tone = null) => all.Add(new Item { Page = pg, Key = "info:" + name, Name = name, Note = note, Info = val, Tone = tone ?? (() => 0) });
 
-    public Menu()
+    public Menu(bool preview = false)
     {
+        this.preview = preview;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
-        BackColor = Color.FromArgb(14, 16, 20);
-        Opacity = 0.9;
+        BackColor = Bg2;
+        Opacity = 0.95;
         DoubleBuffered = true;
-        Size = new Size(470, 580);
+        Size = new Size(480, 640);
         Location = new Point(1300, 60);
+        using (var rp = Round(new RectangleF(0, 0, Width, Height), 16)) Region = new Region(rp);
 
         const string g = "GEÇİŞ|PASSES", x9 = "RİSKLİ|RISKY", m = "MESAFE|DISTANCE", i = "IŞIK|LIGHT", o = "ARAÇ|TOOLS";
         G(g, "bvhskin", "RT karakter hazırlığı|RT character skinning", "görüntü kaybı görmedik|no visual loss seen", true);
@@ -118,7 +203,7 @@ class Menu : Form
         G(g, "probes", "Dünya probları (hepsi)|World probes (all)", "gölge ışığı azalabilir|may lose shadow light");
         G(x9, "refl", "Yansımalar|Reflections", "kazanç yok, eski görüntü kalabilir|no gain, may leave ghosts");
         G(x9, "dof", "Bulanıklık, mercek, deri ışığı|Blur, lens, skin light", "kazanç yok, siluet bırakır|no gain, leaves ghosts");
-        G(x9, "water", "Su simülasyonu|Water simulation", "kazanç yok, deniz bozulabilir|no gain, sea may break");
+        G(x9, "water", "Su simülasyonu (saçı da bozar)|Water sim (breaks hair too)", "kapatınca saç da bozuluyor; kazanç yok, deniz bozulabilir|turning it off breaks hair too; no gain, sea may break");
         G(x9, "shadow", "Gölge hesabı|Shadows", "kazanç yok, yerde iz bırakır|no gain, leaves ghosts");
         G(x9, "ao", "Ortam gölgesi|Ambient occlusion", "kazanç yok|no gain");
         G(x9, "farshadow", "Uzak gölge|Far shadows", "kazanç yok|no gain");
@@ -138,6 +223,23 @@ class Menu : Form
         G(cr, "bloodcut", "Kan izi kesme hesabı|Blood decal cut", "vurunca çalışır|runs on a hit");
         G(cr, "blooddecal", "Kan izi çizimi|Blood decal draw", "vurunca çalışır|runs on a hit");
         G(cr, "ptfxhit", "Vuruş parçacıkları|Hit particles", "vurunca çalışır|runs on a hit");
+        const string sh = ShaderPage;
+        I(sh, "Şu an yapılan pipeline|Pipelines being made now", "oyun yeni bir efekt/model görünce pipeline yapar; 0 olunca takılma biter|made when the game shows a new effect or model; stutter ends at 0",
+            () => tail.FpsSeen ? tail.BeingMade.ToString("N0", Inv) : "-", () => !tail.FpsSeen ? 0 : tail.BeingMade > 0 ? 2 : 1);
+        I(sh, "Bekleyen çizim (kare başına)|Draws waiting (per frame)", "pipeline'ı hazır olmayan çizimler atlanır: eksik saç/nesne bundan|draws without a ready pipeline are skipped: missing hair/objects",
+            () => tail.FpsSeen ? tail.Dropped.ToString("N0", Inv) : "-", () => !tail.FpsSeen ? 0 : tail.Dropped > 0 ? 3 : 1);
+        I(sh, "Yeni derlenen pipeline|Pipelines compiled new", "bu oyunda sürücünün sıfırdan derledikleri (yavaş olan)|built from scratch by the driver this run (the slow kind)",
+            () => tail.Made.ToString("N0", Inv), () => tail.Made > 0 ? 2 : 0);
+        I(sh, "Önbellekten yüklenen|Loaded from cache", "önceki oyunlardan hazır gelenler (hızlı)|ready from earlier runs (fast)",
+            () => tail.Loaded.ToString("N0", Inv), () => tail.Loaded > 0 ? 1 : 0);
+        I(sh, "Bu oyunda kurulan pipeline|Pipelines set up this run", "yeni + önbellekten, bu oturumda kullanılanlar|new + cached ones this session used",
+            () => tail.Created.ToString("N0", Inv));
+        I(sh, "Bu oyunda çevrilen shader|Shaders translated this run", "Xbox shader'ı PC'ye çevrildi|Xbox shaders turned into PC shaders",
+            () => tail.Translated.ToString("N0", Inv));
+        I(sh, "Önceki oyunlardan bilinen|Known from earlier runs", "bu bilgisayarda daha önce görülen pipeline / shader|pipelines / shaders seen on this PC before",
+            () => tail.KnownPipes > 0 ? $"{tail.KnownPipes.ToString("N0", Inv)} / {tail.KnownShaders.ToString("N0", Inv)}" : "-");
+        I(sh, "Diskteki shader önbelleği|Shader cache on disk", "Prepare ile dolar; silinirse ilk açılış çok yavaşlar|filled by Prepare; deleting it makes the first start very slow",
+            () => cacheFiles < 0 ? "-" : $"{cacheFiles.ToString("N0", Inv)} · {(cacheBytes / 1048576.0).ToString("0", Inv)} MB", () => cacheFiles < 0 ? 0 : cacheFiles < 10000 ? 2 : 1);
         L(o, "fg", "Kare üretme (iGPU)|Frame generation (iGPU)", "1 = kapalı; oyun -Fg ile açılmış olmalı (yeni exe)|1 = off; game must be started with -Fg (new exe)", 1f, 2f, 3f);
         L(o, "audio", "Ses|Sound", "0 = kapalı (işlemciyi de rahatlatır), 1 = açık|0 = off (saves CPU), 1 = on", 0f, 1f);
         A(o, "Ekran görüntüsü al|Take screenshot", "masaüstüne, menüsüz|to desktop, no menu", Shot);
@@ -145,16 +247,18 @@ class Menu : Form
         A(o, "Tam görüntü (hepsi açık)|Full image (all on)", "bütün geçişler çalışır|every pass runs", () => { foreach (var x in all.Where(x => x.IsGroup && x.Key != "killfx")) x.Off = false; Apply(); });
         // Balanced: screen probes, probes, reflections, shadows, AO and culling stay on (with them off the player glows
         // white at night); world probe gather stays off (breaks the night picture); killfx off (GPU hang suspect).
-        A(o, "Dengeli ayar|Balanced preset", "bulut, sis, su, RT, ölüm/kan efektleri kapalı|clouds, fog, water, RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "bvhskin" or "fog" or "fogvol" or "cloudbake" or "probegather" or "dof" or "water" or "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
+        A(o, "Dengeli ayar|Balanced preset", "bulut, sis, RT, ölüm/kan efektleri kapalı|clouds, fog, RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "bvhskin" or "fog" or "fogvol" or "cloudbake" or "probegather" or "dof" or "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
         foreach (var n in new[] { 1, 2, 3 })
         {
             A(o, $"Kaydet {n}|Save {n}", "şimdiki ayarı saklar|stores the current set", () => { SaveFile(Slot(n)); Say((en ? "saved: " : "kaydedildi: ") + n); });
             A(o, $"Yükle {n}|Load {n}", "saklanan ayarı getirir|loads the stored set", () => LoadSlot(n));
         }
         pages = all.Select(x => x.Page).Distinct().ToArray();
-        try { if (File.Exists(Auto)) LoadFile(Auto); } catch (Exception e) { Say(e.Message); }
+        if (preview) return;
 
-        timer.Tick += (_, _) => { try { Find(); } catch (Exception e) { Say(e.Message); } Invalidate(); };
+        try { if (File.Exists(Auto)) LoadFile(Auto); } catch (Exception e) { Say(e.Message); }
+        tail.Path = LogArg;
+        timer.Tick += (_, _) => { try { Tick(); } catch (Exception e) { Say(e.Message); } Invalidate(); };
         timer.Start();
         hook = OnKey;
         W.SetWindowsHookEx(13, hook, W.GetModuleHandleW(null), 0);
@@ -164,6 +268,46 @@ class Menu : Form
     static string Slot(int n) => Path.Combine(State, "modmenu_" + n + ".json");
     List<Item> Rows => all.Where(x => x.Page == pages[page]).ToList();
     void Say(string s) { info = s; infoTill = DateTime.Now.AddSeconds(5); }
+
+    void Tick()
+    {
+        ticks++;
+        Find();
+        if (tail.Path == null && ticks % 40 == 1) tail.Path = NewestLog();
+        if (ticks % 4 == 0) tail.Poll();
+        if (ticks % 120 == 1) CountCache();
+    }
+
+    // --log verilmediyse: son 15 dakikada yazilmis en yeni victory_simo_*\run.log
+    static string NewestLog()
+    {
+        var dirs = new[] { Path.Combine(Local, "OldWolf", "logs"), Path.Combine(Local, "RpfViewer", "boot") };
+        return dirs.Where(Directory.Exists)
+            .SelectMany(d => Directory.EnumerateDirectories(d, "victory_simo_*"))
+            .Select(d => new FileInfo(Path.Combine(d, "run.log")))
+            .Where(f => f.Exists && (DateTime.Now - f.LastWriteTime).TotalMinutes < 15)
+            .OrderByDescending(f => f.LastWriteTime)
+            .FirstOrDefault()?.FullName;
+    }
+
+    void CountCache()
+    {
+        if (counting) return;
+        counting = true;
+        Task.Run(() =>
+        {
+            try
+            {
+                var d = new DirectoryInfo(Path.Combine(CacheDir, "shaders"));
+                long n = 0, b = 0;
+                if (d.Exists) foreach (var f in d.EnumerateFiles("*", SearchOption.AllDirectories)) { n++; b += f.Length; }
+                cacheFiles = d.Exists ? n : -1;
+                cacheBytes = b;
+            }
+            catch { }
+            counting = false;
+        });
+    }
 
     IntPtr OnKey(int c, IntPtr w, IntPtr l)
     {
@@ -349,36 +493,270 @@ class Menu : Form
         Say(Path.GetFileName(f));
     }
 
+    // ---- cizim ----
 
-    protected override void OnPaint(PaintEventArgs e)
+    static GraphicsPath Round(RectangleF r, float rad)
     {
-        var g = e.Graphics;
-        using var f = new Font("Segoe UI", 11);
-        using var fb = new Font("Segoe UI", 12, FontStyle.Bold);
-        using var fs = new Font("Segoe UI", 8.5f);
-        float avg = hist.Count > 0 ? hist.Average(h => h.ms) : ms;
-        g.DrawString(ms > 0 ? $"{1000 / Math.Max(avg, 1):0.0} fps   {avg:0.0} ms   {(en ? "(10 s average)" : "(10 sn ortalama)")}" : en ? "waiting for the game" : "oyun bekleniyor", fb, Brushes.Orange, 12, 8);
-        for (int n = 0; n < pages.Length; n++) g.DrawString(T(pages[n]), fs, n == page ? Brushes.White : Brushes.Gray, 8 + n * 77, 40);
-        var r = Rows;
-        int y = 70;
-        using var sel = new SolidBrush(Color.FromArgb(45, 70, 110));
-        for (int n = 0; n < r.Count; n++, y += 25)
+        var p = new GraphicsPath();
+        float d = rad * 2;
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    static void Fill(Graphics g, Color c, RectangleF r, float rad)
+    {
+        using var p = Round(r, rad);
+        using var b = new SolidBrush(c);
+        g.FillPath(b, p);
+    }
+
+    static Color ToneColor(int t) => t switch { 1 => Good, 2 => Warn, 3 => Bad, _ => Neutral };
+
+    // Sagda renkli kapsul: deger yazisi
+    static void Pill(Graphics g, string s, Font f, Color fg, float right, float y, float h, bool arrows = false)
+    {
+        var sz = g.MeasureString(s, f);
+        float w = sz.Width + 18;
+        var r = new RectangleF(right - w, y + (h - 22) / 2, w, 22);
+        Fill(g, Color.FromArgb(40, fg), r, 11);
+        using var b = new SolidBrush(fg);
+        g.DrawString(s, f, b, r.X + 9, r.Y + (22 - sz.Height) / 2);
+        if (arrows)
         {
-            var it = r[n];
-            if (n == row) g.FillRectangle(sel, 6, y - 1, Width - 12, 24);
-            g.DrawString(T(it.Name), f, Brushes.White, 14, y);
-            string v = it.Run != null ? ">" : it.IsGroup ? (it.Off ? (en ? "OFF" : "KAPALI") : it.Rate > 1 ? "1/" + it.Rate : en ? "on" : "açık") : it.At >= 0 ? it.Steps[it.At].ToString("0.##", Inv) : it.Rva != 0 ? (ReadF(it.Rva)?.ToString("0.##", Inv) ?? "-") : en ? "default" : "varsayılan";
-            var sz = g.MeasureString(v, f);
-            g.DrawString(v, f, !it.IsGroup ? Brushes.Khaki : it.Off ? Brushes.Tomato : it.Rate > 1 ? Brushes.Gold : Brushes.LightGreen, Width - sz.Width - 14, y);
+            using var a = new SolidBrush(Color.FromArgb(150, fg));
+            g.DrawString("‹", f, a, r.X - 14, r.Y + (22 - sz.Height) / 2);
+            g.DrawString("›", f, a, r.Right + 3, r.Y + (22 - sz.Height) / 2);
         }
-        if (row < r.Count) g.DrawString(T(r[row].Note), f, Brushes.LightGray, 12, Height - 62);
-        bool say = DateTime.Now < infoTill;
-        g.DrawString(say ? info : en ? "NUM 0 show/hide    NUM 8/2 move    4/6 change    5 select    7/9 page" : "NUM 0 aç/kapa    NUM 8/2 gez    4/6 değiştir    5 seç    7/9 sayfa", fs, say ? Brushes.Orange : Brushes.Gray, 12, Height - 30);
+    }
+
+    void Draw(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        int Wd = Width, Ht = Height;
+        using (var bg = new LinearGradientBrush(new Rectangle(0, 0, Wd, Ht), Bg1, Bg2, 90f)) g.FillRectangle(bg, 0, 0, Wd, Ht);
+        using (var edge = new Pen(Line)) using (var rp = Round(new RectangleF(0.5f, 0.5f, Wd - 1, Ht - 1), 16)) g.DrawPath(edge, rp);
+
+        using var fTitle = new Font("Segoe UI Semibold", 8.5f);
+        using var fBig = new Font("Segoe UI Semibold", 20f);
+        using var fRow = new Font("Segoe UI", 10.5f);
+        using var fVal = new Font("Segoe UI Semibold", 9f);
+        using var fSmall = new Font("Segoe UI", 8.5f);
+        using var fTab = new Font("Segoe UI Semibold", 8f);
+        using var accent = new SolidBrush(Accent);
+        using var text = new SolidBrush(TextC);
+        using var dim = new SolidBrush(Dim);
+
+        // ust: baslik + fps
+        g.DrawString("OLD WOLF", fTitle, accent, 18, 16);
+        g.DrawString(en ? "mod menu" : "mod menü", fSmall, dim, 18 + g.MeasureString("OLD WOLF", fTitle).Width, 16.5f);
+        float avg = hist.Count > 0 ? hist.Average(h => h.ms) : ms;
+        string fps = ms > 0 ? (1000 / Math.Max(avg, 1)).ToString("0.0", Inv) : "--";
+        var fpsSz = g.MeasureString(fps, fBig);
+        string unit = "fps";
+        var unitSz = g.MeasureString(unit, fSmall);
+        float fpsX = Wd - 18 - unitSz.Width - fpsSz.Width + 4;
+        using (var fb = new SolidBrush(ms <= 0 ? Dim : avg < 50 ? Good : avg < 85 ? Warn : Bad)) g.DrawString(fps, fBig, fb, fpsX, 6);
+        g.DrawString(unit, fSmall, dim, Wd - 18 - unitSz.Width, 22);
+        string sub = ms > 0 ? $"{avg.ToString("0.0", Inv)} ms · {(en ? "10 s average" : "10 sn ortalama")}" : en ? "waiting for the game" : "oyun bekleniyor";
+        g.DrawString(sub, fSmall, dim, 18, 36);
+
+        // kare suresi grafigi (son 10 sn)
+        var gr = new RectangleF(18, 58, Wd - 36, 28);
+        Fill(g, Color.FromArgb(14, 255, 255, 255), gr, 6);
+        var pts = hist.ToArray();
+        if (pts.Length > 1)
+        {
+            float top = Math.Max(100, pts.Max(p => p.ms));
+            var now = DateTime.Now;
+            var line = pts.Select(p => new PointF(
+                gr.Right - 4 - (float)((now - p.t).TotalSeconds / 10.0) * (gr.Width - 8),
+                gr.Bottom - 3 - Math.Min(p.ms / top, 1f) * (gr.Height - 6))).ToArray();
+            var clip = g.Clip;
+            g.SetClip(gr, CombineMode.Intersect);
+            using (var area = new GraphicsPath())
+            {
+                area.AddLines(line);
+                area.AddLine(line[^1].X, gr.Bottom - 2, line[0].X, gr.Bottom - 2);
+                area.CloseFigure();
+                using var ab = new SolidBrush(Color.FromArgb(46, Accent));
+                g.FillPath(ab, area);
+            }
+            using (var lp = new Pen(Accent, 1.6f)) g.DrawLines(lp, line);
+            g.Clip = clip;
+        }
+        else
+        {
+            using var dp = new Pen(Color.FromArgb(50, 255, 255, 255)) { DashStyle = DashStyle.Dash };
+            g.DrawLine(dp, gr.X + 6, gr.Y + gr.Height / 2, gr.Right - 6, gr.Y + gr.Height / 2);
+        }
+
+        // sekmeler (sigmazsa alt satira)
+        float tx = 18, ty = 98;
+        for (int n = 0; n < pages.Length; n++)
+        {
+            string s = T(pages[n]);
+            float w = g.MeasureString(s, fTab).Width + 12;
+            if (tx + w > Wd - 18) { tx = 18; ty += 30; }
+            var r = new RectangleF(tx, ty, w, 24);
+            if (n == page)
+            {
+                Fill(g, Accent, r, 12);
+                using var dark = new SolidBrush(Color.FromArgb(24, 18, 12));
+                g.DrawString(s, fTab, dark, r.X + 6, r.Y + 4.5f);
+            }
+            else
+            {
+                Fill(g, Color.FromArgb(18, 255, 255, 255), r, 12);
+                g.DrawString(s, fTab, dim, r.X + 6, r.Y + 4.5f);
+            }
+            tx += w + 4;
+        }
+        float y = ty + 36;
+
+        // SHADERS sayfasi: durum karti
+        if (pages[page] == ShaderPage)
+        {
+            bool noLog = !preview && tail.Path == null;
+            bool building = tail.FpsSeen && (tail.BeingMade > 0 || tail.Dropped > 0);
+            var card = new RectangleF(18, y, Wd - 36, 58);
+            Fill(g, Card, card, 10);
+            Color sc = noLog || !tail.FpsSeen ? Dim : building ? Warn : Good;
+            string head = noLog ? (en ? "No game log found" : "Oyun logu bulunamadı")
+                : !tail.FpsSeen ? (en ? "Waiting for the game..." : "Oyun bekleniyor...")
+                : building ? (en ? "Building pipelines" : "Pipeline'lar yapılıyor")
+                : (en ? "All pipelines ready" : "Bütün pipeline'lar hazır");
+            string sub2 = noLog ? (en ? "start the game from Old Wolf" : "oyunu Old Wolf'tan aç")
+                : building ? (en ? $"{tail.BeingMade} in progress · hair/objects may be missing" : $"{tail.BeingMade} tanesi yapılıyor · saç/nesne eksik olabilir")
+                : tail.FpsSeen ? (en ? "no stutter from shader building" : "shader kaynaklı takılma yok") : "";
+            using (var dot = new SolidBrush(sc)) g.FillEllipse(dot, card.X + 14, card.Y + 15, 9, 9);
+            using (var hb = new SolidBrush(sc)) using (var fh = new Font("Segoe UI Semibold", 11f)) g.DrawString(head, fh, hb, card.X + 30, card.Y + 8);
+            g.DrawString(sub2, fSmall, dim, card.X + 30, card.Y + 30);
+            var bar = new RectangleF(card.X + 14, card.Bottom - 7, card.Width - 28, 3);
+            Fill(g, Color.FromArgb(22, 255, 255, 255), bar, 1.5f);
+            if (building)
+            {
+                float seg = bar.Width * 0.28f;
+                float t = (float)(DateTime.Now.TimeOfDay.TotalMilliseconds % 1600 / 1600.0);
+                float x0 = bar.X + (bar.Width + seg) * t - seg;
+                var s = RectangleF.Intersect(bar, new RectangleF(x0, bar.Y, seg, bar.Height));
+                if (s.Width > 1) Fill(g, Warn, s, 1.5f);
+            }
+            else if (tail.FpsSeen && !noLog) Fill(g, Good, bar, 1.5f);
+            y += 68;
+        }
+
+        // satirlar
+        var rows = Rows;
+        const int rh = 30;
+        for (int n = 0; n < rows.Count; n++, y += rh)
+        {
+            var it = rows[n];
+            bool on = n == row;
+            if (on)
+            {
+                Fill(g, SelBg, new RectangleF(12, y, Wd - 24, rh - 2), 8);
+                Fill(g, Accent, new RectangleF(12, y + 6, 3, rh - 14), 1.5f);
+            }
+            using (var nb = new SolidBrush(on ? TextC : Color.FromArgb(200, TextC))) g.DrawString(T(it.Name), fRow, nb, 24, y + 5);
+            float right = Wd - 24;
+            if (it.Run != null)
+                g.DrawString("›", fRow, on ? accent : dim, right - 8, y + 4);
+            else if (it.Info != null)
+                Pill(g, it.Info(), fVal, ToneColor(it.Tone()), right, y, rh - 2);
+            else if (it.IsGroup)
+            {
+                string v = it.Off ? (en ? "OFF" : "KAPALI") : it.Rate > 1 ? "1/" + it.Rate : en ? "ON" : "AÇIK";
+                Pill(g, v, fVal, it.Off ? Bad : it.Rate > 1 ? Warn : Good, right - (on ? 12 : 0), y, rh - 2, on);
+            }
+            else
+            {
+                string v = it.At >= 0 ? it.Steps[it.At].ToString("0.##", Inv) : it.Rva != 0 ? (ReadF(it.Rva)?.ToString("0.##", Inv) ?? "-") : en ? "default" : "varsayılan";
+                Pill(g, v, fVal, it.At >= 0 ? Accent : Neutral, right - (on ? 12 : 0), y, rh - 2, on);
+            }
+        }
+
+        // aciklama karti
+        var note = new RectangleF(18, Ht - 100, Wd - 36, 52);
+        Fill(g, Card, note, 10);
+        if (row < rows.Count)
+        {
+            using var nb = new SolidBrush(Color.FromArgb(205, 210, 220));
+            g.DrawString(T(rows[row].Note), fSmall, nb, new RectangleF(note.X + 12, note.Y + 8, note.Width - 24, note.Height - 12));
+        }
+
+        // alt: tuslar ya da mesaj
+        float fy = Ht - 36;
+        if (DateTime.Now < infoTill)
+        {
+            using var ob = new SolidBrush(Accent);
+            g.DrawString(info, fSmall, ob, 18, fy + 3);
+            return;
+        }
+        var keys = en
+            ? new[] { ("0", "show"), ("8 2", "move"), ("4 6", "change"), ("5", "select"), ("7 9", "page") }
+            : new[] { ("0", "aç/kapa"), ("8 2", "gez"), ("4 6", "değiştir"), ("5", "seç"), ("7 9", "sayfa") };
+        float kx = 18;
+        foreach (var (k, label) in keys)
+        {
+            float kw = g.MeasureString(k, fTab).Width + 10;
+            var kr = new RectangleF(kx, fy, kw, 20);
+            Fill(g, Color.FromArgb(30, 255, 255, 255), kr, 5);
+            g.DrawString(k, fTab, text, kr.X + 5, kr.Y + 3);
+            kx += kw + 4;
+            g.DrawString(label, fSmall, dim, kx, fy + 2);
+            kx += g.MeasureString(label, fSmall).Width + 8;
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e) => Draw(e.Graphics);
+
+    // Ornek verilerle cizer (tasarim icin, oyunsuz).
+    void RenderPreview(string file, int pg, bool tr)
+    {
+        en = !tr;
+        page = Math.Clamp(pg, 0, pages.Length - 1);
+        row = 1;
+        var now = DateTime.Now;
+        var rnd = new Random(7);
+        for (int k = 40; k >= 0; k--) hist.Enqueue((now.AddSeconds(-k * 0.25), 62 + (float)(rnd.NextDouble() * 14) + (k % 13 == 0 ? 30 : 0)));
+        ms = hist.Last().ms;
+        if (LogArg != null)
+        {
+            // gercek log + onbellek ile (ayristirma testi)
+            tail.Path = LogArg;
+            tail.Poll();
+            counting = false;
+            CountCache();
+            while (counting || cacheFiles < 0 && Directory.Exists(Path.Combine(CacheDir, "shaders"))) Thread.Sleep(50);
+        }
+        else
+        {
+            tail.FpsSeen = true; tail.BeingMade = 37; tail.Dropped = 12; tail.Made = 26; tail.Loaded = 6740; tail.Created = 2234; tail.Translated = 4747; tail.KnownPipes = 88971; tail.KnownShaders = 19160;
+            cacheFiles = 25717; cacheBytes = 960L << 20;
+        }
+        all.First(x => x.Key == "sprays").Rate = 2;
+        all.First(x => x.Key == "lod").At = 3;
+        using var bmp = new Bitmap(Width, Height);
+        using (var g = Graphics.FromImage(bmp)) { g.Clear(Color.FromArgb(60, 70, 80)); g.SetClip(Region, CombineMode.Replace); Draw(g); }
+        bmp.Save(file, ImageFormat.Png);
     }
 
     [STAThread]
     static void Main()
     {
+        string pv = Arg("preview", null);
+        if (pv != null)
+        {
+            ApplicationConfiguration.Initialize();
+            using var m = new Menu(true);
+            m.RenderPreview(pv, int.Parse(Arg("page", "0"), Inv), Environment.GetCommandLineArgs().Contains("--tr"));
+            return;
+        }
         using var one = new Mutex(true, "victory-rx580-modmenu", out var first);
         if (!first) return;
         ApplicationConfiguration.Initialize();
