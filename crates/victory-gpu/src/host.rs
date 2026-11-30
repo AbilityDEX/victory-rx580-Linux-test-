@@ -5026,7 +5026,24 @@ impl Host {
         }
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        // Ranges whose 64 KiB pieces lie wholly in write-combined memory are left
+        // out of landing by VICTORY_SKIP_WC_LAND=1, so skip GPU compare/before-hash
+        // passes for them unless diagnostic upcheck needs them.
+        if crate::wc::skip_compare() && !upcheck::on() {
+            for (shadow, ranges) in &mut declared {
+                let (copy_start, copy_len) = shadow.span();
+                ranges.retain(|&(from, to)| {
+                    if let Some(skipped) = crate::wc::skip_compare_span(copy_start as usize, copy_len as usize, from, to) {
+                        crate::wc::count(crate::wc::SKIPPED_COMPARE, skipped as u64);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            declared.retain(|(_, ranges)| !ranges.is_empty());
+        }
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
@@ -5187,44 +5204,46 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for ((shadow, ranges), pages) in dirty.iter().zip(&masked) {
-                        let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            // (A masked page's pieces as those of a range.)
-                            let pages = pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize));
-                            for run in ranges.iter().copied().chain(pages).map(|(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
+                    if dirty.iter().any(|(s, _)| s.card_sides().is_some_and(|(_, b, _)| b.is_some())) {
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for ((shadow, ranges), pages) in dirty.iter().zip(&masked) {
+                            let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
+                                continue;
+                            };
+                            // No twin (it cost the card the copy's size again,
+                            // 399 MB in run 75): `before` holds a 128-bit hash
+                            // of each 64 KiB piece. The pieces just sent up are
+                            // hashed again, all of them the first time; the
+                            // compare after the lists hashes the declared
+                            // pieces and flags those whose hash is another.
+                            list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            let joins = rehash_runs() || own.is_some();
+                            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                                vec![shadow.card_run(0, usize::MAX)]
+                            } else {
+                                // (In order: the next of the same piece, of the
+                                // tens of thousands there are, says nothing.)
+                                let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+                                // (A masked page's pieces as those of a range.)
+                                let pages = pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize));
+                                for run in ranges.iter().copied().chain(pages).map(|(a, b)| shadow.card_run(a, b)) {
+                                    match runs.last_mut() {
+                                        Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                        _ => runs.push(run),
+                                    }
                                 }
+                                runs
+                            };
+                            // The same pieces in fewer passes (`rehash_runs`).
+                            let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                            for run in runs {
+                                card_pass(list, &run, size as u32, 0, 0);
                             }
-                            runs
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
                     list.Close()?;
@@ -5693,6 +5712,20 @@ impl Host {
         crate::shadow::relay_fetched(after);
     }
 
+    /// Whether any GPU write copied back to title memory by `flights` overlaps
+    /// a placed shader-visible descriptor heap, so subsequent stamped
+    /// submissions wait for a heap-sync round begun after the landing completes.
+    fn landed_touches_shader_heap(flights: &[&Flight]) -> bool {
+        crate::descriptor::any_in_shader_heap(flights.iter().flat_map(|flight| {
+            let back = flight.back.iter().flat_map(|(_, ranges)| ranges.iter().copied());
+            let card = flight
+                .card
+                .iter()
+                .flat_map(|card| card.ranges.iter().filter(|r| !r.picked).map(|r| r.declared));
+            back.chain(card)
+        }))
+    }
+
     /// [`relay`], on the thread that lands flights: `items` are the first
     /// things of the line, flights the card has run and what follows them.
     /// What their shaders wrote goes into title memory (copies in the
@@ -5745,6 +5778,9 @@ impl Host {
                 });
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
+                if Self::landed_touches_shader_heap(&flights) {
+                    crate::port_journal::prep_wrote();
+                }
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -5980,7 +6016,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, false);
+        let _ = self.submit(runs, &[], false, false, None);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -5990,12 +6026,27 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
-        self.execute_parts(lists, order, &[]);
+        self.execute_parts_stamped(lists, order, &[], None);
     }
 
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
+    #[allow(dead_code)]
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        self.execute_parts_stamped(lists, order, parts, None);
+    }
+
+    /// [`Host::execute_late`] of parts of submissions in one: another begins
+    /// at each place of `order` in `parts` ([`joins`]). `heap_sync` is an
+    /// optional enqueue-time heap-sync stamp (`descriptor::heap_sync_stamp`)
+    /// so back-to-back queued submissions share a single sync round.
+    pub(crate) fn execute_parts_stamped(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        parts: &[usize],
+        heap_sync: Option<u64>,
+    ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
@@ -6009,21 +6060,21 @@ impl Host {
                 Ok([(lists, order), (more, behind)]) => {
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+                    self.execute_parts_stamped(lists, order, &first, heap_sync);
+                    self.execute_parts_stamped(more, behind, &second, heap_sync);
                 }
-                Err((lists, order)) => self.send_late(lists, order, parts),
+                Err((lists, order)) => self.send_late(lists, order, parts, heap_sync),
             }
             return;
         }
-        self.send_late(lists, order, parts);
+        self.send_late(lists, order, parts, heap_sync);
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize], heap_sync: Option<u64>) {
         let apart = split_send();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true, apart)
+            self.submit(&runs, parts, true, apart, heap_sync)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -6098,7 +6149,7 @@ impl Host {
     /// behind it ([`present_off_line`]).
     fn own_flight(&self, list: &HostList, published: bool, present: Option<&IDXGISwapChain3>) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true, published) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, published, None) else {
             return 0;
         };
         let number = sent.number;
@@ -6358,6 +6409,16 @@ impl Host {
                     }
                 }
                 hand_back(&back);
+                let flights_ref: Vec<&Flight> = items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Late::Run(f) => Some(f),
+                        _ => None,
+                    })
+                    .collect();
+                if Self::landed_touches_shader_heap(&flights_ref) {
+                    crate::port_journal::prep_wrote();
+                }
                 COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
             // In the order given: what tells the title the card is done.
@@ -6453,6 +6514,7 @@ impl Host {
         parts: &[usize],
         late: bool,
         publish: bool,
+        heap_sync: Option<u64>,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -6501,10 +6563,11 @@ impl Host {
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when
-        // the title submitted it, if that is known (`crate::port_journal`).
+        // the title submitted it, if that is known (`crate::port_journal`),
+        // otherwise the enqueue-time `heap_sync` stamp (`SyncRounds`).
         let heaps_on = crate::port_journal::on();
         let heaps_synced = match crate::port_journal::needed() {
-            0 => crate::descriptor::begin_sync_heaps(),
+            0 => crate::descriptor::begin_sync_heaps_for(heap_sync),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
         // That list runs first, and is one of the submission's from here on.
@@ -8602,12 +8665,12 @@ impl HostList {
                     }
                     batch.title_written();
                     crate::port::copied(dst, src, len);
-                    // Renderer port #7: into a heap's records, the rounds
-                    // asked earlier did not see it.
+                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    // Raise the heap-sync floor *after* the copy lands in
+                    // title memory so any round satisfying it sees the bytes.
                     if crate::descriptor::in_shader_heap(dst, len) {
                         crate::port_journal::prep_wrote();
                     }
-                    copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -8634,9 +8697,6 @@ impl HostList {
                 }
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
-                    if crate::descriptor::in_shader_heap(p.dst, p.len) {
-                        crate::port_journal::prep_wrote();
-                    }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
@@ -8650,6 +8710,11 @@ impl HostList {
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
+                    }
+                    // Raise the floor after `prepare` wrote title memory (non-free
+                    // placed copies land via GPU copy-back and raise the floor there).
+                    if free && crate::descriptor::in_shader_heap(p.dst, p.len) {
+                        crate::port_journal::prep_wrote();
                     }
                     (started, p.len)
                 }
@@ -8671,14 +8736,15 @@ impl HostList {
                             batch.refresh_textures();
                         }
                         batch.title_written();
-                        // (It may write anywhere, a heap's records too.)
-                        crate::port_journal::prep_wrote();
                     }
                     let _step = crate::timeline::span("a step of ours");
                     work();
-                    // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
+                        // (It may write anywhere, a heap's records too;
+                        // raise the floor after `work()` wrote title memory.)
+                        crate::port_journal::prep_wrote();
+                        // It wrote title memory, where is not known here: the
+                        // submission's one asking ends, later refreshes ask anew.
                         crate::watch::ask_once_end();
                     }
                     #[cfg(feature = "diagnostics")]

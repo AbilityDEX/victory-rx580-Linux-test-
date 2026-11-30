@@ -23,19 +23,29 @@ static RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 
 /// Since the last landing line: bytes looked through in copies in the PC's
 /// memory, of them in such memory; bytes fetched from card copies, of them
-/// in such memory; and bytes left out.
-pub(crate) static BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// in such memory; bytes left out of landings; and bytes whose GPU compare
+/// passes were skipped.
+pub(crate) static BYTES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) const SCAN: usize = 0;
 pub(crate) const SCAN_WC: usize = 1;
 pub(crate) const FETCH: usize = 2;
 pub(crate) const FETCH_WC: usize = 3;
 pub(crate) const SKIPPED_SCAN: usize = 4;
 pub(crate) const SKIPPED_FETCH: usize = 5;
+pub(crate) const SKIPPED_COMPARE: usize = 6;
 
 /// `VICTORY_SKIP_WC_LAND=1`.
 pub(crate) fn skip_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WC_LAND").is_some_and(|v| v == "1"))
+}
+
+/// Whether GPU compare/hash passes are also skipped for ranges whose 64 KiB
+/// pieces lie wholly in write-combined memory (`VICTORY_SKIP_WC_LAND=1` and
+/// `VICTORY_SKIP_WC_COMPARE` not `0`).
+pub(crate) fn skip_compare() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    skip_on() && *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_WC_COMPARE").is_none_or(|v| v != "0"))
 }
 
 /// The runtime gave the title `[at, at + len)` with the console's
@@ -105,9 +115,23 @@ pub(crate) fn overlap(at: usize, len: usize) -> usize {
 }
 
 /// Whether all of `[at, at + len)` is such memory.
-#[allow(dead_code)]
 pub(crate) fn whole(at: usize, len: usize) -> bool {
     len > 0 && overlap(at, len) == len
+}
+
+/// Whether every 64 KiB piece covering `[from, to)` within `[copy_start, copy_start + copy_len)`
+/// lies wholly in write-combined/uncached memory; returns the piece-aligned byte count if so.
+pub(crate) fn skip_compare_span(copy_start: usize, copy_len: usize, from: usize, to: usize) -> Option<usize> {
+    const PIECE: usize = 1 << 16;
+    let copy_end = copy_start.saturating_add(copy_len);
+    let lo = from.max(copy_start);
+    let hi = to.min(copy_end);
+    if lo >= hi {
+        return None;
+    }
+    let p_lo = (lo & !(PIECE - 1)).max(copy_start);
+    let p_hi = hi.next_multiple_of(PIECE).min(copy_end);
+    whole(p_lo, p_hi - p_lo).then_some(p_hi - p_lo)
 }
 
 pub(crate) fn count(which: usize, n: u64) {
@@ -117,13 +141,13 @@ pub(crate) fn count(which: usize, n: u64) {
 /// For the landing line.
 pub(crate) fn log(frames: f64) {
     let b: Vec<f64> = BYTES.iter().map(|b| b.swap(0, Ordering::Relaxed) as f64 / frames / (1 << 20) as f64).collect();
-    if b[SCAN] == 0.0 && b[FETCH] == 0.0 {
+    if b[SCAN] == 0.0 && b[FETCH] == 0.0 && b[SKIPPED_COMPARE] == 0.0 {
         return;
     }
     tracing::info!(
         "landing into write-combined title memory per frame: looked through {:.1} MB in copies in the PC's memory, {:.1} MB of it \
          write-combined; fetched {:.1} MB of card copies' pieces, {:.1} MB of it write-combined; left out {:.1} + {:.1} MB \
-         (VICTORY_SKIP_WC_LAND={})",
+         (VICTORY_SKIP_WC_LAND={}); skipped {:.1} MB GPU compares (VICTORY_SKIP_WC_COMPARE={})",
         b[SCAN],
         b[SCAN_WC],
         b[FETCH],
@@ -131,5 +155,26 @@ pub(crate) fn log(frames: f64) {
         b[SKIPPED_SCAN],
         b[SKIPPED_FETCH],
         u8::from(skip_on()),
+        b[SKIPPED_COMPARE],
+        u8::from(skip_compare()),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{skip_compare_span, title_memory_freed, title_memory_protection};
+
+    #[test]
+    fn skip_compare_span_checks_piece_aligned_wc_coverage() {
+        let base = 0x7f00_1000_0000usize;
+        title_memory_protection(base, 0x2_0000, 0x2404);
+        // Wholly inside WC (unaligned copy inside WC region).
+        assert_eq!(skip_compare_span(base + 0x100, 0x1_0000, base + 0x200, base + 0x5000), Some(0x1_0000));
+        // Straddling start before WC is not skipped.
+        assert_eq!(skip_compare_span(base - 0x1_0000, 0x3_0000, base - 0x100, base + 0x1000), None);
+        // Inside WC piece of a mixed copy is skipped.
+        assert_eq!(skip_compare_span(base - 0x1_0000, 0x3_0000, base + 0x100, base + 0x2000), Some(0x1_0000));
+        title_memory_freed(base, base + 0x2_0000);
+        assert_eq!(skip_compare_span(base, 0x2_0000, base, base + 0x1000), None);
+    }
 }
