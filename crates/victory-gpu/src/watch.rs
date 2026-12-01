@@ -690,9 +690,10 @@ pub(crate) fn port_journal() -> bool {
     if PORT_JOURNAL_IN_TEST.get() {
         return true;
     }
-    // Read here: the switch of renderer port #7.
+    // Read here: the switch of renderer port #7 (live-togglable via `@port_journal=0|1`).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_JOURNAL").is_ok_and(|v| v.trim() == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var("VICTORY_PORT_JOURNAL").is_ok_and(|v| v.trim() == "1"));
+    crate::switch::live_or(crate::switch::LiveFlag::PortJournal, env_on)
 }
 
 #[cfg(test)]
@@ -855,9 +856,10 @@ fn no_reset() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_ASK_NORESET") {
         return on;
     }
-    // Read here: askings that reset only what they found.
+    // Read here: askings that reset only what they found (live-togglable via `@ask_noreset=0|1`).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_NORESET").is_some_and(|v| v == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_NORESET").is_some_and(|v| v == "1"));
+    crate::switch::live_or(crate::switch::LiveFlag::AskNoReset, env_on)
 }
 
 /// Resets the write watch of the 4 KiB pages at `found` (in order), a run of
@@ -884,9 +886,10 @@ fn spread() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_ASK_SPREAD") {
         return on;
     }
-    // Read here: askings on several threads.
+    // Read here: askings on several threads (live-togglable via `@ask_spread=0|1`).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"));
+    crate::switch::live_or(crate::switch::LiveFlag::AskSpread, env_on)
 }
 
 /// `each(i)` for every `i` below `n`, on the threads kept for landing if
@@ -1779,9 +1782,10 @@ pub(crate) fn port_guard() -> bool {
     if PORT_GUARD_IN_TEST.get() {
         return true;
     }
-    // Read here: the switch of renderer port #6.
+    // Read here: the switch of renderer port #6 (live-togglable via `@port_guard=0|1`).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"));
+    crate::switch::live_or(crate::switch::LiveFlag::PortGuard, env_on)
 }
 
 /// With renderer port #6: whether a submission's look at which refreshes

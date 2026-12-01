@@ -31,7 +31,7 @@ pub(crate) fn on(name: &str) -> bool {
 pub(crate) enum LiveFlag {
     PageMapAside = 0,
     TakeUnlocked = 1,
-    AheadIndex = 2,
+    PortGuard = 2,
     WideWake = 3,
     PlaceApart = 4,
     PlaceLane = 5,
@@ -45,22 +45,25 @@ pub(crate) enum LiveFlag {
     HelperPriority = 13,
     ClampPool = 14,
     PoolTight = 15,
-    // Task 14 novel FPS-wave switches:
+    // Task 11 follow-up + Task 14 switches:
     PreludeOfflineBatch = 16,
     StateCache = 17,
     PortAllHeaps = 18,
     SimdCopyBack = 19,
     SubmitCoalesce = 20,
+    PortJournal = 21,
+    AskNoReset = 22,
+    AskSpread = 23,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 21;
+const LIVE_COUNT: usize = 24;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("page_map_aside", LiveFlag::PageMapAside),
     ("take_unlocked", LiveFlag::TakeUnlocked),
-    ("ahead_index", LiveFlag::AheadIndex),
+    ("port_guard", LiveFlag::PortGuard),
     ("wide_wake", LiveFlag::WideWake),
     ("place_apart", LiveFlag::PlaceApart),
     ("place_lane", LiveFlag::PlaceLane),
@@ -79,6 +82,9 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("port_all_heaps", LiveFlag::PortAllHeaps),
     ("simd_copy_back", LiveFlag::SimdCopyBack),
     ("submit_coalesce", LiveFlag::SubmitCoalesce),
+    ("port_journal", LiveFlag::PortJournal),
+    ("ask_noreset", LiveFlag::AskNoReset),
+    ("ask_spread", LiveFlag::AskSpread),
 ];
 
 #[cfg(windows)]
