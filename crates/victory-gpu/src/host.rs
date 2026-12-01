@@ -90,14 +90,16 @@ fn vram_census() {
     let pool_free = crate::pool::texture_room();
     let t = |i: usize| crate::tiles::STATS[i].load(Relaxed);
     let [buf, bvh] = crate::shadow::vram_breakdown();
+    let over_line = crate::resource::over_vram_line(budget, used, crate::resource::vram_margin_bytes());
     tracing::info!(
-        "VRAM census: budget {} MB, in use {} MB (shared {} MB); title textures {} alive {} MB ({} let go as idle so far, {} MB; {} made again); \
+        "VRAM census: budget {} MB, in use {} MB (shared {} MB, over the line by {} MB); title textures {} alive {} MB ({} let go as idle so far, {} MB; {} made again); \
          texture pool {} MB in blocks, {} MB free in them; level by level {} textures, {} MB given of {} MB in heaps (whole {} MB); \
          host textures in all {} {} MB (targets and twins {} MB); card buffer copies {} MB, by address {} MB; \
          room for new textures {}",
         mb(budget),
         mb(used),
         mb(shared),
+        mb(over_line),
         k(0),
         mb(k(1)),
         k(2),

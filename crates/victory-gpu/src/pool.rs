@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -38,6 +38,11 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// Whether dedicated VRAM is at or above `budget - VICTORY_VRAM_MARGIN_MB`
+/// (only active when `VICTORY_VRAM_MARGIN_MB > 0`): stops placing into sparse
+/// (>50% empty) blocks, refuses growing new dedicated blocks, and returns
+/// emptied blocks immediately with 0 spares.
+static OVER_LINE: AtomicBool = AtomicBool::new(false);
 
 fn block_bytes() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -74,18 +79,35 @@ fn staging_kept() -> usize {
 /// on 8 GiB cards or `VICTORY_POOL_SPARE_BLOCKS`), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    let margin = crate::resource::vram_margin_bytes();
+    let over_line = margin > 0
+        && memory.is_some_and(|[budget, used, ..]| {
+            budget > 0 && crate::resource::over_vram_line(budget, used, margin) > 0
+        });
+    OVER_LINE.store(over_line, Ordering::Relaxed);
     if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+        let limit = if over_line { 0 } else { spares(memory, crate::host::keep_freed()) };
+        SPARES.store(limit, Ordering::Relaxed);
+        if over_line {
+            let tick = now();
+            if let Ok(mut pool) = TEXTURES.try_lock() {
+                pool.drain_sparse = true;
+                pool.reclaim(tick, 0, true);
+            }
+        } else if let Ok(mut pool) = TEXTURES.try_lock() {
+            pool.drain_sparse = false;
+        }
         return;
     }
     // (`VICTORY_RESIDENCY=1`, upstream c64fc9b4/e94d277a: fewer
     // spares while the system is short of memory, and idle blocks let go now,
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = if over_line { 0 } else { spares(memory, crate::host::keep_freed() && !pressure) };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.drain_sparse = over_line;
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
@@ -257,6 +279,10 @@ struct Pool<B> {
     /// Pieces are cut from the fullest block that has room, not the first
     /// ([`fullest`]).
     fullest: bool,
+    /// When over the hard VRAM margin line: never place into sparse (>50%
+    /// empty) blocks and never allocate new blocks, letting sparse blocks drain
+    /// to empty and be returned immediately.
+    drain_sparse: bool,
 }
 
 /// Whether textures go to the fullest block with room (`VICTORY_POOL_FULLEST=1`,
@@ -276,7 +302,16 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_block(most: usize, block: u64) -> Pool<B> {
-        Pool { block, blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, fullest: false }
+        Pool {
+            block,
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            retry_growth_at: 0,
+            fullest: false,
+            drain_sparse: false,
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -303,15 +338,19 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        if self.fullest {
+        if self.fullest || self.drain_sparse {
             // Least free first; empty blocks (spares, made ahead) last.
+            // When `drain_sparse` is active, skip sparse blocks (>50% empty) so
+            // they drain to 100% free and are returned to DXGI.
+            let max_free = if self.drain_sparse { block_bytes / 2 } else { u64::MAX };
             let mut order: Vec<(u64, usize)> = self
                 .blocks
                 .iter()
                 .enumerate()
                 .filter_map(|(i, b)| {
                     let b = b.as_ref()?;
-                    (ripe.is(b) && b.free_bytes >= len).then_some((b.free_bytes, i))
+                    (ripe.is(b) && b.free_bytes >= len && b.free_bytes <= max_free)
+                        .then_some((b.free_bytes, i))
                 })
                 .collect();
             order.sort_unstable();
@@ -327,7 +366,7 @@ impl<B: Clone> Pool<B> {
                 }
             }
         }
-        if found.is_none() && ripe.ahead > 0 {
+        if found.is_none() && ripe.ahead > 0 && !self.drain_sparse {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
@@ -336,13 +375,14 @@ impl<B: Clone> Pool<B> {
         }
         let (i, start) = match found {
             Some(found) => found,
+            None if self.drain_sparse => return None,
             None => {
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
         };
-        if ripe.ahead > 0 {
+        if ripe.ahead > 0 && !self.drain_sparse {
             if !ripe.is(self.blocks[i].as_ref()?) {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
@@ -1189,5 +1229,45 @@ mod tests {
         .unwrap();
         let c = committed.unwrap();
         assert!(!is_placed(&c));
+    }
+
+    #[test]
+    fn drain_sparse_skips_half_empty_blocks_and_never_grows() {
+        const MIB: u64 = 1 << 20;
+        let mut pool: Pool<usize> = Pool::with_block(2, 16 * MIB);
+        let made = std::cell::Cell::new(0usize);
+        let mut make = || {
+            let n = made.get() + 1;
+            made.set(n);
+            Some(n)
+        };
+        // Block 0: 10 MiB used (6 MiB free <= 50% -> dense).
+        let (p0, _, _) = pool.take(8 * MIB, 64 << 10, 0, &mut make).unwrap();
+        let (_p0b, _, _) = pool.take(2 * MIB, 64 << 10, 0, &mut make).unwrap();
+        // Block 1: 8 MiB + 7 MiB = 15 MiB (neither fits in Block 0's 6 MiB free),
+        // then free 8 MiB -> 7 MiB used, 9 MiB free (> 50% -> sparse).
+        let (p1, _, _) = pool.take(8 * MIB, 64 << 10, 0, &mut make).unwrap();
+        let (p1b, _, _) = pool.take(7 * MIB, 64 << 10, 0, &mut make).unwrap();
+        assert_eq!(p1.block, p1b.block);
+        pool.give(p1, 0);
+        pool.reclaim(REST + 1, 2, true);
+        assert_eq!(pool.blocks(), 2);
+        assert_eq!(made.get(), 2);
+
+        // Over the VRAM line: dense block 0 still accepts a 4 MiB piece,
+        // sparse block 1 is skipped, and no new block is grown.
+        pool.drain_sparse = true;
+        let (dense_fit, _, _) = pool.take(4 * MIB, 64 << 10, REST + 2, &mut make).unwrap();
+        assert_eq!(dense_fit.block, p0.block);
+        // A 4 MiB piece no longer fits in dense block 0 (only 2 MiB free),
+        // and sparse block 1 (9 MiB free) must NOT be refilled or grown past.
+        assert!(pool.take(4 * MIB, 64 << 10, REST + 2, &mut make).is_none());
+        assert_eq!(made.get(), 2, "must not allocate a new block while over the line");
+
+        // Once sparse block 1's last piece rests and is reclaimed with 0 spares,
+        // the empty block is returned immediately.
+        pool.give(p1b, REST + 2);
+        pool.reclaim(2 * REST + 3, 0, true);
+        assert_eq!(pool.blocks(), 1, "emptied sparse block returned immediately with 0 spares");
     }
 }

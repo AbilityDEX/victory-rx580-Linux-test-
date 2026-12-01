@@ -1858,9 +1858,40 @@ fn l0_overflow_enabled() -> bool {
     })
 }
 
+/// Hard VRAM margin kept under the adapter/configured budget (`VICTORY_VRAM_MARGIN_MB`,
+/// default 0 = disabled; 4 GB profile passes 300 so Windows does not demote heavy
+/// compute scratch once DXGI usage crosses the budget).
+#[cfg(windows)]
+pub(crate) fn vram_margin_bytes() -> u64 {
+    static MARGIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_MARGIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb << 20)
+    })
+}
+
+/// Hard VRAM line: `budget - margin` (clamped so margin never exceeds half the budget).
+#[cfg(any(windows, test))]
+pub(crate) fn vram_line_bytes(budget: u64, margin: u64) -> u64 {
+    budget.saturating_sub(margin.min(budget / 2))
+}
+
+/// Bytes by which `used` exceeds the VRAM line (`budget - margin`), or 0 when under.
+#[cfg(any(windows, test))]
+pub(crate) fn over_vram_line(budget: u64, used: u64, margin: u64) -> u64 {
+    if budget == 0 {
+        return 0;
+    }
+    used.saturating_sub(vram_line_bytes(budget, margin))
+}
+
 /// Whether dedicated card VRAM still has room for new title-filled textures.
-/// When L0 overflow is active, stops at `room_percent().min(88)%` so >=12% of
-/// dedicated VRAM always stays free for render targets, depth, and buffers.
+/// When `VICTORY_VRAM_MARGIN_MB` > 0, enforces a hard line at `budget - margin`
+/// counting everything (pool blocks including holes, targets, card buffers) so
+/// past the line all new textures go to L0. Otherwise, when L0 overflow is active,
+/// stops at `room_percent().min(88)%` so >=12% stays free for targets and buffers.
 #[cfg(windows)]
 pub(crate) fn dedicated_room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1875,6 +1906,17 @@ pub(crate) fn dedicated_room(memory: Option<[u64; 4]>) -> bool {
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
     if let Some(limit) = limit {
         return filled < limit;
+    }
+    let margin = vram_margin_bytes();
+    if margin > 0
+        && let Some([budget, used, ..]) = memory
+        && budget > 0
+    {
+        let line = vram_line_bytes(budget, margin);
+        let accounted = used
+            .saturating_add(crate::shadow::card_room_kept())
+            .saturating_add(targets_room_kept());
+        return accounted < line;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
@@ -2357,12 +2399,23 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    let margin = vram_margin_bytes();
+    let mut over_line = false;
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            if margin > 0 && budget > 0 {
+                let line = vram_line_bytes(budget, margin);
+                let accounted = used
+                    .saturating_add(crate::shadow::card_room_kept())
+                    .saturating_add(targets_room_kept());
+                over_line = accounted >= line;
+                crate::host::vram_keep(line, accounted)
+            } else {
+                let used = used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept();
+                crate::host::vram_keep(budget, used)
+            }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2423,12 +2476,10 @@ pub(crate) fn let_go_idle() {
             }
         }
         by_age.sort_unstable();
-        // 4 GB placement (`VICTORY_POOL_FULLEST=1`): those in the sparsest
-        // pool blocks first (1 MiB steps), the longest idle among equals.
-        // Oldest-first let go of textures in every block alike, so none
-        // emptied: run 132329 (12-01) kept 714 MB free inside 1,640 MB of
-        // blocks while over the budget.
-        if crate::pool::fullest_on() && !by_age.is_empty() {
+        // 4 GB placement (`VICTORY_POOL_FULLEST=1` or over `VICTORY_VRAM_MARGIN_MB`
+        // line): those in the sparsest pool blocks first (1 MiB steps), the longest
+        // idle among equals so sparse blocks drain and are returned to DXGI.
+        if (crate::pool::fullest_on() || (over_line && crate::pool::on())) && !by_age.is_empty() {
             use windows::core::Interface;
             let raws: Vec<usize> = by_age
                 .iter()
@@ -5130,6 +5181,21 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!small_vram_profile(Some(6 * GIB)));
         assert!(!small_vram_profile(Some(8 * GIB)));
         assert!(!small_vram_profile(Some(12 * GIB)));
+    }
+
+    #[test]
+    fn vram_margin_line_and_overage() {
+        const MIB: u64 = 1 << 20;
+        // Margin 0 keeps the exact budget as the line.
+        assert_eq!(vram_line_bytes(3400 * MIB, 0), 3400 * MIB);
+        assert_eq!(over_vram_line(3400 * MIB, 3300 * MIB, 0), 0);
+        assert_eq!(over_vram_line(3400 * MIB, 3600 * MIB, 0), 200 * MIB);
+        // 300 MB margin under 3400 MB budget -> 3100 MB hard line.
+        assert_eq!(vram_line_bytes(3400 * MIB, 300 * MIB), 3100 * MIB);
+        assert_eq!(over_vram_line(3400 * MIB, 3050 * MIB, 300 * MIB), 0);
+        assert_eq!(over_vram_line(3400 * MIB, 3350 * MIB, 300 * MIB), 250 * MIB);
+        // Margin is clamped to at most half the budget.
+        assert_eq!(vram_line_bytes(3400 * MIB, 3000 * MIB), 1700 * MIB);
     }
 
     #[test]
