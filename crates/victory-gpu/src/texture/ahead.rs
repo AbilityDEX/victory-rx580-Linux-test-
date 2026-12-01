@@ -301,6 +301,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         LANDED.notify_all();
     }
     for job in &jobs {
+        job.copy.mark_uploaded_now();
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;

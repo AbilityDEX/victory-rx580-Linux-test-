@@ -2865,9 +2865,10 @@ impl State {
                 && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
+            let safe_show = crate::resource::safe_texture_show();
             let late = !shows_other
                 && !baking
-                && crate::descriptor::host::show_after()
+                && (crate::descriptor::host::show_after() || safe_show)
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
             let view = heap.handle(index).and_then(|handle| {
                 if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
@@ -2910,9 +2911,16 @@ impl State {
                     let _ = host.mirror(index, handle, true);
                 }
                 // Its bytes are in, or on the way there in a list before.
-                if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                let pending = crate::resource::texture_upload_pending_after(resource);
+                let wait_upload = pending.is_some()
+                    || (!safe_show && texture.is_some_and(crate::pool::fresh));
+                if late && wait_upload && !crate::texture::ahead::there(resource) {
                     if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                        if let Some(after) = pending.filter(|&a| a != u64::MAX) {
+                            host.texture_slot_show_after_submission(after, index, handle);
+                        } else {
+                            host.texture_slot_show_after(list, index, handle);
+                        }
                     }
                 } else {
                     at_once();

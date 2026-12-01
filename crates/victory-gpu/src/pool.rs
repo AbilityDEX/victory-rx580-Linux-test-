@@ -716,7 +716,7 @@ pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|r| r.1 >= since).any(|r| r.0 == raw)
 }
 
-fn made_now(texture: &ID3D12Resource) {
+pub(crate) fn made_now(texture: &ID3D12Resource) {
     let now = now();
     let raw = texture.as_raw() as usize;
     {
