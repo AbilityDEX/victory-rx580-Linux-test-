@@ -2065,6 +2065,13 @@ pub(crate) struct ValueWait {
 }
 
 impl ValueWait {
+    /// A wait for the 64-bit value at `address` (memory of ours) to reach
+    /// `value` (`crate::queue`'s page mappings made aside).
+    #[cfg(windows)]
+    pub(crate) fn at_least(address: u64, value: u64) -> ValueWait {
+        ValueWait { address, comparison: 7, reference: value, wide: true }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not

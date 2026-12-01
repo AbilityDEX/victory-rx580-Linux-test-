@@ -3822,7 +3822,7 @@ fn came_back(at: usize, write: bool) -> bool {
         open_faulted(at).0 != 0 || writable(at)
     };
     let before = changes();
-    if there() || again_after_change(before, there) {
+    if there() || again_after_change(before, there) || (crate::queue::maps_settled() && there()) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }

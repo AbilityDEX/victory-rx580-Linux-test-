@@ -1183,7 +1183,7 @@ const PAGE: u64 = 64 << 10;
 /// one constant page or of unmapped pages). Done at once: every earlier
 /// submission has run.
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
@@ -1201,15 +1201,28 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    #[cfg(windows)]
+    let aside = !this.is_null() && behind::on() && maps_aside::on();
+    #[cfg(not(windows))]
+    let aside = {
+        let _ = this;
+        false
+    };
+    #[cfg(windows)]
+    if !aside {
+        maps_aside::settled(maps_aside::Wait::AtOnce);
+    }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
+    let gather = many.is_some() || aside;
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
+    let mut add = |to: u64, from: u64, len: u64| {
+        if gather {
             gathered.push((to, from, len));
             true
+        } else {
+            map(to, from, len)
         }
-        None => map(to, from, len),
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1223,23 +1236,293 @@ extern "system" fn copy_page_mappings(
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
+                0 if inside(r.count) => add(at, source, len),
+                1 if inside(1) => (0..u64::from(r.count)).all(|k| add(at + k * PAGE, source, PAGE)),
+                2 => add(at, 0, len),
                 3 => true,
                 _ => false,
             };
             at += len;
         }
     }
-    if let Some(many) = many {
-        ok &= many(&gathered);
+    #[cfg(windows)]
+    if aside {
+        if maps_aside::clear_of(&gathered, pool, u64::from(pool_pages) * PAGE) {
+            if !ok {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping asked for pages outside its pool"));
+            }
+            let done = maps_aside::send(gathered, maps_aside::unmap_now());
+            behind::value_wait(this, crate::list::ValueWait::at_least(maps_aside::done_at(), done));
+            return S_OK;
+        }
+        maps_aside::settled(maps_aside::Wait::AtOnce);
+    }
+    match many {
+        Some(many) => ok &= many(&gathered),
+        None if gather => ok &= gathered.iter().all(|&(to, from, len)| map(to, from, len)),
+        None => {}
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// `VICTORY_PAGE_MAP_ASIDE=1` or live `@page_map_aside=1` (default OFF):
+/// the title's `CopyPageMappingsBatchX` returns at once and a thread of ours
+/// maps the pages in order while the queue's line stands behind each batch.
+/// Ported from VIctory-reloaded `ba4528a6..412ee35d`.
+#[cfg(windows)]
+mod maps_aside {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static BATCHES: Mutex<VecDeque<(u64, Vec<(u64, u64, u64)>)>> = Mutex::new(VecDeque::new());
+    static MORE: Condvar = Condvar::new();
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static TOUCHED: Mutex<VecDeque<(u64, Vec<(u64, u64)>)>> = Mutex::new(VecDeque::new());
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Wait {
+        Fault,
+        TitleMap,
+        AtOnce,
+    }
+
+    static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+    const BATCHES_SENT: usize = 6;
+    const RANGES: usize = 7;
+    const DEEPEST: usize = 8;
+    const GAVE_UP: usize = 9;
+    const LOOKED: usize = 10;
+
+    const STILL: Duration = Duration::from_secs(2);
+
+    thread_local! {
+        static MAPPER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn on() -> bool {
+        crate::live_off!(crate::switch::LiveFlag::PageMapAside, "VICTORY_PAGE_MAP_ASIDE") && started()
+    }
+
+    fn wait_all() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_WAIT_ALL"))
+    }
+
+    pub(super) fn unmap_now() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_PAGE_UNMAP_NOW"))
+    }
+
+    fn started() -> bool {
+        static STARTED: OnceLock<bool> = OnceLock::new();
+        *STARTED.get_or_init(|| {
+            let ok = std::thread::Builder::new().name("victory-page-maps".into()).spawn(work).is_ok();
+            tracing::info!(ok, "page mappings are made by a thread of ours (VICTORY_PAGE_MAP_ASIDE=1)");
+            ok
+        })
+    }
+
+    fn run(ranges: &[(u64, u64, u64)]) -> bool {
+        match (crate::resource::many_page_mapper(), crate::resource::page_mapper()) {
+            (Some(many), _) => many(ranges),
+            (None, Some(map)) => ranges.iter().all(|&(to, from, len)| map(to, from, len)),
+            (None, None) => false,
+        }
+    }
+
+    fn work() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        MAPPER.set(true);
+        let mut said = Instant::now();
+        loop {
+            let (number, ranges) = {
+                let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    match batches.pop_front() {
+                        Some(batch) => break batch,
+                        None => batches = MORE.wait(batches).unwrap_or_else(|e| e.into_inner()),
+                    }
+                }
+            };
+            let ok = run(&ranges);
+            if !ok {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("a page mapping failed (VICTORY_PAGE_MAP_ASIDE)"));
+            }
+            DONE.store(number, Ordering::Release);
+            super::behind::wake();
+            {
+                let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+                while touched.front().is_some_and(|(n, _)| *n <= number) {
+                    touched.pop_front();
+                }
+            }
+            if said.elapsed() >= Duration::from_secs(5) {
+                line(said.elapsed());
+                said = Instant::now();
+            }
+        }
+    }
+
+    fn line(over: Duration) {
+        let s: [u64; 11] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
+        let ms = |i: usize| s[i] as f64 / 1e3;
+        tracing::info!(
+            "page mappings made aside in the last {:.1} s (VICTORY_PAGE_MAP_ASIDE=1, VICTORY_PAGE_UNMAP_NOW={}): {} batches, {} \
+             ranges, at most {} on their way; waited for them: {} faults {:.1} ms, {} title mapping calls {:.1} ms (of {} \
+             looked at), {} copies made at once {:.1} ms; {} waits given up",
+            over.as_secs_f64(),
+            u8::from(unmap_now()),
+            s[BATCHES_SENT],
+            s[RANGES],
+            s[DEEPEST],
+            s[0],
+            ms(1),
+            s[2],
+            ms(3),
+            s[LOOKED],
+            s[4],
+            ms(5),
+            s[GAVE_UP]
+        );
+    }
+
+    pub(super) fn clear_of(ranges: &[(u64, u64, u64)], pool: u64, bytes: u64) -> bool {
+        ranges.iter().all(|&(to, _, len)| to.saturating_add(len) <= pool || to >= pool.saturating_add(bytes))
+    }
+
+    pub(super) fn send(ranges: Vec<(u64, u64, u64)>, unmap: bool) -> u64 {
+        started();
+        let ranges = if unmap {
+            let gone: Vec<(u64, u64, u64)> = ranges.iter().map(|&(to, _, len)| (to, 0, len)).collect();
+            settled(Wait::AtOnce);
+            if !run(&gone) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("a page unmapping failed (VICTORY_PAGE_UNMAP_NOW)"));
+            }
+            ranges.into_iter().filter(|r| r.1 != 0).collect()
+        } else {
+            ranges
+        };
+        STATS[RANGES].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+        STATS[BATCHES_SENT].fetch_add(1, Ordering::Relaxed);
+        let touched = touched(&ranges);
+        let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let number = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+        TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push_back((number, touched));
+        batches.push_back((number, ranges));
+        STATS[DEEPEST].fetch_max(batches.len() as u64, Ordering::Relaxed);
+        MORE.notify_one();
+        number
+    }
+
+    fn touched(ranges: &[(u64, u64, u64)]) -> Vec<(u64, u64)> {
+        let mut all: Vec<(u64, u64)> = ranges
+            .iter()
+            .flat_map(|&(to, from, len)| [Some((to, to + len)), (from != 0).then_some((from, from + len))])
+            .flatten()
+            .collect();
+        all.sort_unstable();
+        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+        for (start, end) in all {
+            match joined.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => joined.push((start, end)),
+            }
+        }
+        joined
+    }
+
+    pub(crate) fn settled_over(spans: &[(u64, u64)]) -> bool {
+        if DONE.load(Ordering::Acquire) >= ASKED.load(Ordering::Acquire) || MAPPER.get() {
+            return false;
+        }
+        STATS[LOOKED].fetch_add(1, Ordering::Relaxed);
+        if wait_all() {
+            return settled(Wait::TitleMap);
+        }
+        let last = {
+            let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+            let done = DONE.load(Ordering::Acquire);
+            while touched.front().is_some_and(|(number, _)| *number <= done) {
+                touched.pop_front();
+            }
+            touched
+                .iter()
+                .rev()
+                .find(|(_, pages)| spans.iter().any(|&(start, end)| overlaps(pages, start, end)))
+                .map(|(number, _)| *number)
+        };
+        last.is_some_and(|last| until(last, Wait::TitleMap))
+    }
+
+    fn overlaps(pages: &[(u64, u64)], start: u64, end: u64) -> bool {
+        let i = pages.partition_point(|&(_, e)| e <= start);
+        pages.get(i).is_some_and(|&(s, _)| s < end)
+    }
+
+    pub(super) fn done_at() -> u64 {
+        DONE.as_ptr() as u64
+    }
+
+    pub(crate) fn settled(why: Wait) -> bool {
+        until(ASKED.load(Ordering::Acquire), why)
+    }
+
+    fn until(asked: u64, why: Wait) -> bool {
+        let mut done = DONE.load(Ordering::Acquire);
+        if done >= asked || MAPPER.get() {
+            return false;
+        }
+        let began = Instant::now();
+        let mut moved = began;
+        let mut spins = 0u32;
+        while done < asked {
+            if moved.elapsed() >= STILL {
+                STATS[GAVE_UP].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            spins += 1;
+            if spins < 1000 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let now = DONE.load(Ordering::Acquire);
+            if now != done {
+                (done, moved) = (now, Instant::now());
+            }
+        }
+        let i = why as usize * 2;
+        STATS[i].fetch_add(1, Ordering::Relaxed);
+        STATS[i + 1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        true
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn maps_settled() -> bool {
+    maps_aside::settled(maps_aside::Wait::Fault)
+}
+
+#[cfg(windows)]
+pub fn pages_aside_settled() {
+    maps_aside::settled(maps_aside::Wait::TitleMap);
+}
+
+#[cfg(windows)]
+pub fn pages_aside_settled_over(spans: &[(u64, u64)]) {
+    maps_aside::settled_over(spans);
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
