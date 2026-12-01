@@ -1730,6 +1730,15 @@ pub(super) fn prelude_batch() -> bool {
     })
 }
 
+/// Unifies `VICTORY_PRELUDE_BATCH=1` with `VICTORY_PRELUDE_OFF_LINE`: when on
+/// (`VICTORY_PRELUDE_OFFLINE_BATCH=1` or live `@prelude_offline_batch=1`,
+/// default OFF), batched prelude command lists are planned on the submitting
+/// thread in submission order, then recorded/closed on `victory-send` using
+/// the pooled `PreludeBatch` allocator.
+fn prelude_offline_batch() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::PreludeOfflineBatch, "VICTORY_PRELUDE_OFFLINE_BATCH")
+}
+
 /// A list's planned prelude work, computed sequentially in submission order.
 struct PreludePlan {
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
@@ -1739,7 +1748,8 @@ struct PreludePlan {
 }
 
 // SAFETY: `D3D12_RESOURCE_BARRIER` borrows `ID3D12Resource` pointers kept alive
-// by `HostList::states`, `syncs`, and `uploads` for the duration of `Host::submit`.
+// by `HostList::states`, `syncs`, and `uploads` for the duration of `Host::submit`
+// (and until the flight lands and recycles its lists for off-line recording).
 unsafe impl Send for PreludePlan {}
 unsafe impl Sync for PreludePlan {}
 
@@ -1750,6 +1760,7 @@ unsafe impl Sync for PreludePlan {}
 struct PreludeBatch {
     allocator: ID3D12CommandAllocator,
     lists: Vec<ID3D12GraphicsCommandList>,
+    kept: Vec<ID3D12Resource>,
 }
 
 // SAFETY: D3D12 command allocators and command lists are free-threaded;
@@ -3580,6 +3591,9 @@ struct Handoff {
     slots: Option<card_steps::Slots>,
     /// Its lists' preludes, recorded by the sender ([`prelude_off_line`]).
     preludes: Vec<PreludeWork>,
+    /// Batched prelude plans to record on the sender into a pooled
+    /// `PreludeBatch` ([`prelude_offline_batch`]): `(slot_in_lists, plan, uploads)`.
+    prelude_batch_work: Vec<(usize, PreludePlan, Vec<crate::texture::PreludeUpload>)>,
     /// The swap chain the sender presents behind it ([`present_off_line`]).
     present: Option<IDXGISwapChain3>,
 }
@@ -5358,7 +5372,7 @@ impl Host {
             }
             .unwrap_or_else(|e| fail(format_args!("no host allocator for a state prelude batch ({e})")));
             LISTS[1].fetch_add(1, Ordering::Relaxed);
-            PreludeBatch { allocator, lists: Vec::new() }
+            PreludeBatch { allocator, lists: Vec::new(), kept: Vec::new() }
         });
         let mut out: Vec<Option<ID3D12CommandList>> = vec![None; plans.len()];
         // SAFETY: `batch.allocator` completed at least `bury_lag()` submissions ago,
@@ -5367,6 +5381,7 @@ impl Host {
         let recorded: windows::core::Result<()> = unsafe {
             (|| {
                 batch.allocator.Reset()?;
+                batch.kept.clear();
                 let mut used = 0usize;
                 for (i, (plan, uploads)) in plans.iter().enumerate() {
                     let Some(plan) = plan else { continue };
@@ -5410,6 +5425,74 @@ impl Host {
             fail(format_args!("a host state prelude batch did not record ({e})"));
         }
         Some((batch, out))
+    }
+
+    /// Sender-thread counterpart of [`Self::record_prelude_batch`]: records
+    /// pre-planned `(slot_in_lists, PreludePlan, uploads)` entries into a
+    /// pooled `PreludeBatch` off the submitting thread (`@prelude_offline_batch=1`).
+    fn record_prelude_batch_offline(
+        &self,
+        work: Vec<(usize, PreludePlan, Vec<crate::texture::PreludeUpload>)>,
+    ) -> (PreludeBatch, Vec<(usize, Option<ID3D12CommandList>)>) {
+        let mut batch = take_prelude_batch().unwrap_or_else(|| {
+            // SAFETY: plain direct command allocator creation.
+            let allocator: ID3D12CommandAllocator = unsafe {
+                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            }
+            .unwrap_or_else(|e| fail(format_args!("no host allocator for an off-line prelude batch ({e})")));
+            LISTS[1].fetch_add(1, Ordering::Relaxed);
+            PreludeBatch { allocator, lists: Vec::new(), kept: Vec::new() }
+        });
+        let mut out: Vec<(usize, Option<ID3D12CommandList>)> = Vec::with_capacity(work.len());
+        // SAFETY: `batch.allocator` completed at least `bury_lag()` submissions ago,
+        // each list is closed before the next opens on `batch.allocator`, and every
+        // referenced texture is kept alive by the flight's `HostList::states` /
+        // `plan.syncs` / `uploads` (and any prefill upload buffer by `batch.kept`)
+        // until after the flight lands.
+        let recorded: windows::core::Result<()> = unsafe {
+            (|| {
+                batch.allocator.Reset()?;
+                batch.kept.clear();
+                for (used, (slot, plan, uploads)) in work.into_iter().enumerate() {
+                    let list: &ID3D12GraphicsCommandList = if used < batch.lists.len() {
+                        let l = &batch.lists[used];
+                        l.Reset(&batch.allocator, None)?;
+                        l
+                    } else {
+                        let l: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                            0,
+                            D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            &batch.allocator,
+                            None,
+                        )?;
+                        batch.lists.push(l);
+                        &batch.lists[used]
+                    };
+                    if !plan.aliasing.is_empty() {
+                        list.ResourceBarrier(&plan.aliasing);
+                    }
+                    if !plan.to_copy.is_empty() {
+                        list.ResourceBarrier(&plan.to_copy);
+                    }
+                    for (depth, twin, colour) in &plan.syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                    for upload in &uploads {
+                        upload.record_with_keep(list, |b| batch.kept.push(b.clone()));
+                    }
+                    if !plan.barriers.is_empty() {
+                        list.ResourceBarrier(&plan.barriers);
+                    }
+                    list.Close()?;
+                    out.push((slot, list.cast().ok()));
+                }
+                Ok(())
+            })()
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("an off-line host state prelude batch did not record ({e})"));
+        }
+        (batch, out)
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
@@ -6852,21 +6935,40 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
-        // The plan goes with its flight before the card can reach it.
-        if let Some(card) = card {
+        // The lists' preludes are lists of the submission: recorded and
+        // closed before any is sent.
+        let mut recorded_pb: Option<PreludeBatch> = None;
+        if !h.prelude_batch_work.is_empty() {
+            stage.next("sending: the lists' batched preludes");
+            let pp_pre = crate::prep_parts::start();
+            let (pb, cmds) = self.record_prelude_batch_offline(std::mem::take(&mut h.prelude_batch_work));
+            for (slot, cmd) in cmds {
+                h.lists[slot] = cmd;
+            }
+            recorded_pb = Some(pb);
+            crate::prep_parts::stop(crate::prep_parts::Part::TexUpload, pp_pre);
+        }
+        // The plan (and any off-line prelude batch) goes with its flight before
+        // the card can reach it.
+        if card.is_some() || recorded_pb.is_some() {
             let mut line = line();
             match line.line.iter_mut().find_map(|l| match l {
                 Late::Run(f) if f.number == h.number => Some(f),
                 _ => None,
             }) {
-                Some(flight) => flight.card = Some(card),
+                Some(flight) => {
+                    if let Some(card) = card {
+                        flight.card = Some(card);
+                    }
+                    if let Some(pb) = recorded_pb {
+                        flight.prelude_batch = Some(pb);
+                    }
+                }
                 None => fail(format_args!("a published submission is not in the line (VICTORY_SUBMIT_SPLIT)")),
             }
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
-        // The lists' preludes are lists of the submission: recorded and
-        // closed before any is sent.
         if !h.preludes.is_empty() {
             stage.next("sending: the lists' preludes");
             let pp_pre = crate::prep_parts::start();
@@ -7388,6 +7490,7 @@ impl Host {
         // they do is decided here, in the order of the submissions.
         let preludes_off_line = publish && prelude_off_line();
         let mut preludes = Vec::new();
+        let mut prelude_batch_work = Vec::new();
         let prelude_batch = if prelude_batch() {
             let mut plans = Vec::with_capacity(runs.len());
             for list in runs {
@@ -7396,31 +7499,55 @@ impl Host {
                 plans.push((plan, uploads));
             }
             crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_copies);
-            let pp_pre = crate::prep_parts::start();
-            let (pb, recorded_preludes) = match self.record_prelude_batch(runs, &plans) {
-                Some((pb, cmds)) => (Some(pb), cmds),
-                None => (None, vec![None; runs.len()]),
-            };
-            crate::prep_parts::stop(crate::prep_parts::Part::TexUpload, pp_pre);
-            #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
-            for (_run, (list, prelude)) in runs.iter().zip(recorded_preludes).enumerate() {
-                firsts.push(lists.len());
-                if let Some(prelude) = prelude {
+            if preludes_off_line && prelude_offline_batch() {
+                #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
+                for (_run, (list, (plan, uploads))) in runs.iter().zip(plans).enumerate() {
+                    firsts.push(lists.len());
+                    if let Some(plan) = plan {
+                        #[cfg(feature = "diagnostics")]
+                        marks.push((lists.len(), crate::copystat::Timed::Prelude));
+                        let slot = lists.len();
+                        lists.push(None);
+                        prelude_batch_work.push((slot, plan, uploads.into_iter().map(|(u, _)| u).collect()));
+                    }
                     #[cfg(feature = "diagnostics")]
-                    marks.push((lists.len(), crate::copystat::Timed::Prelude));
-                    lists.push(Some(prelude));
+                    marks.push((
+                        lists.len(),
+                        match &own {
+                            Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
+                            _ => crate::copystat::Timed::Title(_run),
+                        },
+                    ));
+                    lists.push(list.list.cast().ok());
                 }
-                #[cfg(feature = "diagnostics")]
-                marks.push((
-                    lists.len(),
-                    match &own {
-                        Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
-                        _ => crate::copystat::Timed::Title(_run),
-                    },
-                ));
-                lists.push(list.list.cast().ok());
+                None
+            } else {
+                let pp_pre = crate::prep_parts::start();
+                let (pb, recorded_preludes) = match self.record_prelude_batch(runs, &plans) {
+                    Some((pb, cmds)) => (Some(pb), cmds),
+                    None => (None, vec![None; runs.len()]),
+                };
+                crate::prep_parts::stop(crate::prep_parts::Part::TexUpload, pp_pre);
+                #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
+                for (_run, (list, prelude)) in runs.iter().zip(recorded_preludes).enumerate() {
+                    firsts.push(lists.len());
+                    if let Some(prelude) = prelude {
+                        #[cfg(feature = "diagnostics")]
+                        marks.push((lists.len(), crate::copystat::Timed::Prelude));
+                        lists.push(Some(prelude));
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    marks.push((
+                        lists.len(),
+                        match &own {
+                            Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
+                            _ => crate::copystat::Timed::Title(_run),
+                        },
+                    ));
+                    lists.push(list.list.cast().ok());
+                }
+                pb
             }
-            pb
         } else {
             crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_copies);
             #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
@@ -7545,6 +7672,7 @@ impl Host {
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
                 preludes,
+                prelude_batch_work,
                 present: None,
             };
             let sent = Sent {

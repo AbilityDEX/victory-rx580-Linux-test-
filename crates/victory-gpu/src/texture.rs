@@ -885,12 +885,23 @@ impl PreludeUpload {
     /// (the prelude command list). `self.copy.texture` must already be in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
     pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList) {
+        self.record_with_keep(cmd_list, |b| host_list.keep(b));
+    }
+
+    /// Same as [`Self::record`], but stores any transient prefill upload buffer
+    /// via `keep` so batched preludes can be recorded off the submitting thread
+    /// without borrowing `HostList`.
+    pub(crate) fn record_with_keep(
+        &self,
+        cmd_list: &ID3D12GraphicsCommandList,
+        mut keep: impl FnMut(&ID3D12Resource),
+    ) {
         let texture = &self.copy.texture;
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.
         let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((levels, bytes)) = prefill
-            && prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes)
+            && prefill_levels(&mut keep, cmd_list, &self.copy, levels, &bytes)
         {
             crate::texlate::whole(self.resource);
         }
@@ -926,7 +937,7 @@ impl PreludeUpload {
 /// state) from `bytes`, laid out as the host lays out those subresources;
 /// its views show them from then on.
 fn prefill_levels(
-    host_list: &HostList,
+    keep: &mut dyn FnMut(&ID3D12Resource),
     cmd_list: &ID3D12GraphicsCommandList,
     copy: &crate::resource::HostTexture,
     levels: u32,
@@ -956,7 +967,7 @@ fn prefill_levels(
     };
     // SAFETY: the mapping holds `total` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
-    host_list.keep(&buffer);
+    keep(&buffer);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
