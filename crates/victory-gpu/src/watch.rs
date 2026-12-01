@@ -1600,6 +1600,60 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Shared read handle to the write-watch [`Journal`], allowing callers to
+/// amortize the `RwLock::read` acquire/release across a batch of
+/// [`JournalRead::nothing_new`] checks. Must be dropped before calling
+/// [`writes`], [`stamp_register`], or any other function that acquires the
+/// journal for writing.
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+/// Acquires a shared read handle to the write-watch journal for batched
+/// [`JournalRead::nothing_new`] checks.
+pub(crate) fn read_journal() -> JournalRead {
+    JournalRead(journal())
+}
+
+impl JournalRead {
+    /// As [`nothing_new`], reusing this shared journal guard.
+    pub(crate) fn nothing_new(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        copied: &[u64],
+        ranged: u64,
+        stamp: Option<(&Stamp, usize)>,
+    ) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        // The bits first, then the journal, as in `writes`.
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        let j = &self.0;
+        if !known && !j.ahead.holds(first, last) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        let same = (ranged != 0 || taken.iter().all(|&at| at != 0))
+            && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
+        // (The journal's lock still held: no note in between.)
+        if same && let Some((stamp, at)) = stamp {
+            stamp.extend(start - at, end - at);
+        }
+        same
+    }
+}
+
+/// Whether no-op refresh checks reuse one write-watch journal read guard per
+/// batch (`VICTORY_REFRESH_BATCH=1` or live `@refresh_batch=1`; default OFF).
+pub(crate) fn refresh_batch() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::RefreshBatch, "VICTORY_REFRESH_BATCH")
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -1610,28 +1664,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// `stamp`: the copy's stamp and the title address its offsets count from,
 /// which takes the range if the answer is yes ([`Stamp`]).
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, stamp: Option<(&Stamp, usize)>) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    let same = (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
-    // (The journal's lock still held: no note in between.)
-    if same && let Some((stamp, at)) = stamp {
-        stamp.extend(start - at, end - at);
-    }
-    drop(j);
-    same
+    read_journal().nothing_new(start, end, base, copied, ranged, stamp)
 }
 
 /// Whether nothing of `[start, end)` can have been written since an asking

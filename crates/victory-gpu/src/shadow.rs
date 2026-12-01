@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -48,6 +48,9 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Fast-path flag: `true` once `ranged` holds any non-zero range, avoiding
+    /// the `ranged` mutex lock on buffers that never recorded a partial-page range.
+    ranged_any: AtomicBool,
     /// What of the copy is known to hold every write the journal holds
     /// ([`crate::watch::Stamp`], [`Shadow::fresh`]).
     stamp: crate::watch::Stamp,
@@ -56,6 +59,9 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// Fast-path flag: `true` while `pending` is non-empty, avoiding the
+    /// `pending` mutex lock on read-only buffers during refreshes.
+    pending_any: AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -1720,6 +1726,35 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     wide(jobs);
 }
 
+/// Calls `work` with disjoint contiguous chunks of `0..n` of size up to
+/// `chunk`, claimed per worker with a single atomic increment: reduces
+/// cache-line contention on `next` and allows per-chunk amortization of
+/// shared read locks and counters.
+pub(crate) fn wide_chunks(n: usize, chunk: usize, work: impl Fn(std::ops::Range<usize>) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    let chunk = chunk.max(1);
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let threads = (wide_threads() + 1).min(n.div_ceil(chunk));
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                loop {
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    work(start..(start + chunk).min(n));
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -3367,9 +3402,11 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            ranged_any: AtomicBool::new(false),
             stamp: Default::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            pending_any: AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3448,6 +3485,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.pending_any.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3472,6 +3510,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.pending_any.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -3761,6 +3800,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.pending_any.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3818,12 +3858,18 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
+        if crate::watch::refresh_batch() {
+            return self.pending_any.load(Ordering::Acquire);
+        }
         !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
+        if crate::watch::refresh_batch() && !self.pending_any.load(Ordering::Acquire) {
+            return false;
+        }
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
@@ -4205,8 +4251,54 @@ impl Shadow {
         same
     }
 
+    /// As [`Shadow::nothing_new`], reusing a caller-held [`crate::watch::JournalRead`]
+    /// to avoid per-buffer `RwLock::read` traffic across large refresh batches.
+    /// Any unregistered stamp is pushed to `to_register` so the caller can call
+    /// [`Shadow::register_stamps`] after dropping `journal` (never under the read lock).
+    pub(crate) fn nothing_new_with(
+        self: &Arc<Self>,
+        journal: &crate::watch::JournalRead,
+        address: usize,
+        len: usize,
+        to_register: &mut Vec<(Arc<Self>, usize, usize)>,
+    ) -> bool {
+        let same = self.looks_same_with(journal, address, len, to_register);
+        if same {
+            self.skip_check(address, len, Skip::Journal);
+        }
+        same
+    }
+
+    /// Registers any deferred stamps collected by [`Shadow::nothing_new_with`]
+    /// once the caller's [`crate::watch::JournalRead`] has been dropped.
+    pub(crate) fn register_stamps(to_register: Vec<(Arc<Self>, usize, usize)>) {
+        for (shadow, start, end) in to_register {
+            if !shadow.stamp.registered() {
+                crate::watch::stamp_register(&shadow.stamp, start, end);
+            }
+        }
+    }
+
     /// [`Shadow::nothing_new`], unchecked.
     fn looks_same(self: &Arc<Self>, address: usize, len: usize) -> bool {
+        let mut to_register = Vec::new();
+        let same = {
+            let journal = crate::watch::read_journal();
+            self.looks_same_with(&journal, address, len, &mut to_register)
+        };
+        if !to_register.is_empty() {
+            Self::register_stamps(to_register);
+        }
+        same
+    }
+
+    fn looks_same_with(
+        self: &Arc<Self>,
+        journal: &crate::watch::JournalRead,
+        address: usize,
+        len: usize,
+        to_register: &mut Vec<(Arc<Self>, usize, usize)>,
+    ) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -4219,15 +4311,21 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        let pending_overlap = if crate::watch::refresh_batch() {
+            self.pending_any.load(Ordering::Acquire)
+                && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        } else {
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        };
+        if pending_overlap {
             return false;
         }
         let stamps = crate::watch::stamps_armed();
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to), stamps.then_some((&self.stamp, start)));
+        let same = journal.nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to), stamps.then_some((&self.stamp, start)));
         drop(copied);
         if same && stamps && !self.stamp.registered() {
-            crate::watch::stamp_register(&self.stamp, start, end);
+            to_register.push((self.clone(), start, end));
         }
         #[cfg(feature = "diagnostics")]
         if same {
@@ -4432,6 +4530,9 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
+        if crate::watch::refresh_batch() && !self.ranged_any.load(Ordering::Acquire) {
+            return 0;
+        }
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
@@ -4586,6 +4687,7 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            self.ranged_any.store(true, Ordering::Release);
         }
         bytes
     }
