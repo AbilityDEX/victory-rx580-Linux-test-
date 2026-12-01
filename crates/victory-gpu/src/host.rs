@@ -690,6 +690,7 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        crate::texback::trim_spare();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -4987,12 +4988,42 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
-    // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    let deferred = list.deferred();
+    if !deferred.texture_backs.is_empty() {
+        if crate::texback::parallel() {
+            let refs: Vec<&crate::texback::Back> = deferred.texture_backs.iter().collect();
+            crate::texback::land_batch(&refs);
+        } else {
+            for back in &deferred.texture_backs {
+                crate::texback::land(back);
+            }
+        }
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    read_backs_non_texture(&deferred);
+}
+
+/// Runs read-backs across all lists of a completed flight, batching texture
+/// readbacks across `crate::texback::land_batch` when `VICTORY_TEXBACK_PARALLEL=1`.
+fn read_backs_flight(lists: &[crate::list::Detached], order: &[usize]) {
+    if !crate::texback::parallel() || order.len() <= 1 {
+        for &i in order {
+            read_backs(lists[i].host());
+        }
+        return;
+    }
+    let guards: Vec<_> = order.iter().map(|&i| lists[i].host().deferred()).collect();
+    let mut tex_refs: Vec<&crate::texback::Back> = Vec::new();
+    for g in &guards {
+        read_backs_non_texture(g);
+        tex_refs.extend(g.texture_backs.iter());
+    }
+    if !tex_refs.is_empty() {
+        crate::texback::land_batch(&tex_refs);
+    }
+}
+
+fn read_backs_non_texture(deferred: &Deferred) {
+    for (buffer, at, [row, rows, pitch]) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -6374,9 +6405,7 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
-                    }
+                    read_backs_flight(&flight.lists, &flight.order);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -7016,9 +7045,7 @@ impl Host {
                 match item {
                     Late::Run(mut flight) => {
                         last = flight.number;
-                        for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
-                        }
+                        read_backs_flight(&flight.lists, &flight.order);
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
