@@ -727,29 +727,203 @@ fn sweep_per_heap() -> bool {
 /// What the heap buffer pass keeps of a view heap, on the heap
 /// ([`crate::descriptor::host::HostHeap`]), so that a heap made where one was
 /// let go starts afresh (upstream c64fc9b4).
+/// Lighter descriptor heap buffer pass (`VICTORY_HEAP_PASS_LITE=1` or live
+/// `@heap_pass_lite=1`; default OFF): tracks per-copy spans incrementally
+/// instead of scanning all 72k slots every pass, selects slots via bitmask,
+/// and batches `defer_refreshes` under one lock (ported from Echidna `f80db5f`).
+fn heap_pass_lite() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::HeapPassLite, "VICTORY_HEAP_PASS_LITE")
+}
+
+const SWEEP_PARTS: usize = HEAP_ROUND as usize;
+
+type Span<T> = (std::sync::Arc<T>, u64, u64);
+
+struct Joined<T> {
+    span: Span<T>,
+    views: u32,
+}
+
+fn part_bits(part: u32) -> u64 {
+    (0..64).step_by(SWEEP_PARTS).fold(0u64, |bits, bit| bits | 1 << bit) << (part as usize % SWEEP_PARTS)
+}
+
+fn copy_key<T>(copy: &std::sync::Arc<T>) -> usize {
+    std::sync::Arc::as_ptr(copy) as usize
+}
+
+/// Incremental per-copy span tracker over `HeapRanges` (`@heap_pass_lite=1`).
+struct SweepRanges<T> {
+    ranges: HeapRanges<std::sync::Arc<T>>,
+    joined: crate::host::ByCopy<Joined<T>>,
+    inexact: crate::host::ByCopy<()>,
+    views: u32,
+    shown: Vec<u64>,
+    synced: bool,
+}
+
+impl<T> Default for SweepRanges<T> {
+    fn default() -> Self {
+        Self {
+            ranges: HeapRanges(Vec::new()),
+            joined: Default::default(),
+            inexact: Default::default(),
+            views: 0,
+            shown: Vec::new(),
+            synced: true,
+        }
+    }
+}
+
+impl<T> SweepRanges<T> {
+    fn clear(&mut self) {
+        self.ranges.0.clear();
+        self.joined.clear();
+        self.inexact.clear();
+        self.views = 0;
+        self.shown.clear();
+        self.synced = true;
+    }
+
+    fn sync_from_ranges(&mut self) {
+        if self.synced {
+            return;
+        }
+        self.joined.clear();
+        self.inexact.clear();
+        self.views = 0;
+        self.shown.clear();
+        self.shown.resize(self.ranges.0.len().div_ceil(64), 0);
+        for (slot, entry) in self.ranges.0.iter().enumerate() {
+            if let Some((copy, from, to)) = entry {
+                self.shown[slot / 64] |= 1 << (slot % 64);
+                self.views += 1;
+                let joined = self
+                    .joined
+                    .entry(copy_key(copy))
+                    .or_insert_with(|| Joined { span: (copy.clone(), *from, *to), views: 0 });
+                joined.span.1 = joined.span.1.min(*from);
+                joined.span.2 = joined.span.2.max(*to);
+                joined.views += 1;
+            }
+        }
+        self.synced = true;
+    }
+
+    fn forget_unseen(&mut self, part: u32, seen: &[u32]) {
+        let bits = part_bits(part);
+        let mut unseen = Vec::new();
+        let mut at = 0;
+        for (n, &word) in self.shown.iter().enumerate() {
+            let mut word = word & bits;
+            while word != 0 {
+                let slot = n as u32 * 64 + word.trailing_zeros();
+                word &= word - 1;
+                while seen.get(at).is_some_and(|&s| s < slot) {
+                    at += 1;
+                }
+                if seen.get(at) != Some(&slot) {
+                    unseen.push(slot);
+                }
+            }
+        }
+        for slot in unseen {
+            self.set_tracked(slot, None);
+        }
+    }
+
+    fn set_tracked(&mut self, slot: u32, range: Option<Span<T>>) {
+        let same = match (self.ranges.0.get(slot as usize).and_then(Option::as_ref), &range) {
+            (None, None) => true,
+            (Some(old), Some(new)) => copy_key(&old.0) == copy_key(&new.0) && (old.1, old.2) == (new.1, new.2),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        let now = range.is_some();
+        if let Some((copy, from, to)) = &range {
+            let joined = self
+                .joined
+                .entry(copy_key(copy))
+                .or_insert_with(|| Joined { span: (copy.clone(), *from, *to), views: 0 });
+            joined.span.1 = joined.span.1.min(*from);
+            joined.span.2 = joined.span.2.max(*to);
+            joined.views += 1;
+            self.views += 1;
+        }
+        let words = slot as usize / 64 + 1;
+        if self.shown.len() < words {
+            self.shown.resize(words, 0);
+        }
+        if now {
+            self.shown[slot as usize / 64] |= 1 << (slot % 64);
+        } else {
+            self.shown[slot as usize / 64] &= !(1 << (slot % 64));
+        }
+        if let Some((copy, from, to)) = self.ranges.replace(slot, range) {
+            let key = copy_key(&copy);
+            self.views -= 1;
+            if let Some(joined) = self.joined.get_mut(&key) {
+                joined.views -= 1;
+                if joined.views == 0 {
+                    self.joined.remove(&key);
+                    self.inexact.remove(&key);
+                } else if from <= joined.span.1 || joined.span.2 <= to {
+                    self.inexact.insert(key, ());
+                }
+            }
+        }
+    }
+
+    fn spans(&mut self) -> (&crate::host::ByCopy<Joined<T>>, u32) {
+        if !self.inexact.is_empty() {
+            let mut again: crate::host::ByCopy<(u64, u64)> = self.inexact.keys().map(|&key| (key, (u64::MAX, 0))).collect();
+            for (copy, from, to) in self.ranges.ranges() {
+                if let Some(span) = again.get_mut(&copy_key(copy)) {
+                    span.0 = span.0.min(*from);
+                    span.1 = span.1.max(*to);
+                }
+            }
+            for (key, (from, to)) in again {
+                if let Some(joined) = self.joined.get_mut(&key) {
+                    joined.span.1 = from;
+                    joined.span.2 = to;
+                }
+            }
+            self.inexact.clear();
+        }
+        (&self.joined, self.views)
+    }
+}
+
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: SweepRanges<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: SweepRanges::default(), unwatched: Default::default() }
     }
 }
 
 impl<T> HeapRanges<T> {
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
+        let _ = self.replace(slot, range);
+    }
+
+    fn replace(&mut self, slot: u32, range: Option<(T, u64, u64)>) -> Option<(T, u64, u64)> {
         let slot = slot as usize;
         if range.is_none() && slot >= self.0.len() {
-            return;
+            return None;
         }
         if slot >= self.0.len() {
             self.0.resize_with(slot + 1, || None);
         }
-        self.0[slot] = range;
+        std::mem::replace(&mut self.0[slot], range)
     }
 
     /// Forgets the slots of one of `parts` parts
@@ -980,21 +1154,34 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+    let lite = heap_pass_lite();
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
-    let changed = host.buffer_changes();
-    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
-    let slots = if all {
-        ranges.0.clear();
-        host.buffer_slots()
-    } else if heap_spread() {
-        // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
-        let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
-        slots.extend(changed);
-        slots
+    if lite {
+        ranges.sync_from_ranges();
     } else {
-        changed
+        ranges.synced = false;
+    }
+    let spread = heap_spread();
+    let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !spread);
+    let mut swept = None;
+    let slots = if all {
+        host.buffer_changes();
+        ranges.clear();
+        host.buffer_slots()
+    } else if spread {
+        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
+        if lite {
+            swept = Some(part);
+            host.buffer_slots_to_sweep(part, parts)
+        } else {
+            let changed = host.buffer_changes();
+            ranges.ranges.forget_part(part, parts);
+            let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
+            slots.extend(changed);
+            slots
+        }
+    } else {
+        host.buffer_changes()
     };
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
@@ -1059,50 +1246,75 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
-        ranges.set(index, range);
+        if lite {
+            ranges.set_tracked(index, range);
+        } else {
+            ranges.ranges.set(index, range);
+        }
+    }
+    if let Some(part) = swept {
+        ranges.forget_unseen(part, &slots);
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
-    // It was once refreshed only every 120 frames (unmapped pages read
-    // one by one cost 14 GB a frame in run 11, before they were
-    // remembered): streamed geometry then drew from stale buffers, and
-    // the garbage ended runs (the card stopped answering 14-90 frames
-    // into the opening cutscene; with every frame it ran on). The pass
-    // costs some 30 ms a frame this way.
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
         std::env::var("VICTORY_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
+    let mut found;
     let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
-        if every > 1 && shadow.unwatched() {
-            let id = shadow.id();
-            if let Some(&(last, low, high)) = unwatched.get(&id)
-                && frame >= last && frame - last < every && low <= *from && *to <= high
-            {
-                next_unwatched.insert(id, (last, low, high));
-                continue;
+    let (views, copies, bytes) = if lite {
+        let (spans, views) = ranges.spans();
+        let bytes: u64 = spans.values().map(|j| j.span.2 - j.span.1).sum();
+        let copies = spans.len();
+        found = Vec::with_capacity(copies);
+        for Joined { span: (shadow, from, to), .. } in spans.values() {
+            if every > 1 && shadow.unwatched() {
+                let id = shadow.id();
+                if let Some(&(last, low, high)) = unwatched.get(&id)
+                    && frame >= last && frame - last < every && low <= *from && *to <= high
+                {
+                    next_unwatched.insert(id, (last, low, high));
+                    continue;
+                }
+                next_unwatched.insert(id, (frame, *from, *to));
             }
-            next_unwatched.insert(id, (frame, *from, *to));
+            found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
         }
-        found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
-    }
+        (views, copies, bytes)
+    } else {
+        // Legacy full-scan rebuild over all active slots.
+        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+        let mut views = 0u32;
+        for (shadow, from, to) in ranges.ranges.ranges() {
+            views += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+        }
+        let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+        let copies = spans.len();
+        found = Vec::with_capacity(copies);
+        for (shadow, from, to) in spans.values() {
+            if every > 1 && shadow.unwatched() {
+                let id = shadow.id();
+                if let Some(&(last, low, high)) = unwatched.get(&id)
+                    && frame >= last && frame - last < every && low <= *from && *to <= high
+                {
+                    next_unwatched.insert(id, (last, low, high));
+                    continue;
+                }
+                next_unwatched.insert(id, (frame, *from, *to));
+            }
+            found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
+        }
+        (views, copies, bytes)
+    };
     *unwatched = next_unwatched;
     drop(kept);
     #[cfg(feature = "diagnostics")]
@@ -1120,7 +1332,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"
@@ -2415,8 +2627,13 @@ impl State {
                     .unwrap_or_default()
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
-                shadow.refresh(list, from, to - from);
+            let found = heap_buffer_pass(heap, host, frame);
+            if heap_pass_lite() {
+                list.defer_refreshes(found);
+            } else {
+                for (shadow, from, to) in found {
+                    shadow.refresh(list, from, to - from);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

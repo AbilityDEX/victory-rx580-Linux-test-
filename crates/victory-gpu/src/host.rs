@@ -9319,6 +9319,27 @@ impl HostList {
         }
     }
 
+    /// Batched [`HostList::defer_refresh`]: queues all heap-pass refreshes
+    /// under one lock without cloning `Arc<Shadow>` (`@heap_pass_lite=1`).
+    pub(crate) fn defer_refreshes(&self, refreshes: Vec<crate::host::aside::Refresh>) {
+        let mut deferred = self.deferred();
+        deferred.refreshed.reserve(refreshes.len());
+        deferred.copies.reserve(refreshes.len());
+        for (shadow, from, to) in refreshes {
+            if shadow.in_place() {
+                continue;
+            }
+            let len = (to - from).min(shadow.left(from)) as usize;
+            if len == 0 {
+                continue;
+            }
+            let key = (std::sync::Arc::as_ptr(&shadow) as usize, from as usize, len);
+            if deferred.refreshed.insert(key) {
+                deferred.copies.push(Step::Refresh(shadow, from as usize, len));
+            }
+        }
+    }
+
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
     /// Declared once until the list next writes title memory (but with

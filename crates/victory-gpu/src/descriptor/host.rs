@@ -91,16 +91,36 @@ impl Slots {
         self.all(mask)
     }
 
+    fn take_word(bits: &std::sync::atomic::AtomicU64) -> u64 {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if bits.load(Acquire) == 0 { 0 } else { bits.swap(0, AcqRel) }
+    }
+
     /// All of them, and none is left.
     fn take(&self) -> Vec<u32> {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let mut out = Vec::new();
         for (n, bits) in self.0.iter().enumerate() {
-            if bits.load(Acquire) != 0 {
-                Self::of(n, bits.swap(0, AcqRel), &mut out);
-            }
+            Self::of(n, Self::take_word(bits), &mut out);
         }
         out
+    }
+
+    /// Drains written slots and unions with the selected active slots in one
+    /// bitmask pass, returning sorted deduplicated slot indices (`@heap_pass_lite`).
+    fn take_with(&self, active: &Self, mask: u64) -> Vec<u32> {
+        use std::sync::atomic::Ordering::Acquire;
+        debug_assert_eq!(self.0.len(), active.0.len());
+        let mut out = Vec::new();
+        for (n, (changed, active)) in self.0.iter().zip(&active.0).enumerate() {
+            let changed = Self::take_word(changed);
+            Self::of(n, changed | (active.load(Acquire) & mask), &mut out);
+        }
+        out
+    }
+
+    fn part_mask(part: u32, parts: u32) -> u64 {
+        debug_assert!(parts.is_power_of_two() && parts <= 64 && part < parts);
+        (0..64).step_by(parts as usize).fold(0, |mask, bit| mask | (1u64 << bit)) << part
     }
 }
 
@@ -2870,6 +2890,11 @@ impl HostHeap {
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of<const PARTS: u32>(&self, part: u32) -> Vec<u32> {
         self.buffers.part::<PARTS>(part)
+    }
+
+    /// Changed buffer slots unioned with active slots of `part` in one bitmask pass.
+    pub(crate) fn buffer_slots_to_sweep(&self, part: u32, parts: u32) -> Vec<u32> {
+        self.changed.take_with(&self.buffers, Slots::part_mask(part, parts))
     }
 
     /// The title slots whose buffer view was written, or went, since the
