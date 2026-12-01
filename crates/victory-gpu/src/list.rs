@@ -319,13 +319,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay. Closed here, not on the line's thread
+        // goes, and with the allocator pool its allocators go back too (the
+        // list stays closed; its next reset takes one). Without the pool its
+        // allocators stay, and it is closed here, not on the line's thread
         // when it is taken ([`closed_list`]).
-        host.reset();
-        let closed = crate::host::off_line();
-        if closed {
-            host.close();
-        }
+        let closed = if host.park() {
+            true
+        } else {
+            host.reset();
+            let closed = crate::host::off_line();
+            if closed {
+                host.close();
+            }
+            closed
+        };
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
@@ -450,6 +457,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
+        // A list submitted again without a reset: its host side went with
+        // the first submission, and the one it holds now is parked, empty.
+        if host_list(this).is_some_and(|h| h.parked()) {
+            continue;
+        }
         // The title's next call on its list is a reset, which wants it
         // closed.
         let Some(fresh) = closed_list() else {
@@ -519,6 +531,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         }
         if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
             order.push(i);
+            continue;
+        }
+        // A list submitted again without a reset: its host side is parked,
+        // empty ([`detach_parts`]).
+        if host_list(this).is_some_and(|h| h.parked()) {
             continue;
         }
         // The title's next call on its list is a reset, which wants it

@@ -1404,7 +1404,13 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// The allocator its recording is in: from [`take_allocator`] at its
+    /// reset, back to the pool when it is parked ([`HostList::park`]); none
+    /// while parked.
+    allocator: Mutex<Option<std::sync::Arc<Slot>>>,
+    /// The allocator its prelude was last recorded in, given back with the
+    /// list's own ([`allocator_pool`]).
+    prelude_allocator: Mutex<Option<std::sync::Arc<Slot>>>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -1423,8 +1429,9 @@ pub(crate) struct HostList {
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
-    /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    /// when the list first has such transitions ([`lazy_prelude`]). Its
+    /// allocator is `prelude_allocator`, taken when it is recorded.
+    prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1476,7 +1483,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// between depth textures and their twins (depth texture, twin, whether into
 /// the twin), and the transitions to the states the list starts with.
 struct PreludeWork {
-    allocator: ID3D12CommandAllocator,
+    allocator: std::sync::Arc<Slot>,
     list: ID3D12GraphicsCommandList,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
@@ -1492,8 +1499,8 @@ impl PreludeWork {
         let PreludeWork { allocator, list, to_copy, syncs, barriers } = self;
         // SAFETY: as above.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(&allocator, None)?;
+            (|| {
+                list.Reset(&allocator.allocator, None)?;
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -1504,8 +1511,9 @@ impl PreludeWork {
                     list.ResourceBarrier(&barriers);
                 }
                 list.Close()
-            })
+            })()
         };
+        allocator.closed();
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -1535,6 +1543,195 @@ fn prelude_off_line() -> bool {
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether host lists share their command allocators (by default;
+/// `VICTORY_ALLOCATOR_POOL=0`: each list and prelude keeps its own, as
+/// before). On the RX 580 driver every allocator that recorded holds
+/// at least about 1 MB of write-combined memory shared with the card, and
+/// keeps what it grew to over its resets (measured, scratchpad wctest: 1000
+/// lists of 10 copies, one allocator each, 1062 MB; 3000 such lists recorded
+/// one after another on 4 allocators, some 250 MB; a released allocator's
+/// memory is taken by the next ones made). Every host list and prelude kept
+/// its own: 1419 lists and 951 preludes after ten minutes of play (simo35),
+/// beside some 3-4 GB of 32 MB write-combined blocks. With the pool lists
+/// record one after another into shared allocators ([`Slot`]): a closed
+/// list's allocator goes on to the next list without a reset, and is reset
+/// once no list recorded in it is held any more.
+fn allocator_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // On by default (`VICTORY_ALLOCATOR_POOL=0`: each list its own, as
+    // before): same flags, 2.5 min of play, simo45 against simo44: private
+    // memory 20.0 -> 16.3 GB, memory shared with the card 7.3 -> 4.3 GB (the
+    // system's budget for it on a 16 GB PC is about 7.7 GB). simo45, without
+    // the pool, hung like the runs with it: the hangs are older.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALLOCATOR_POOL").is_none_or(|v| v != "0"))
+}
+
+/// The most lists recorded into one allocator between its resets
+/// (`VICTORY_ALLOCATOR_APPENDS`): an allocator grows by what its lists
+/// recorded and keeps that size, so one that is never free long enough to
+/// be reset is not given more.
+fn allocator_appends() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_APPENDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32).max(1)
+    })
+}
+
+/// A direct command allocator lists record into, one at a time. Each list
+/// recorded in it holds it (an `Arc`) until the list is reset, parked or
+/// dropped, all after its submissions ran; with the pool the pool holds it
+/// too ([`SLOTS`]), so a count of one means nothing recorded in it is held
+/// and it may be reset.
+pub(crate) struct Slot {
+    allocator: ID3D12CommandAllocator,
+    /// A list is recording into it now (from its reset to its close).
+    recording: std::sync::atomic::AtomicBool,
+    /// Lists recorded into it since its last reset.
+    appends: std::sync::atomic::AtomicU32,
+    /// The host fence value the card must have passed before a reset, set
+    /// when it was first seen free (0: not seen free since taken).
+    free_after: std::sync::atomic::AtomicU64,
+}
+
+/// The highest host fence value signalled so far ([`signaled`]).
+static SIGNALED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The host queue was asked to signal its fence with `value`, after the
+/// lists before it.
+pub(crate) fn signaled(value: u64) {
+    SIGNALED.fetch_max(value, Ordering::Release);
+}
+
+impl Slot {
+    fn made(device: &ID3D12Device) -> windows::core::Result<Self> {
+        ALLOCATOR_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: plain object creation.
+        let allocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+        Ok(Slot {
+            allocator,
+            recording: std::sync::atomic::AtomicBool::new(true),
+            appends: std::sync::atomic::AtomicU32::new(1),
+            free_after: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// The list recording into it was closed: the next list may record here.
+    fn closed(&self) {
+        self.recording.store(false, Ordering::Release);
+    }
+}
+
+/// Every shared allocator ([`allocator_pool`]).
+static SLOTS: Mutex<Vec<std::sync::Arc<Slot>>> = Mutex::new(Vec::new());
+
+/// Allocators made; reset for reuse once free; given to a list after another
+/// without a reset.
+pub(crate) static ALLOCATOR_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// An allocator to record a new list into, marked as recording: without the
+/// pool a new one; with it one no list holds (reset), else one whose last
+/// list was closed and that took fewer than [`allocator_appends`] lists,
+/// else a new one.
+fn take_allocator(device: &ID3D12Device) -> windows::core::Result<std::sync::Arc<Slot>> {
+    if !allocator_pool() {
+        return Slot::made(device).map(std::sync::Arc::new);
+    }
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Only the pool holds it: nothing can name it but through the pool (whose
+    // lock this is). Its lists were let go after their runs, but as a guard
+    // against one let go early it is reset only once the card has passed a
+    // fence signalled after it was first seen free (two ahead: one may be
+    // between its lists and its signal).
+    let done = host().map_or(0, |h| unsafe { h.fence.GetCompletedValue() });
+    let ahead = SIGNALED.load(Ordering::Acquire) + 2;
+    let mut free = None;
+    for slot in slots.iter().filter(|s| std::sync::Arc::strong_count(s) == 1) {
+        match slot.free_after.load(Ordering::Relaxed) {
+            0 => slot.free_after.store(ahead, Ordering::Relaxed),
+            after if done >= after && free.is_none() => free = Some(slot),
+            _ => {}
+        }
+    }
+    if let Some(slot) = free {
+        // SAFETY: no list records into it and what was recorded has run.
+        if unsafe { slot.allocator.Reset() }.is_ok() {
+            slot.recording.store(true, Ordering::Relaxed);
+            slot.appends.store(1, Ordering::Relaxed);
+            slot.free_after.store(0, Ordering::Relaxed);
+            ALLOCATOR_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            return Ok(slot.clone());
+        }
+    }
+    let most = allocator_appends();
+    if let Some(slot) = slots
+        .iter()
+        .find(|s| !s.recording.load(Ordering::Acquire) && s.appends.load(Ordering::Relaxed) < most)
+    {
+        slot.recording.store(true, Ordering::Relaxed);
+        slot.appends.fetch_add(1, Ordering::Relaxed);
+        slot.free_after.store(0, Ordering::Relaxed);
+        ALLOCATOR_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        return Ok(slot.clone());
+    }
+    let slot = std::sync::Arc::new(Slot::made(device)?);
+    slots.push(slot.clone());
+    Ok(slot)
+}
+
+/// Shared allocators there are, and of them free now (no list holds one).
+pub(crate) fn pooled_allocators() -> (usize, usize) {
+    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    (slots.len(), slots.iter().filter(|s| std::sync::Arc::strong_count(s) == 1).count())
+}
+
+/// Starts a recording in `held`'s allocator: without the pool the list's own,
+/// reset (made the first time); with it the one held so far is let go (its
+/// recording has run) and another taken. The allocator to reset the list
+/// with; the caller closes the list and then [`Slot::closed`].
+fn begin_recording(
+    device: &ID3D12Device,
+    held: &Mutex<Option<std::sync::Arc<Slot>>>,
+) -> windows::core::Result<std::sync::Arc<Slot>> {
+    let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+    if !allocator_pool()
+        && let Some(slot) = held.as_ref()
+    {
+        // SAFETY: the list's last submission ran; only its list records here.
+        unsafe { slot.allocator.Reset() }?;
+        return Ok(slot.clone());
+    }
+    *held = None;
+    let slot = take_allocator(device)?;
+    *held = Some(slot.clone());
+    Ok(slot)
+}
+
+/// A closed prelude list; its allocator goes to `slot`.
+fn make_prelude_list(
+    device: &ID3D12Device,
+    slot: &Mutex<Option<std::sync::Arc<Slot>>>,
+) -> Option<ID3D12GraphicsCommandList> {
+    // SAFETY: plain object creation; the allocator records nothing else now
+    // (a list's prelude is made and recorded at its submission).
+    let made: windows::core::Result<ID3D12GraphicsCommandList> = (|| unsafe {
+        let s = begin_recording(device, slot)?;
+        let list: windows::core::Result<ID3D12GraphicsCommandList> =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &s.allocator, None);
+        let list = list.and_then(|l| l.Close().map(|()| l));
+        s.closed();
+        list
+    })();
+    LISTS[1].fetch_add(1, Ordering::Relaxed);
+    match made {
+        Ok(list) => Some(list),
+        Err(e) => {
+            tracing::warn!(error = %e, "no host list for a prelude");
+            None
+        }
+    }
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -4816,18 +5013,17 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let allocator = take_allocator(&self.device)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
+                &allocator.allocator,
                 None,
             )?;
             let prelude = OnceLock::new();
+            let prelude_allocator = Mutex::new(None);
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                let _ = prelude.set(make_prelude_list(&self.device, &prelude_allocator));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4853,7 +5049,8 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new(Some(allocator)),
+                prelude_allocator,
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -5941,6 +6138,7 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    signaled(*submitted);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -6271,6 +6469,7 @@ impl Host {
             }
             self.queue.Signal(&self.fence, h.fence)
         };
+        signaled(h.fence);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp);
@@ -6864,6 +7063,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            signaled(*submitted);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6925,6 +7125,7 @@ impl Host {
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                signaled(*submitted);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -7514,6 +7715,10 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        // The next list may record into its allocator ([`take_allocator`]).
+        if let Some(slot) = self.allocator.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            slot.closed();
+        }
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -7541,10 +7746,62 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
-        self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self.forget();
+        // Its prelude's allocator: the prelude ran with its last submission
+        // (with the pool let go here; without it reset when next recorded).
+        if allocator_pool() {
+            *self.prelude_allocator.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        // SAFETY: the list is not executing; what its allocator holds ran.
+        let reset = (|| unsafe {
+            let slot = begin_recording(&host().ok_or_else(windows::core::Error::empty)?.device, &self.allocator)?;
+            self.list.Reset(&slot.allocator, None)
+        })();
+        if let Err(e) = reset {
+            fail(format_args!("a host command list did not reset ({e})"));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// For a closed list whose submissions have all run, kept idle: what a
+    /// reset lets go, and its allocators are let go (with the pool). Its next
+    /// reset takes one ([`HostList::reset`]); until then it must not run
+    /// ([`HostList::parked`]). Whether it was parked (not without the pool).
+    pub(crate) fn park(&self) -> bool {
+        if !allocator_pool() {
+            return false;
+        }
+        self.forget();
+        for slot in [&self.allocator, &self.prelude_allocator] {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        true
+    }
+
+    /// Whether the list gave its allocator back ([`HostList::park`]): it is
+    /// closed and empty, and running it would run what its old allocator
+    /// holds now, another list's commands.
+    pub(crate) fn parked(&self) -> bool {
+        self.allocator.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    /// The prelude's allocator, its recording begun ([`begin_recording`]),
+    /// and its list, made when the list first needs one. The caller records,
+    /// closes, then [`Slot::closed`].
+    fn prelude_parts(&self) -> Option<(std::sync::Arc<Slot>, ID3D12GraphicsCommandList)> {
+        let device = &host()?.device;
+        let list = self.prelude.get_or_init(|| make_prelude_list(device, &self.prelude_allocator)).clone()?;
+        let slot = begin_recording(device, &self.prelude_allocator).ok()?;
+        Some((slot, list))
+    }
+
+    /// What a reset lets go of the list's recording, not its D3D12 objects.
+    fn forget(&self) {
+        self.changed_something();
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
@@ -7574,17 +7831,6 @@ impl HostList {
                 give_batch_buffers(buffers);
             }
         }
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
-        if let Err(e) = reset {
-            fail(format_args!("a host command list did not reset ({e})"));
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -7914,16 +8160,12 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let Some((allocator, list)) = self.prelude_parts() else {
             fail(format_args!("no host list for a state prelude"));
         };
         Some(PreludeWork {
-            allocator: allocator.clone(),
-            list: list.clone(),
+            allocator,
+            list,
             to_copy,
             syncs,
             barriers,
@@ -8039,18 +8281,15 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let Some((allocator, list)) = self.prelude_parts() else {
             fail(format_args!("no host list for a state prelude"));
         };
+        let list = &list;
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            (|| {
+                list.Reset(&allocator.allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -8067,8 +8306,9 @@ impl HostList {
                     list.ResourceBarrier(&barriers);
                 }
                 list.Close()
-            })
+            })()
         };
+        allocator.closed();
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
