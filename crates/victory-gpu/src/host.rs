@@ -3088,9 +3088,40 @@ fn relay_exact() -> bool {
 /// later are left out of the merge (`Shadow::card_merge_relay`): they are
 /// the title's, newer than what the flights wrote. A later flight's bytes
 /// may be in what is fetched, as before.
+/// Which queue the relay uses to fetch pieces from the card's memory
+/// (`VICTORY_RELAY_COPY`):
+/// - unset or `0`: the drawing queue (Direct; default, unchanged).
+/// - `1`: the card's Copy queue (`D3D12_COMMAND_LIST_TYPE_COPY`).
+/// - `2` (or `compute`): an async Compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`),
+///   bypassing Direct-queue waits without using the SDMA Copy engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RelayCopyQueue {
+    Direct,
+    Copy,
+    Compute,
+}
+
+fn parse_relay_copy_mode(raw: Option<&str>) -> RelayCopyQueue {
+    match raw.map(str::trim) {
+        Some("1") => RelayCopyQueue::Copy,
+        Some("2") | Some("compute") => RelayCopyQueue::Compute,
+        _ => RelayCopyQueue::Direct,
+    }
+}
+
+fn relay_copy_mode() -> RelayCopyQueue {
+    static MODE: OnceLock<RelayCopyQueue> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_relay_copy_mode(std::env::var("VICTORY_RELAY_COPY").ok().as_deref());
+        if mode == RelayCopyQueue::Compute {
+            tracing::info!("relay card readbacks use an async compute queue (VICTORY_RELAY_COPY=2)");
+        }
+        mode
+    })
+}
+
 fn relay_copy() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    relay_copy_mode() != RelayCopyQueue::Direct
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -3143,7 +3174,18 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    use super::{RelayCopyQueue, flagged_pieces, landable, parse_relay_copy_mode};
+
+    #[test]
+    fn relay_copy_mode_parses_direct_copy_and_compute() {
+        assert_eq!(parse_relay_copy_mode(None), RelayCopyQueue::Direct);
+        assert_eq!(parse_relay_copy_mode(Some("")), RelayCopyQueue::Direct);
+        assert_eq!(parse_relay_copy_mode(Some("0")), RelayCopyQueue::Direct);
+        assert_eq!(parse_relay_copy_mode(Some("1")), RelayCopyQueue::Copy);
+        assert_eq!(parse_relay_copy_mode(Some("2")), RelayCopyQueue::Compute);
+        assert_eq!(parse_relay_copy_mode(Some(" 2 ")), RelayCopyQueue::Compute);
+        assert_eq!(parse_relay_copy_mode(Some("compute")), RelayCopyQueue::Compute);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -5691,24 +5733,34 @@ impl Host {
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
         // SAFETY: plain object creation.
-        let copying = relay_copy().then(|| unsafe {
-            (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
-                let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-                let list: ID3D12GraphicsCommandList =
-                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-                list.Close()?;
-                let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
-                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-                    ..Default::default()
-                })?;
-                Ok(((allocator, list), queue))
-            })()
-        });
+        let copying = match relay_copy_mode() {
+            RelayCopyQueue::Direct => None,
+            mode => Some(unsafe {
+                (|| -> windows::core::Result<(Prelude, ID3D12CommandQueue)> {
+                    let (list_type, priority) = match mode {
+                        RelayCopyQueue::Compute => {
+                            (D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0)
+                        }
+                        _ => (D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0),
+                    };
+                    let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(list_type)?;
+                    let list: ID3D12GraphicsCommandList =
+                        self.device.CreateCommandList(0, list_type, &allocator, None)?;
+                    name(&list, || "victory card relay fetch".into());
+                    list.Close()?;
+                    let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: list_type,
+                        Priority: priority,
+                        ..Default::default()
+                    })?;
+                    Ok(((allocator, list), queue))
+                })()
+            }),
+        };
         let (list, queue) = match copying {
             Some(Ok((list, queue))) => (list, Some(queue)),
             Some(Err(e)) => {
-                tracing::warn!(error = %e, "no copy queue: what shaders wrote to the card's memory is fetched on the drawing queue");
+                tracing::warn!(error = %e, "no relay fetch queue: what shaders wrote to the card's memory is fetched on the drawing queue");
                 (self.make_prelude()?, None)
             }
             None => (self.make_prelude()?, None),
