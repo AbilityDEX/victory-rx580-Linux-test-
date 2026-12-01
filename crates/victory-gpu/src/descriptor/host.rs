@@ -217,6 +217,10 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Lock-free mirror of each slot's raw COM pointer (updated under `kept[i]`),
+    /// letting single-owner dynamic slots (`index >= count`) skip the per-slot
+    /// mutex lock and COM AddRef/Release under `@views_fast_key=1` (Hydra PR #23).
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1890,6 +1894,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3162,6 +3167,7 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        let fast = views_fast_key_on();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -3171,8 +3177,58 @@ impl HostHeap {
             if views.recording != recording {
                 views.recording = recording;
                 views.made.clear();
+                views.made_fast.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            if fast {
+                let key = listed_key(words);
+                let (slot_start, slot_step) = (views.start, views.step);
+                let slot_at = |i: u32| {
+                    debug_assert!(i < ListViews::SLOTS);
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slot_start + i as usize * slot_step }
+                };
+                let made: &ListView = if let Some(existing) = views.made_fast.get(&key) {
+                    existing
+                } else {
+                    let view = super::view_at(words[1], words[2])?;
+                    let at = 2 * views.made_fast.len() as u32;
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let twin = twinned(&view);
+                    let kept = make_twinned(&view, slot_at(at), Some(slot_at(at + 1)))?;
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    views.made_fast.entry(key).or_insert(ListView { view, at, twin, kept, listed })
+                };
+                if let Some(b) = batch.as_deref_mut() {
+                    self.note_written(index);
+                    b.push(self.cpu(index), slot_at(made.at));
+                    if made.twin && twins {
+                        let raw_idx = self.raw + index;
+                        self.note_written(raw_idx);
+                        b.push(self.cpu(raw_idx), slot_at(made.at + 1));
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.clear_twin(index);
+                    }
+                } else {
+                    self.copy_from(index, slot_at(made.at));
+                    if made.twin && twins {
+                        self.copy_from(self.raw + index, slot_at(made.at + 1));
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.clear_twin(index);
+                    }
+                }
+                self.keep_ref(index, made.kept.as_ref());
+                return Some(made.listed);
+            }
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
@@ -3295,20 +3351,55 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        let idx = index as usize;
+        let Some(slot) = self.kept.get(idx) else {
             return;
         };
+        let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
+        if views_fast_key_on() && index >= self.count && self.kept_raw[idx].load(Relaxed) == raw {
+            return;
+        }
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+                self.kept_raw[idx].store(raw, Relaxed);
                 return;
             }
+            self.kept_raw[idx].store(raw, Relaxed);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
         // this slot.
+        if let Some(old) = old {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// Like [`HostHeap::keep`], borrowing `resource` so hits on single-owner
+    /// dynamic slots avoid COM `AddRef`/`Release` and the per-slot mutex.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+        let idx = index as usize;
+        let Some(slot) = self.kept.get(idx) else {
+            return;
+        };
+        let raw = resource.map_or(0, |r| r.as_raw() as usize);
+        if index >= self.count && self.kept_raw[idx].load(Relaxed) == raw {
+            return;
+        }
+        let old = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(|r| r.as_raw() as usize).unwrap_or(0) == raw {
+                self.kept_raw[idx].store(raw, Relaxed);
+                return;
+            }
+            self.kept_raw[idx].store(raw, Relaxed);
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
         if let Some(old) = old {
             crate::host::retire_resource(old);
         }
@@ -6727,12 +6818,27 @@ struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
+/// Whether lock-free `kept_raw`/`keep_ref` dynamic slots and packed `u64`
+/// `ListViews` lookups are enabled (Hydra PR #23). Default OFF
+/// (`@views_fast_key=1` or `VICTORY_VIEWS_FAST_KEY=1`).
+fn views_fast_key_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::ViewsFastKey, "VICTORY_VIEWS_FAST_KEY")
+}
+
+/// Packs a descriptor record's `(words[1], words[2])` into a single `u64` hash
+/// key (`words[0]` is only the view-record marker and not used by `view_at`).
+#[inline]
+fn listed_key(words: [u32; 3]) -> u64 {
+    (u64::from(words[2]) << 32) | u64::from(words[1])
+}
+
 struct ListViews {
     recording: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made_fast: std::collections::HashMap<u64, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
@@ -6752,7 +6858,14 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                heap,
+                step,
+                start,
+                made: Default::default(),
+                made_fast: Default::default(),
+            })
         }
     }
 
@@ -6768,20 +6881,27 @@ thread_local! {
 
 /// The view the record `words` names, as this thread made it for `recording`.
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+    let key = listed_key(words);
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
+        if let Some(m) = views.made_fast.get(&key) {
+            return Some(m.view.clone());
+        }
         views.made.get(&words).map(|m| m.view.clone())
     })
 }
 
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
+    let key = listed_key(words);
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
-        {
-            made.listed = listed;
+        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording) {
+            if let Some(made) = views.made_fast.get_mut(&key) {
+                made.listed = listed;
+            } else if let Some(made) = views.made.get_mut(&words) {
+                made.listed = listed;
+            }
         }
     });
 }
