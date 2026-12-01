@@ -67,6 +67,25 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// The console's protection bits of GPU access (`PAGE_GRAPHICS_*`, 0x800 to
+/// 0x40000).
+const GRAPHICS_PROTECTION: u32 = 0x7_f800;
+
+/// Whether memory the title asks for with XMem flags `flags` and protection
+/// `protect` can never be reached by the card: the flags' low two bits say
+/// `XMEM_CPU` (1; `XMEM_GRAPHICS` is 3, `XMEM_GRAPHICS_32BIT_ADDRESS` 7) and
+/// no GPU protection bit is asked.
+fn processor_only(flags: u64, protect: u32) -> bool {
+    flags & GRAPHICS == 1 && protect & GRAPHICS_PROTECTION == 0
+}
+
+/// `VICTORY_UNWATCHED_CPU=1` (default OFF): processor-only memory
+/// ([`processor_only`]) is allocated without `MEM_WRITE_WATCH`, avoiding
+/// kernel write-watch page tracking overhead on CPU-only title heaps.
+fn unwatched_cpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNWATCHED_CPU").is_some_and(|v| v != "0"))
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -128,13 +147,19 @@ pub extern "system" fn XMemVirtualAlloc(
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
+    let mut unwatched = false;
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
+        // watched (their physical-page views are copied whole). Memory the
+        // card never reaches need not be (`VICTORY_UNWATCHED_CPU=1`).
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            kind |= MEM_WRITE_WATCH;
+            if unwatched_cpu() && processor_only(flags, asked) {
+                unwatched = true;
+            } else {
+                kind |= MEM_WRITE_WATCH;
+            }
         }
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
@@ -179,6 +204,15 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && unwatched {
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            size,
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{asked:#x}"),
+            "processor-only title memory allocated without write watch (VICTORY_UNWATCHED_CPU=1)"
+        );
     }
     if !at.is_null() {
         victory_gpu::title_memory_protection(at as usize, size, asked);
@@ -2791,5 +2825,17 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn only_memory_the_card_never_reaches_is_processor_only() {
+        assert!(processor_only(0x181, 0x4));
+        assert!(!processor_only(0x183, 0x22004));
+        assert!(!processor_only(0x283, 0x2004));
+        assert!(!processor_only(0x283, 0x2404));
+        assert!(!processor_only(0x7, 0x2004));
+        assert!(!processor_only(0x1, 0x1004));
+        assert!(!processor_only(0x0, 0x4));
+        assert!(processor_only(0x4672_6564_0000_0181, 0x4));
     }
 }
