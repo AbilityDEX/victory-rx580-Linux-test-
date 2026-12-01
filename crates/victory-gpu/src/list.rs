@@ -1304,6 +1304,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        list.mark_gpu_work();
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);

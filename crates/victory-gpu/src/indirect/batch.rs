@@ -315,8 +315,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             } else if (kind == 12) {
                 wave_reset = job.x >> 16;
-                uint instances = record[0] * record[1] * record[2];
                 uint gblocks = job.w >> 16;
+                if (gblocks > 0 && hdr.w >= gblocks) {
+                    record[0] = min(record[0], hdr.w / gblocks);
+                }
+                uint instances = record[0] * record[1] * record[2];
                 need_blocks = (instances > 0 && gblocks > 0)
                     ? ((instances <= 0xffffffffu / gblocks) ? (instances * gblocks) : 0xffffffffu)
                     : 0u;

@@ -3885,6 +3885,7 @@ impl State {
             // `gpu` is the image's view in it and `cpu` the same view in a
             // heap the shaders do not see; the title writes the image here.
             unsafe { list.list.ClearUnorderedAccessViewFloat(gpu, cpu, &resource, &value, &[]) };
+            list.mark_uav_dirty();
         }
     }
 
