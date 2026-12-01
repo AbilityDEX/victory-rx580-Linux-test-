@@ -335,6 +335,23 @@ fn host_topology(topology: u32) -> u32 {
 
 /// Captured graphics root argument binding for a queued Polaris batched
 /// CS->GFX emulated mesh draw.
+/// Whether batched emulated-mesh draw bindings use the reusable flat arena on
+/// `State` (`VICTORY_EMU_ARENA=1` or live `@emu_arena=1`; default OFF),
+/// eliminating per-draw `Vec<GfxBind>` / `Vec<u32>` / `emu_batch` heap
+/// allocations on RX 580.
+fn emu_arena_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::EmuArena, "VICTORY_EMU_ARENA")
+}
+
+#[derive(Clone, Copy)]
+enum FlatGfxBind {
+    Constants { param: u32, start: u32, len: u16 },
+    Cbv { param: u32, gpu: u64 },
+    Srv { param: u32, gpu: u64 },
+    Uav { param: u32, gpu: u64 },
+    Table { param: u32, handle: D3D12_GPU_DESCRIPTOR_HANDLE },
+}
+
 enum GfxBind {
     Constants { param: u32, values: Vec<u32> },
     Cbv { param: u32, gpu: u64 },
@@ -349,6 +366,7 @@ enum GfxBind {
 enum BindTarget<'a> {
     Immediate { dst_compute: bool },
     Capture(&'a mut Vec<GfxBind>),
+    CaptureArena,
 }
 
 /// One emulated indirect mesh draw whose compute stage has already been
@@ -368,6 +386,8 @@ struct PendingEmuDraw {
     bounded: ID3D12Resource,
     draw_offset: u64,
     binds: Vec<GfxBind>,
+    /// `(start, len)` into `State::emu_flat_binds` when captured via `@emu_arena=1`.
+    flat_binds: (u32, u16),
     depth_read: bool,
     #[cfg(feature = "diagnostics")]
     note: String,
@@ -659,6 +679,11 @@ pub(crate) struct State {
     /// distinct `MeshEmuBuffers::slots` and whose GFX draws will replay
     /// together after a single batched `UAV -> NON_PIXEL_SRV` barrier.
     emu_batch: Vec<PendingEmuDraw>,
+    /// Reusable swap buffer for `emu_batch` when `@emu_arena=1` is active.
+    emu_batch_scratch: Vec<PendingEmuDraw>,
+    /// Reusable flat binding & root-constant arenas for `@emu_arena=1`.
+    emu_flat_binds: Vec<FlatGfxBind>,
+    emu_flat_consts: Vec<u32>,
     /// True while `emu_batch` holds `VICTORY_MESH_PACKED` GPU-bump-allocated draws.
     emu_packed: bool,
     /// Conservative CPU-side byte estimate of the current packed mesh wave.
@@ -1528,10 +1553,24 @@ impl State {
             return;
         }
         let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecMeshFallback);
-        let batch = std::mem::take(&mut self.emu_batch);
+        let reuse = emu_arena_on();
+        let mut batch = if reuse {
+            let mut b = std::mem::take(&mut self.emu_batch_scratch);
+            b.clear();
+            std::mem::swap(&mut self.emu_batch, &mut b);
+            b
+        } else {
+            std::mem::take(&mut self.emu_batch)
+        };
         self.emu_packed = false;
         self.emu_packed_est = 0;
         let Some(bufs) = crate::host::host().and_then(|h| h.mesh_emu_buffers()) else {
+            batch.clear();
+            if reuse {
+                self.emu_batch_scratch = batch;
+            }
+            self.emu_flat_binds.clear();
+            self.emu_flat_consts.clear();
             return;
         };
         let mut mask: u16 = 0;
@@ -1555,7 +1594,7 @@ impl State {
             // SAFETY: open list setting triangle list topology for batched emulated mesh draws.
             unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
         }
-        for d in batch {
+        for d in batch.drain(..) {
             let gfx_root_raw = d.gfx_root.as_raw() as usize;
             let gfx_pso_raw = d.gfx_pso.as_raw() as usize;
             // SAFETY: open list with live graphics root signature, PSO, captured bindings,
@@ -1569,6 +1608,54 @@ impl State {
                 if self.host_pipeline != gfx_pso_raw {
                     l.SetPipelineState(&d.gfx_pso);
                     self.host_pipeline = gfx_pso_raw;
+                }
+                if d.flat_binds.1 > 0 {
+                    let b_start = d.flat_binds.0 as usize;
+                    let b_end = b_start + usize::from(d.flat_binds.1);
+                    for &bind in &self.emu_flat_binds[b_start..b_end] {
+                        match bind {
+                            FlatGfxBind::Constants { param, start, len } => {
+                                let c_start = start as usize;
+                                let values = &self.emu_flat_consts[c_start..c_start + usize::from(len)];
+                                let hit = if values.len() <= 16 {
+                                    let mut buf = [0u32; 16];
+                                    buf[..values.len()].copy_from_slice(values);
+                                    self.state_cache.hit_or_set_root(false, param, CachedRoot::Constants(buf, values.len() as u8))
+                                } else {
+                                    self.state_cache.clear_root_slot(false, param);
+                                    false
+                                };
+                                if !hit {
+                                    l.SetGraphicsRoot32BitConstants(
+                                        param,
+                                        values.len() as u32,
+                                        values.as_ptr().cast(),
+                                        0,
+                                    );
+                                }
+                            }
+                            FlatGfxBind::Cbv { param, gpu } => {
+                                if !self.state_cache.hit_or_set_root(false, param, CachedRoot::Cbv(gpu)) {
+                                    l.SetGraphicsRootConstantBufferView(param, gpu);
+                                }
+                            }
+                            FlatGfxBind::Srv { param, gpu } => {
+                                if !self.state_cache.hit_or_set_root(false, param, CachedRoot::Srv(gpu)) {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            }
+                            FlatGfxBind::Uav { param, gpu } => {
+                                if !self.state_cache.hit_or_set_root(false, param, CachedRoot::Uav(gpu)) {
+                                    l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                                }
+                            }
+                            FlatGfxBind::Table { param, handle } => {
+                                if !self.state_cache.hit_or_set_root(false, param, CachedRoot::Table(handle.ptr)) {
+                                    l.SetGraphicsRootDescriptorTable(param, handle);
+                                }
+                            }
+                        }
+                    }
                 }
                 for bind in &d.binds {
                     match bind {
@@ -1633,6 +1720,11 @@ impl State {
         self.mesh_scissor(list, false);
         if needs_topo {
             self.restore_topology(list);
+        }
+        self.emu_flat_binds.clear();
+        self.emu_flat_consts.clear();
+        if reuse {
+            self.emu_batch_scratch = batch;
         }
     }
 
@@ -2401,6 +2493,15 @@ impl State {
                         values: values.to_vec(),
                     });
                 }
+                BindTarget::CaptureArena => {
+                    let start = self.emu_flat_consts.len() as u32;
+                    self.emu_flat_consts.extend_from_slice(values);
+                    self.emu_flat_binds.push(FlatGfxBind::Constants {
+                        param,
+                        start,
+                        len: values.len() as u16,
+                    });
+                }
             }
         }
         for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -2424,6 +2525,12 @@ impl State {
                             }
                             BindTarget::Capture(out) => {
                                 out.push(GfxBind::Srv {
+                                    param,
+                                    gpu: m.directory,
+                                });
+                            }
+                            BindTarget::CaptureArena => {
+                                self.emu_flat_binds.push(FlatGfxBind::Srv {
                                     param,
                                     gpu: m.directory,
                                 });
@@ -2452,6 +2559,9 @@ impl State {
                             }
                             BindTarget::Capture(out) => {
                                 out.push(GfxBind::Srv { param, gpu });
+                            }
+                            BindTarget::CaptureArena => {
+                                self.emu_flat_binds.push(FlatGfxBind::Srv { param, gpu });
                             }
                         },
                         None => once!("a shader picks buffers from a view heap that is not set"),
@@ -2514,6 +2624,13 @@ impl State {
                             out.push(GfxBind::Cbv { param, gpu });
                         }
                     }
+                    BindTarget::CaptureArena => {
+                        if srv {
+                            self.emu_flat_binds.push(FlatGfxBind::Srv { param, gpu });
+                        } else {
+                            self.emu_flat_binds.push(FlatGfxBind::Cbv { param, gpu });
+                        }
+                    }
                 }
             }
         }
@@ -2537,6 +2654,12 @@ impl State {
                         }
                         BindTarget::Capture(out) => {
                             out.push(GfxBind::Uav {
+                                param,
+                                gpu: m.faults,
+                            });
+                        }
+                        BindTarget::CaptureArena => {
+                            self.emu_flat_binds.push(FlatGfxBind::Uav {
                                 param,
                                 gpu: m.faults,
                             });
@@ -2625,6 +2748,7 @@ impl State {
                     }
                 },
                 BindTarget::Capture(out) => out.push(GfxBind::Uav { param, gpu }),
+                BindTarget::CaptureArena => self.emu_flat_binds.push(FlatGfxBind::Uav { param, gpu }),
             }
             return true;
         }
@@ -2683,6 +2807,7 @@ impl State {
                 }
             }
             BindTarget::Capture(out) => out.push(GfxBind::Table { param, handle }),
+            BindTarget::CaptureArena => self.emu_flat_binds.push(FlatGfxBind::Table { param, handle }),
         }
         true
     }
@@ -2773,6 +2898,7 @@ impl State {
                 }
             }
             BindTarget::Capture(out) => out.push(GfxBind::Table { param, handle }),
+            BindTarget::CaptureArena => self.emu_flat_binds.push(FlatGfxBind::Table { param, handle }),
         }
         true
     }
@@ -5342,12 +5468,27 @@ impl State {
                 }
                 let tested = if self.depth_state == DEPTH_READ { self.depth } else { 0 };
                 TESTED_DEPTH.set((tested, false));
-                let mut gfx_binds = Vec::with_capacity(8);
-                for stage in &p.stages {
-                    if !self.bind_stage(list, stage, false, &mut BindTarget::Capture(&mut gfx_binds)) {
-                        return false;
+                let (gfx_binds, flat_binds) = if emu_arena_on() {
+                    let b_start = self.emu_flat_binds.len() as u32;
+                    let c_start = self.emu_flat_consts.len();
+                    for stage in &p.stages {
+                        if !self.bind_stage(list, stage, false, &mut BindTarget::CaptureArena) {
+                            self.emu_flat_binds.truncate(b_start as usize);
+                            self.emu_flat_consts.truncate(c_start);
+                            return false;
+                        }
                     }
-                }
+                    let b_len = (self.emu_flat_binds.len() as u32 - b_start) as u16;
+                    (Vec::new(), (b_start, b_len))
+                } else {
+                    let mut gfx_binds = Vec::with_capacity(8);
+                    for stage in &p.stages {
+                        if !self.bind_stage(list, stage, false, &mut BindTarget::Capture(&mut gfx_binds)) {
+                            return false;
+                        }
+                    }
+                    (gfx_binds, (0, 0))
+                };
                 if crate::toggled!("VICTORY_MESH_BATCH_SYNC") {
                     list.twins_written();
                 }
@@ -5388,6 +5529,7 @@ impl State {
                     bounded,
                     draw_offset: at + crate::indirect::batch::MESH_PACKED_DRAW_OFFSET,
                     binds: gfx_binds,
+                    flat_binds,
                     depth_read,
                     #[cfg(feature = "diagnostics")]
                     note,
@@ -5620,17 +5762,32 @@ impl State {
                         0
                     };
                     TESTED_DEPTH.set((tested, false));
-                    let mut gfx_binds = Vec::with_capacity(8);
-                    for stage in &p.stages {
-                        if !self.bind_stage(
-                            list,
-                            stage,
-                            false,
-                            &mut BindTarget::Capture(&mut gfx_binds),
-                        ) {
-                            return false;
+                    let (gfx_binds, flat_binds) = if emu_arena_on() {
+                        let b_start = self.emu_flat_binds.len() as u32;
+                        let c_start = self.emu_flat_consts.len();
+                        for stage in &p.stages {
+                            if !self.bind_stage(list, stage, false, &mut BindTarget::CaptureArena) {
+                                self.emu_flat_binds.truncate(b_start as usize);
+                                self.emu_flat_consts.truncate(c_start);
+                                return false;
+                            }
                         }
-                    }
+                        let b_len = (self.emu_flat_binds.len() as u32 - b_start) as u16;
+                        (Vec::new(), (b_start, b_len))
+                    } else {
+                        let mut gfx_binds = Vec::with_capacity(8);
+                        for stage in &p.stages {
+                            if !self.bind_stage(
+                                list,
+                                stage,
+                                false,
+                                &mut BindTarget::Capture(&mut gfx_binds),
+                            ) {
+                                return false;
+                            }
+                        }
+                        (gfx_binds, (0, 0))
+                    };
                     if crate::toggled!("VICTORY_MESH_BATCH_SYNC") {
                         list.twins_written();
                     }
@@ -5648,8 +5805,6 @@ impl State {
                         l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, bufs.meta_gpu);
                         self.state_cache.clear_root_slot(true, emu.cs_out_uav_param);
                         self.state_cache.clear_root_slot(true, emu.cs_meta_uav_param);
-                    self.state_cache.clear_root_slot(true, emu.cs_out_uav_param);
-                    self.state_cache.clear_root_slot(true, emu.cs_meta_uav_param);
                         l.ExecuteIndirect(&dispatch_sig, 1, &bounded, at, None, 0);
                     }
                     #[cfg(feature = "diagnostics")]
@@ -5680,6 +5835,7 @@ impl State {
                         bounded,
                         draw_offset: at + draw_sub,
                         binds: gfx_binds,
+                        flat_binds,
                         depth_read,
                         #[cfg(feature = "diagnostics")]
                         note,
