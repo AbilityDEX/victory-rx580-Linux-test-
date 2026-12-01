@@ -14,7 +14,8 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Tone : register(b0) { float sharpen; };
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -29,10 +30,63 @@ V vs(uint id : SV_VertexID) {
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    if (sharpen > 0.0) {
+        uint sw, sh;
+        scene.GetDimensions(sw, sh);
+        float2 px = 1.0 / max(float2(sw, sh), 1.0);
+        // Authentic 9-tap (3x3) AMD FidelityFX CAS:
+        // a b c
+        // d e f
+        // g h i
+        float3 e = s.rgb;
+        float3 a = scene.SampleLevel(smooth_, v.uv + float2(-px.x, -px.y), 0).rgb;
+        float3 b = scene.SampleLevel(smooth_, v.uv + float2( 0.0,  -px.y), 0).rgb;
+        float3 c = scene.SampleLevel(smooth_, v.uv + float2( px.x, -px.y), 0).rgb;
+        float3 d = scene.SampleLevel(smooth_, v.uv + float2(-px.x,  0.0 ), 0).rgb;
+        float3 f = scene.SampleLevel(smooth_, v.uv + float2( px.x,  0.0 ), 0).rgb;
+        float3 g = scene.SampleLevel(smooth_, v.uv + float2(-px.x,  px.y), 0).rgb;
+        float3 h = scene.SampleLevel(smooth_, v.uv + float2( 0.0,   px.y), 0).rgb;
+        float3 i = scene.SampleLevel(smooth_, v.uv + float2( px.x,  px.y), 0).rgb;
+        // Soft min/max blending 5-tap cross and full 3x3 ring eliminates
+        // diagonal stairstepping and halos on high-contrast silhouettes.
+        float3 mn5 = min(min(d, e), min(f, min(b, h)));
+        float3 mn9 = min(mn5, min(min(a, c), min(g, i)));
+        float3 mn = 0.5 * (mn5 + mn9);
+        float3 mx5 = max(max(d, e), max(f, max(b, h)));
+        float3 mx9 = max(mx5, max(max(a, c), max(g, i)));
+        float3 mx = 0.5 * (mx5 + mx9);
+        float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+        // Peak lobe follows FidelityFX CAS (-1/8 at 0.0 up to -1/4.5 at 1.5).
+        float t = saturate(sharpen / 1.5);
+        float peak = -1.0 / lerp(8.0, 4.5, t);
+        float3 w = amp * peak * saturate(sharpen * 1.25);
+        s.rgb = saturate((e + (b + d + f + h) * w) / (1.0 + 4.0 * w));
+    }
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
+
+fn parse_sharpen(val: &str) -> f32 {
+    val.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 3.0))
+}
+
+/// Optional 9-tap AMD FidelityFX CAS sharpening (`VICTORY_SHARPEN`, e.g. `0.95`;
+/// `0` / unset disables).
+fn sharpen_constant() -> u32 {
+    static SHARP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHARP.get_or_init(|| {
+        let sharp = parse_sharpen(&std::env::var("VICTORY_SHARPEN").unwrap_or_default());
+        if sharp > 0.0 {
+            tracing::info!(sharp, "display composer CAS 9-tap sharpening active (VICTORY_SHARPEN)");
+        }
+        sharp.to_bits()
+    })
+}
 
 /// Whether a second presented plane is composed over the first
 /// (`VICTORY_PLANES`; on by default, `0` turns it off). It acts only when
@@ -180,7 +234,9 @@ impl Composer {
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetGraphicsRootDescriptorTable(0, gpu);
+            let sharp = sharpen_constant();
+            list.SetGraphicsRoot32BitConstants(0, 1, std::ptr::from_ref(&sharp).cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
