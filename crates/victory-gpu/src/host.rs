@@ -4290,6 +4290,9 @@ fn joins_asked() -> (usize, usize) {
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
+    if parts == 1 && crate::live_off!(crate::switch::LiveFlag::SubmitCoalesce, "VICTORY_SUBMIT_COALESCE") {
+        return (8, lists);
+    }
     (parts, lists)
 }
 
