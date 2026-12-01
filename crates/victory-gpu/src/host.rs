@@ -3107,6 +3107,29 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
+    /// Clears all collections in place (preserving heap capacities across list
+    /// resets) when `VICTORY_RESET_REUSE` / `@reset_reuse=1` is active.
+    fn clear_reuse(&mut self) {
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.copies.clear();
+        self.uploads.clear();
+        self.upload_bytes = 0;
+        self.kept.clear();
+        self.kept_seen.clear();
+        self.bound.clear();
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.textures.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
+    }
+
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
@@ -8580,7 +8603,11 @@ impl HostList {
         self.changed_something();
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        if crate::live_off!(crate::switch::LiveFlag::ResetReuse, "VICTORY_RESET_REUSE") {
+            self.deferred().clear_reuse();
+        } else {
+            *self.deferred() = Deferred::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();

@@ -1510,6 +1510,60 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        if crate::live_off!(crate::switch::LiveFlag::ResetReuse, "VICTORY_RESET_REUSE") {
+            if !self.dynamic.is_empty() {
+                if crate::descriptor::batch_free() {
+                    crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+                } else {
+                    for &(heap, first, n) in &self.dynamic {
+                        crate::descriptor::release_dynamic(heap, first, n, true);
+                    }
+                }
+                self.dynamic.clear();
+            }
+            self.pipeline = pipeline as usize;
+            self.heaps = [0; 2];
+            self.graphics.clear();
+            self.compute.clear();
+            self.vertex = [VertexView::default(); 32];
+            self.index = IndexView::default();
+            self.targets.clear();
+            self.depth = 0;
+            self.depth_state = 0;
+            self.topology = 0;
+            self.topology_set = false;
+            self.target_handles.clear();
+            self.depth_handle = 0;
+            self.targets_set = false;
+            self.host_targets = None;
+            self.viewports.clear();
+            self.scissors.clear();
+            self.blend = None;
+            self.stencil = None;
+            self.depth_bounds = None;
+            self.window = None;
+            self.batch = None;
+            #[cfg(feature = "diagnostics")]
+            self.user.clear();
+            self.ambient_tables.clear();
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+            self.fresh_tables.clear();
+            self.root_srv_slots.clear();
+            self.root_uav_slots.clear();
+            self.emu_batch.clear();
+            self.emu_batch_scratch.clear();
+            self.emu_flat_binds.clear();
+            self.emu_flat_consts.clear();
+            self.emu_packed = false;
+            self.emu_packed_est = 0;
+            self.tables_gone = false;
+            self.recording = 0;
+            self.state_cache.invalidate_all();
+            return;
+        }
         *self = State::default();
         self.pipeline = pipeline as usize;
     }

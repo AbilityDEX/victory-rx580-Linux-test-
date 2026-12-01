@@ -64,10 +64,15 @@ pub(crate) enum LiveFlag {
     EmuArena = 29,
     DescCopyBatch = 30,
     ParallelGather = 31,
+    // Task 14 Round 3 switches (recording CPU crusher):
+    ResetReuse = 32,
+    TargetsFast = 33,
+    ThinLockBatch = 34,
+    TableFastHash = 35,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 32;
+const LIVE_COUNT: usize = 36;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -103,6 +108,10 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("emu_arena", LiveFlag::EmuArena),
     ("desc_copy_batch", LiveFlag::DescCopyBatch),
     ("parallel_gather", LiveFlag::ParallelGather),
+    ("reset_reuse", LiveFlag::ResetReuse),
+    ("targets_fast", LiveFlag::TargetsFast),
+    ("thin_lock_batch", LiveFlag::ThinLockBatch),
+    ("table_fast_hash", LiveFlag::TableFastHash),
 ];
 
 #[cfg(windows)]
