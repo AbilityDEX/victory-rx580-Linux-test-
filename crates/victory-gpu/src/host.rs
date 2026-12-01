@@ -2759,6 +2759,13 @@ unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
+/// Whether `Host::card_take` checks `Host::card_ready` instead of locking
+/// `CARD_WORK` (`VICTORY_TAKE_UNLOCKED=1` or live `@take_unlocked=1`, default OFF).
+/// Ported from VIctory-reloaded `4d3eae21`.
+fn take_unlocked() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::TakeUnlocked, "VICTORY_TAKE_UNLOCKED")
+}
+
 /// The compare of a declared range of a copy in the card's memory with
 /// its bytes from before, one group per 64 KiB piece (cut at multiples of
 /// 64 KiB of title memory, as `Shadow::card_piece` cuts them): `differs`
@@ -5648,7 +5655,13 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
-        CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
+        if take_unlocked() {
+            if !self.card_ready() {
+                return None;
+            }
+        } else {
+            CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
+        }
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -5700,6 +5713,10 @@ impl Host {
         let mut looks = None;
         let mut up = None;
         if !dirty.is_empty() {
+            // Read each copy's hash buffer once so a concurrent `card_take`
+            // (with `take_unlocked()`) cannot split transitions and hash passes.
+            let befores: Vec<Option<ID3D12Resource>> =
+                dirty.iter().map(|(shadow, _)| shadow.card_sides().and_then(|(_, before, _)| before)).collect();
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -5729,7 +5746,7 @@ impl Host {
                             up = upq::send(self, &self.queue, &[(memory, 0, memory, used)], |_, _, _| {});
                         }
                         let from = up.as_ref().and_then(upq::Slot::bounce);
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), from);
+                        own.record(self, list, &dirty, &befores, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), from);
                     }
                     // With `upq`: the PC's bytes come into a buffer of ours
                     // on the copy queue, and this list copies them from
@@ -5747,8 +5764,8 @@ impl Host {
                             list.CopyBufferRegion(card, offset, bounce, at, bytes);
                         });
                     }
-                    for ((shadow, ranges), pages) in dirty.iter().zip(&masked) {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
+                    for (((shadow, ranges), pages), before) in dirty.iter().zip(&masked).zip(&befores) {
+                        let Some((staging, _, _)) = shadow.card_sides() else {
                             continue;
                         };
                         if own.is_none() && up.is_none() {
@@ -5792,12 +5809,12 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    if dirty.iter().any(|(s, _)| s.card_sides().is_some_and(|(_, b, _)| b.is_some())) {
+                    if befores.iter().any(Option::is_some) {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        for ((shadow, ranges), pages) in dirty.iter().zip(&masked) {
-                            let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
+                        for (((shadow, ranges), pages), before) in dirty.iter().zip(&masked).zip(&befores) {
+                            let (Some(before), size) = (before, shadow.card_hash_size()) else {
                                 continue;
                             };
                             // No twin (it cost the card the copy's size again,
