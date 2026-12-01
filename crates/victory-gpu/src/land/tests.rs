@@ -83,6 +83,47 @@ fn a_panicking_job_reaches_the_caller() {
     }
 }
 
+#[test]
+fn the_lockfree_pool_calls_every_number_once_and_propagates_panics() {
+    for threads in [1usize, 2, 4, 7] {
+        let pool = Pool::new("victory-land", threads);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    for round in 0..200usize {
+                        let count = round * 7 % 50;
+                        let calls: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+                        pool.each_with_mode(
+                            count,
+                            &|i| {
+                                calls[i].fetch_add(1, Ordering::Relaxed);
+                            },
+                            true,
+                        );
+                        assert!(calls.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+                    }
+                });
+            }
+        });
+    }
+    let pool = Pool::new("victory-land", 3);
+    for bad in 0..8usize {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.each_with_mode(8, &|i| assert_ne!(i, bad, "(expected)"), true);
+        }));
+        assert!(ran.is_err());
+        let n = AtomicUsize::new(0);
+        pool.each_with_mode(
+            20,
+            &|i| {
+                n.fetch_add(i, Ordering::Relaxed);
+            },
+            true,
+        );
+        assert_eq!(n.into_inner(), 190);
+    }
+}
+
 /// The order pieces are landed in holds every byte of every piece, under its
 /// copy, and no other; blocks come in order, pieces of several copies in one
 /// block stay in the order given, and jobs never cut a block.

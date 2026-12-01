@@ -69,10 +69,17 @@ pub(crate) enum LiveFlag {
     TargetsFast = 33,
     ThinLockBatch = 34,
     TableFastHash = 35,
+    // Task 17 (newest forks mine: ReVIctory, Hydra, Dark-Victory, Neo):
+    LockfreePools = 36,
+    ShadowFastLocks = 37,
+    ViewsFastKey = 38,
+    PsoFastWait = 39,
+    DropNoopRefresh = 40,
+    DepthTwinUav = 41,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 36;
+const LIVE_COUNT: usize = 42;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -112,6 +119,12 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("targets_fast", LiveFlag::TargetsFast),
     ("thin_lock_batch", LiveFlag::ThinLockBatch),
     ("table_fast_hash", LiveFlag::TableFastHash),
+    ("lockfree_pools", LiveFlag::LockfreePools),
+    ("shadow_fast_locks", LiveFlag::ShadowFastLocks),
+    ("views_fast_key", LiveFlag::ViewsFastKey),
+    ("pso_fast_wait", LiveFlag::PsoFastWait),
+    ("drop_noop_refresh", LiveFlag::DropNoopRefresh),
+    ("depth_twin_uav", LiveFlag::DepthTwinUav),
 ];
 
 #[cfg(windows)]
@@ -251,11 +264,21 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn live_flags_parse_and_override() {
-        super::read_live("@watch_words=1\n@placed_mirror=0\n");
+        super::read_live(
+            "@watch_words=1\n@placed_mirror=0\n@lockfree_pools=1\n@shadow_fast_locks=1\n@views_fast_key=1\n@pso_fast_wait=1\n@drop_noop_refresh=1\n@depth_twin_uav=1\n",
+        );
         assert!(super::live_or(super::LiveFlag::WatchWords, false));
         assert!(!super::live_or(super::LiveFlag::PlacedMirror, true));
         assert!(!super::live_or(super::LiveFlag::TakeUnlocked, false));
+        assert!(super::live_or(super::LiveFlag::LockfreePools, false));
+        assert!(super::live_or(super::LiveFlag::ShadowFastLocks, false));
+        assert!(super::live_or(super::LiveFlag::ViewsFastKey, false));
+        assert!(super::live_or(super::LiveFlag::PsoFastWait, false));
+        assert!(super::live_or(super::LiveFlag::DropNoopRefresh, false));
+        assert!(super::live_or(super::LiveFlag::DepthTwinUav, false));
         super::read_live("");
         assert!(!super::live_or(super::LiveFlag::WatchWords, false));
+        assert!(!super::live_or(super::LiveFlag::LockfreePools, false));
+        assert!(!super::live_or(super::LiveFlag::PsoFastWait, false));
     }
 }
