@@ -198,6 +198,69 @@ pub fn builder_fences() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
+/// Whether pixel shaders whose console `DB_SHADER_CONTROL` has bit 12
+/// (`DEPTH_BEFORE_SHADER`) set and that do not export depth or stencil ref
+/// emit DXIL `ForceEarlyDepthStencil` (`VICTORY_EARLY_DEPTH`, on by default;
+/// `=0` disables).
+///
+/// Without `[earlydepthstencil]`, D3D12 runs the depth test after a pixel
+/// shader that writes UAVs, so glass pre-pass UAV depth writes still happen
+/// for pixels occluded by hair/geometry. Selectively keyed per-shader in
+/// `victory-gpu::shader_cache`.
+pub fn early_depth() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel shader with console `db_shader_control` and declared
+/// depth/stencil outputs (`SV_Depth*` / `SV_StencilRef`) should set DXIL
+/// `ForceEarlyDepthStencil`.
+pub(crate) fn wants_early_depth(db_shader_control: u32, exports_depth_or_stencil: bool) -> bool {
+    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+    const Z_OR_STENCIL_EXPORT: u32 = 0x3;
+    (db_shader_control & DEPTH_BEFORE_SHADER) != 0
+        && (db_shader_control & Z_OR_STENCIL_EXPORT) == 0
+        && !exports_depth_or_stencil
+}
+
+/// Fast check for `victory-gpu::shader_cache`: returns `true` iff
+/// [`early_depth`] is enabled and `container` is a pixel shader whose output
+/// changes because of `ForceEarlyDepthStencil`. Non-pixel shaders return
+/// `false` from the DXIL header without decompressing native ISA.
+pub fn early_depth_affected(container: &[u8]) -> bool {
+    if !early_depth() {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or_else(|| c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    // DXIL program header word 0 high 16 bits: shader kind (0 = pixel).
+    let Some(word0) = dxil.data.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) else {
+        return false;
+    };
+    if (u32::from_le_bytes(word0) >> 16) != 0 {
+        return false;
+    }
+    if let Some(osg1) = c.part(FourCC::OSG1)
+        && let Ok(outputs) = signature(osg1.data)
+        && outputs.iter().any(|o| (17..=20).contains(&o.kind))
+    {
+        return false;
+    }
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs.into_iter().any(|p| match p.io {
+        crate::native::StageIo::Ps { db_shader_control, .. } => {
+            wants_early_depth(db_shader_control, false)
+        }
+        _ => false,
+    })
+}
+
 /// Whether the structure builder's accesses through its root views stay near
 /// them, and a size in a structure's header that cannot be one counts as none
 /// (`VICTORY_BVH_BOUNDS=0`: neither). Part of the translation: the shader
@@ -1017,7 +1080,7 @@ mod tests {
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
-    fn dump_dxil(container: &[u8]) -> Option<String> {
+    pub(super) fn dump_dxil(container: &[u8]) -> Option<String> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
@@ -3326,5 +3389,76 @@ mod barycentric_tests {
         assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
         assert_eq!(texcoord_mode(&raw_shader), 2);
         validate(&raw_shader);
+    }
+
+    #[test]
+    fn early_depth_decision_checks_bit12_and_exports() {
+        // Console glass pre-pass value: DB_SHADER_CONTROL = 0x01450 (bit 12 set, no Z/stencil export).
+        assert!(super::wants_early_depth(0x01450, false));
+        // Exporting SV_Depth / SV_StencilRef in OSG1 forbids ForceEarlyDepthStencil.
+        assert!(!super::wants_early_depth(0x01450, true));
+        // Z_EXPORT_ENABLE (bit 0) or STENCIL_TEST_VAL_EXPORT_ENABLE (bit 1) forbids it.
+        assert!(!super::wants_early_depth(0x01451, false));
+        assert!(!super::wants_early_depth(0x01452, false));
+        // Without bit 12 (DEPTH_BEFORE_SHADER), ForceEarlyDepthStencil is not set.
+        assert!(!super::wants_early_depth(0x00450, false));
+        assert!(!super::wants_early_depth(0, false));
+    }
+
+    #[test]
+    fn pixel_shader_with_depth_before_shader_emits_force_early_depth_stencil() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, S_ENDPGM];
+        let emit_with_db = |db_shader_control: u32| {
+            let native = super::NativeProgram {
+                stage: super::HwStage::Ps,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: crate::native::StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let osg1 = super::container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(super::FourCC::OSG1, &osg1)]);
+            let c = super::Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            super::emit(&c, &native, &p, &st, &io, &res).unwrap()
+        };
+        let without = emit_with_db(0x00450);
+        let with_early = emit_with_db(0x01450);
+        assert_ne!(without.dxil, with_early.dxil, "DB_SHADER_CONTROL bit 12 must change emitted DXIL flags");
+        // Verify DXIL validator / host D3D12 driver accepts the ForceEarlyDepthStencil PSO cleanly.
+        validate(&with_early);
+        if let (Some(text_without), Some(text_with)) = (
+            super::tests::dump_dxil(&without.dxil),
+            super::tests::dump_dxil(&with_early.dxil),
+        ) {
+            assert!(
+                text_with.contains("i32 0, i64 8") || text_with.contains("EarlyDepthStencil"),
+                "expected ForceEarlyDepthStencil (bit 3 = 8) in DXIL entry properties:\n{text_with}"
+            );
+            assert!(!text_without.contains("i32 0, i64 8"));
+        }
     }
 }

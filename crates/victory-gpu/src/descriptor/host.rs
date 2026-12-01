@@ -492,10 +492,10 @@ fn begun_before(view: &View) -> Option<u64> {
         return None;
     };
     let resource = resource as crate::object::This;
-    let texture = crate::resource::host_resource(resource)?;
-    let begun = crate::pool::begun_before(texture);
+    let copy = crate::resource::host_copy(resource)?;
+    let begun = crate::pool::begun_before(&copy.texture);
     if crate::resource::safe_texture_show()
-        && let Some(pending) = crate::resource::texture_upload_pending_after(resource)
+        && let Some(pending) = copy.upload_pending_after()
         && pending != u64::MAX
     {
         return Some(begun.map_or(pending, |b| b.max(pending)));
@@ -2391,6 +2391,7 @@ impl HostHeap {
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         let mut remade = 0;
+        let _making = super::enter_view_make();
         for slot in slots {
             let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
@@ -2484,6 +2485,7 @@ impl HostHeap {
     /// is shown. False: it shows it, or there is none.
     fn show_later(&self, index: u32, handle: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        let _making = super::enter_view_make();
         let key = record_key(handle);
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
@@ -2568,6 +2570,7 @@ impl HostHeap {
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        let _making = super::enter_view_make();
         let safe_show = crate::resource::safe_texture_show();
         if (show_after() || safe_show)
             && index < self.count
@@ -2635,6 +2638,7 @@ impl HostHeap {
             }
         }
         let mut flipped = 0;
+        let _making = super::enter_view_make();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -3044,6 +3048,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        let _making = super::enter_view_make();
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_some() {
             self.put(index);
@@ -3578,6 +3583,7 @@ impl HostHeap {
             return Some(view);
         }
         let held = self.made.lock(index);
+        let _making = super::enter_view_make();
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         #[cfg(feature = "diagnostics")]
@@ -4751,7 +4757,7 @@ fn make_twinned(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
                         buffer_uav(data as u64, len, uav_desc(desc), at, twin)
@@ -4774,26 +4780,33 @@ fn make_twinned(
             }
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
-            // host gives a depth texture none.
-            let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+            // host gives a depth texture none. Keep the owned `Arc<HostTexture>`
+            // alive across `CreateUnorderedAccessView` so a concurrent release
+            // or sweep cannot drop the D3D12 resource inside the driver.
+            let twin = crate::resource::twin_copy(resource)
+                .and_then(|twin| {
+                    let view = twin_uav(&twin.texture, desc.as_ref())?;
+                    Some((twin, view))
+                })
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
-                    let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    let twin = crate::resource::twin_plane_copy(resource)?;
+                    let view = twin_uav(&twin.texture, desc.as_ref())?;
+                    Some((twin, view))
                 });
-            let texture = match twin {
+            let held = match twin {
                 Some((twin, view)) => {
                     desc = Some(view);
                     twin
                 }
-                None => texture,
+                None => copy,
             };
+            let texture = &held.texture;
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
-            // SAFETY: a live texture and a slot of our heap.
+            // SAFETY: a live texture (kept alive by `held`) and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
                     texture,

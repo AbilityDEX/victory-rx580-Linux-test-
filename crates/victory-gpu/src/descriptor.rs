@@ -1632,6 +1632,91 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Whether released title resources invalidate their views first and wait for
+/// in-flight descriptor-slot makers before freeing (`VICTORY_SAFE_VIEW_DROP`,
+/// on by default; `=0` reverts to the previous ordering).
+pub(crate) fn safe_view_drop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAFE_VIEW_DROP").is_none_or(|v| v != "0"))
+}
+
+/// Per-thread cache-line-aligned counter of active descriptor-slot makers so
+/// recording threads have zero cross-core contention while `Drop for Resource`
+/// can drain all in-flight view mirrors before freeing the resource.
+#[repr(align(64))]
+struct MakerSlot(std::sync::atomic::AtomicUsize);
+
+struct ThreadMaker(std::sync::Arc<MakerSlot>);
+
+impl Drop for ThreadMaker {
+    fn drop(&mut self) {
+        let mut makers = VIEW_MAKERS.lock().unwrap_or_else(|e| e.into_inner());
+        makers.retain(|m| !std::sync::Arc::ptr_eq(m, &self.0));
+    }
+}
+
+static VIEW_MAKERS: std::sync::Mutex<Vec<std::sync::Arc<MakerSlot>>> =
+    std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    static MY_VIEW_MAKER: ThreadMaker = {
+        let slot = std::sync::Arc::new(MakerSlot(std::sync::atomic::AtomicUsize::new(0)));
+        VIEW_MAKERS.lock().unwrap_or_else(|e| e.into_inner()).push(slot.clone());
+        ThreadMaker(slot)
+    };
+}
+
+/// Active descriptor-slot maker scope: while held, `wait_view_makers` on other
+/// threads waits for this scope to finish before freeing a released `Resource`.
+pub(crate) struct ViewMakeGuard(std::sync::Arc<MakerSlot>);
+
+impl Drop for ViewMakeGuard {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Marks the current thread as actively making host descriptors from title views.
+/// Reentrant and lock-free on the hot path.
+pub(crate) fn enter_view_make() -> Option<ViewMakeGuard> {
+    if !safe_view_drop() {
+        return None;
+    }
+    let slot = MY_VIEW_MAKER.with(|m| m.0.clone());
+    slot.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Some(ViewMakeGuard(slot))
+}
+
+/// Waits until every other thread currently inside [`enter_view_make`] finishes
+/// (called in `Drop for Resource` right after [`forget`] marks its views stale).
+/// Skips the calling thread's own slot so reentrant drops cannot self-deadlock.
+pub(crate) fn wait_view_makers() {
+    if !safe_view_drop() {
+        return;
+    }
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    std::sync::atomic::fence(SeqCst);
+    let mine = MY_VIEW_MAKER.with(|m| m.0.clone());
+    let others: Vec<std::sync::Arc<MakerSlot>> = VIEW_MAKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|m| !std::sync::Arc::ptr_eq(m, &mine))
+        .cloned()
+        .collect();
+    for slot in others {
+        let mut spins = 0u32;
+        while slot.0.load(Acquire) != 0 {
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -2461,5 +2546,40 @@ mod tests {
             .filter(|s| s.1 == expected_res)
             .count();
         assert_eq!(shapes, 2, "exactly one SRV shape and one UAV shape despite dirty padding");
+    }
+
+    #[test]
+    fn wait_view_makers_drains_other_threads_without_self_deadlock() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Reentrant call on a thread already holding a guard must not deadlock.
+        {
+            let _nested = enter_view_make();
+            wait_view_makers();
+        }
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (e2, r2, f2) = (entered.clone(), release.clone(), finished.clone());
+        let worker = std::thread::spawn(move || {
+            let _guard = enter_view_make();
+            e2.store(true, Ordering::Release);
+            while !r2.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            f2.store(true, Ordering::Release);
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let r3 = release.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            r3.store(true, Ordering::Release);
+        });
+        wait_view_makers();
+        assert!(finished.load(Ordering::Acquire), "wait_view_makers returned before maker finished");
+        worker.join().unwrap();
+        releaser.join().unwrap();
     }
 }

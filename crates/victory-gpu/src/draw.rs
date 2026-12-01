@@ -4191,6 +4191,7 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
+                let _making = crate::descriptor::enter_view_make();
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
