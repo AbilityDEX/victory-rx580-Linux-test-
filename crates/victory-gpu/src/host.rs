@@ -10750,6 +10750,62 @@ fn wide_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
 }
 
+fn parallel_gather_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::ParallelGather, "VICTORY_PARALLEL_GATHER")
+}
+
+#[derive(Default)]
+struct ListWalk {
+    copies: Vec<(std::sync::Arc<crate::shadow::Shadow>, (usize, usize), (usize, usize), bool)>,
+    due: Vec<std::sync::Arc<crate::texture::Staging>>,
+}
+
+fn walk_list_steps(steps: &[Step], textures: bool) -> ListWalk {
+    let mut index: ByCopy<usize> = ByCopy::default();
+    let mut seen_tex: ByCopy<()> = ByCopy::default();
+    let mut out = ListWalk::default();
+    let mut last = usize::MAX;
+    for step in steps {
+        match step {
+            Step::Refresh(shadow, at, len) => {
+                let to = *at + *len;
+                let i = match out.copies.get(last) {
+                    Some(c) if std::sync::Arc::ptr_eq(&c.0, shadow) => last,
+                    _ => {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        *index.entry(key).or_insert_with(|| {
+                            out.copies.push((shadow.clone(), (usize::MAX, 0), (usize::MAX, 0), false));
+                            out.copies.len() - 1
+                        })
+                    }
+                };
+                last = i;
+                let entry = &mut out.copies[i];
+                entry.1 = (entry.1.0.min(*at), entry.1.1.max(to));
+                if !entry.3 {
+                    entry.2 = (entry.2.0.min(*at), entry.2.1.max(to));
+                }
+            }
+            Step::GpuWrite(shadow, ..) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let i = *index.entry(key).or_insert_with(|| {
+                    out.copies.push((shadow.clone(), (usize::MAX, 0), (usize::MAX, 0), false));
+                    out.copies.len() - 1
+                });
+                out.copies[i].3 = true;
+            }
+            Step::Texture(upload) if textures => {
+                let key = std::sync::Arc::as_ptr(&upload.staging) as usize;
+                if seen_tex.insert(key, ()).is_none() {
+                    out.due.push(upload.staging.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
@@ -10842,7 +10898,68 @@ impl Batch {
     /// the submission beginning at each of `parts`, made before the
     /// submission's asking: per copy, the span its refreshes ask about and
     /// what is refreshed in front of the steps; and the textures due.
+    ///
+    /// With `VICTORY_PARALLEL_GATHER=1` (`@parallel_gather=1`, live, default
+    /// OFF), collapses each list's steps in parallel on `victory-wide` when
+    /// `runs.len() >= 2` and total steps >= 512, then merges the compact
+    /// per-list summaries in exact submission order.
     fn gather(&mut self, runs: &[&HostList], parts: &[usize]) -> Walked {
+        if parallel_gather_on() && wide_refresh() && runs.len() >= 2 {
+            let total_steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+            if total_steps >= 512 {
+                #[derive(Clone, Copy)]
+                struct Lists(*const *const HostList, usize);
+                // SAFETY: `runs` and all referenced `HostList`s outlive `wide_each`.
+                unsafe impl Send for Lists {}
+                unsafe impl Sync for Lists {}
+                let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
+                let at = Lists(lists.as_ptr(), lists.len());
+                let results: std::sync::Arc<Vec<std::sync::Mutex<Option<ListWalk>>>> =
+                    std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
+                let out = results.clone();
+                let textures = wide_textures();
+                crate::shadow::wide_each(runs.len(), move |n| {
+                    let at = at;
+                    // SAFETY: `n < at.1` and `list` is live for the duration of `wide_each`.
+                    let list = unsafe { &**at.0.add(n) };
+                    debug_assert!(n < at.1);
+                    let walk = walk_list_steps(&list.deferred().copies, textures);
+                    *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(walk);
+                });
+                drop(lists);
+                let mut walked = Walked::default();
+                let mut part = 1u32;
+                for (n, slot) in results.iter().enumerate() {
+                    if parts.contains(&n) {
+                        part += 1;
+                    }
+                    let Some(lw) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                        continue;
+                    };
+                    for (shadow, asked_span, front_span, wrote) in lw.copies {
+                        let i = walked.place(&shadow);
+                        let c = &mut walked.copies[i];
+                        if let Some(asked) = &mut c.asked
+                            && asked_span.0 < asked_span.1
+                        {
+                            *asked = (asked.0.min(asked_span.0), asked.1.max(asked_span.1));
+                        }
+                        if c.given != part && front_span.0 < front_span.1 {
+                            c.front = (c.front.0.min(front_span.0), c.front.1.max(front_span.1));
+                        }
+                        if wrote {
+                            c.given = part;
+                        }
+                    }
+                    for staging in lw.due {
+                        if self.texture_due(&staging) {
+                            walked.due.push(staging);
+                        }
+                    }
+                }
+                return walked;
+            }
+        }
         let mut walked = Walked::default();
         let mut part = 1;
         for (n, list) in runs.iter().enumerate() {
