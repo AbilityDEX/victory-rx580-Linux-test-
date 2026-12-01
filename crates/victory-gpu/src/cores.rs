@@ -442,6 +442,121 @@ impl Priority {
     }
 }
 
+/// CPU-count-derived worker thread profile (`VICTORY_CPU_PROFILE=1`; env-only,
+/// default OFF). Any explicit `VICTORY_*_THREADS` / `VICTORY_DSTORAGE_WORKERS`
+/// env var still overrides its respective field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuProfile {
+    pub cpus: usize,
+    pub thin: usize,
+    pub land: usize,
+    pub map: usize,
+    pub wide: usize,
+    pub under: usize,
+    pub view_records: usize,
+    pub view_make: usize,
+    pub dstorage: usize,
+}
+
+impl CpuProfile {
+    pub const fn for_cpus(cpus: usize) -> Self {
+        match cpus {
+            0..=4 => Self {
+                cpus,
+                thin: 2,
+                land: 1,
+                map: 2,
+                wide: 1,
+                under: 2,
+                view_records: 2,
+                view_make: 2,
+                dstorage: 2,
+            },
+            5..=6 => Self {
+                cpus,
+                thin: 4,
+                land: 2,
+                map: 4,
+                wide: 2,
+                under: 3,
+                view_records: 3,
+                view_make: 2,
+                dstorage: 3,
+            },
+            7..=8 => Self {
+                cpus,
+                thin: 4,
+                land: 2,
+                map: 4,
+                wide: 2,
+                under: 4,
+                view_records: 4,
+                view_make: 3,
+                dstorage: 4,
+            },
+            9..=12 => Self {
+                cpus,
+                thin: 6,
+                land: 3,
+                map: 6,
+                wide: 3,
+                under: 4,
+                view_records: 4,
+                view_make: 3,
+                dstorage: 6,
+            },
+            13..=16 => Self {
+                cpus,
+                thin: 8,
+                land: 3,
+                map: 8,
+                wide: 4,
+                under: 6,
+                view_records: 6,
+                view_make: 4,
+                dstorage: 8,
+            },
+            _ => Self {
+                cpus,
+                thin: 8,
+                land: 4,
+                map: 8,
+                wide: 6,
+                under: 6,
+                view_records: 6,
+                view_make: 4,
+                dstorage: 8,
+            },
+        }
+    }
+}
+
+/// Returns the active [`CpuProfile`] when `VICTORY_CPU_PROFILE=1` is set, or
+/// `None` (stock defaults unchanged) when unset/0.
+pub fn cpu_profile() -> Option<CpuProfile> {
+    static PROFILE: std::sync::OnceLock<Option<CpuProfile>> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| {
+        if !std::env::var_os("VICTORY_CPU_PROFILE").is_some_and(|v| v == "1") {
+            return None;
+        }
+        let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
+        let p = CpuProfile::for_cpus(cpus);
+        tracing::info!(
+            cpus = p.cpus,
+            thin = p.thin,
+            land = p.land,
+            map = p.map,
+            wide = p.wide,
+            under = p.under,
+            view_records = p.view_records,
+            view_make = p.view_make,
+            dstorage = p.dstorage,
+            "CPU-count thread profile active (VICTORY_CPU_PROFILE=1)"
+        );
+        Some(p)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +612,21 @@ mod tests {
             (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
         assert_eq!(fast_sets(&sets, true), (0..16).collect::<Vec<_>>());
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cpu_profile_scales_cleanly_across_core_counts() {
+        let p4 = CpuProfile::for_cpus(4);
+        assert_eq!((p4.thin, p4.land, p4.map, p4.wide, p4.under, p4.view_records, p4.view_make, p4.dstorage), (2, 1, 2, 1, 2, 2, 2, 2));
+        let p6 = CpuProfile::for_cpus(6);
+        assert_eq!((p6.thin, p6.land, p6.map, p6.wide, p6.under, p6.view_records, p6.view_make, p6.dstorage), (4, 2, 4, 2, 3, 3, 2, 3));
+        let p8 = CpuProfile::for_cpus(8);
+        assert_eq!((p8.thin, p8.land, p8.map, p8.wide, p8.under, p8.view_records, p8.view_make, p8.dstorage), (4, 2, 4, 2, 4, 4, 3, 4));
+        let p12 = CpuProfile::for_cpus(12);
+        assert_eq!((p12.thin, p12.land, p12.map, p12.wide, p12.under, p12.view_records, p12.view_make, p12.dstorage), (6, 3, 6, 3, 4, 4, 3, 6));
+        let p16 = CpuProfile::for_cpus(16);
+        assert_eq!((p16.thin, p16.land, p16.map, p16.wide, p16.under, p16.view_records, p16.view_make, p16.dstorage), (8, 3, 8, 4, 6, 6, 4, 8));
+        let p24 = CpuProfile::for_cpus(24);
+        assert_eq!((p24.thin, p24.land, p24.map, p24.wide, p24.under, p24.view_records, p24.view_make, p24.dstorage), (8, 4, 8, 6, 6, 6, 4, 8));
     }
 }

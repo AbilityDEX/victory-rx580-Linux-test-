@@ -1470,9 +1470,19 @@ const WIDE: usize = 16;
 /// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
 fn asked_threads() -> Option<usize> {
     static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
+        let default = {
+            #[cfg(windows)]
+            {
+                victory_gpu::cpu_profile().map_or(8usize, |p| p.map)
+            }
+            #[cfg(not(windows))]
+            {
+                8usize
+            }
+        };
         match std::env::var("VICTORY_MAP_THREADS") {
             Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
+            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).clamp(1, 32)),
         }
     });
     *ASKED

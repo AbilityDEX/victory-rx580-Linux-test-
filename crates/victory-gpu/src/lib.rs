@@ -194,3 +194,7 @@ pub fn audio_enabled() -> bool {
         on
     })
 }
+
+/// CPU-count-derived worker thread profile (`VICTORY_CPU_PROFILE=1`; default OFF).
+#[cfg(windows)]
+pub use cores::{CpuProfile, cpu_profile};
