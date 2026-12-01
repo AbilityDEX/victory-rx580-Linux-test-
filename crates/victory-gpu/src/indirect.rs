@@ -50,6 +50,8 @@ pub(crate) mod batch;
 /// - `+32`: `DrawArguments` for `max_primitives == 128` (`384, gx, 0, 0`)
 /// - `+48`: `DrawArguments` for `emu_verts` (default `768` for `max_primitives == 256`, or custom)
 pub(crate) const EMU_MESH_KIND: u32 = 11;
+/// Packed GPU-bump-allocated emulated mesh record kind (`VICTORY_MESH_PACKED=1`).
+pub(crate) const MESH_PACKED_KIND: u32 = 12;
 pub(crate) const EMU_MESH_SLOT_BYTES: u32 = 64;
 
 const SOURCE: &str = r#"
@@ -448,7 +450,7 @@ fn min_stride(kind: u32) -> Option<u32> {
     match kind {
         0 => Some(16),
         1 => Some(20),
-        2 | 10 | EMU_MESH_KIND => Some(12),
+        2 | 10 | EMU_MESH_KIND | MESH_PACKED_KIND => Some(12),
         _ => None,
     }
 }
@@ -722,6 +724,24 @@ fn batch_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// The extended 8-source, 256-thread batched clamp pipeline (`VICTORY_INDIRECT_BATCH8=1`
+/// or `VICTORY_MESH_PACKED=1`).
+fn batch_clamp8() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE_8));
+            match made {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no 8-source batched argument clamp: falling back to 4-source");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
 /// the executions recorded after it, of `source` (a host copy's number and
 /// buffer) and of the `recent` ones after it. The table to add them to,
@@ -733,14 +753,35 @@ pub(crate) fn open_batch(
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
-    let c = batch_clamp()?;
-    let budget = list.budget()?;
-    let (jobs, at) = list.scratch(batch::TABLE)?;
-    let (dst, base, before) = list.batch_place()?;
+    let want8 = batch::batch8_on() || batch::mesh_packed_on();
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
+    if want8 && let Some(c8) = batch_clamp8() {
+        let budget = list.budget()?;
+        let (jobs, at) = list.scratch(batch::TABLE)?;
+        let (dst, base, before) = list.batch_place()?;
+        let mut ids = [0u64; batch::SOURCES_8];
+        let mut sources = [gpu(source.1)?; batch::SOURCES_8];
+        ids[0] = source.0;
+        let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES_8 - 1);
+        for (i, (id, buffer)) in others.enumerate() {
+            if let Some(addr) = gpu(buffer) {
+                list.keep(buffer);
+                (ids[i + 1], sources[i + 1]) = (*id, addr);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+        batch::record8(c8, &list.list, (&dst, before), budget, sources, jobs);
+        // SAFETY: the list's own upload memory of `batch::TABLE` bytes.
+        return Some((unsafe { batch::Table::new8(at, base, ids) }, dst));
+    }
+    let c = batch_clamp()?;
+    let budget = list.budget()?;
+    let (jobs, at) = list.scratch(batch::TABLE)?;
+    let (dst, base, before) = list.batch_place()?;
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];

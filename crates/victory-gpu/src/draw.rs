@@ -430,11 +430,16 @@ static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shad
 
 /// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
 fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
+    let cap = if crate::indirect::batch::batch8_on() || crate::indirect::batch::mesh_packed_on() {
+        crate::indirect::batch::SOURCES_8
+    } else {
+        crate::indirect::batch::SOURCES
+    };
     let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
     *copies = std::iter::once(first)
         .chain(&live)
-        .take(crate::indirect::batch::SOURCES)
+        .take(cap)
         .map(std::sync::Arc::downgrade)
         .collect();
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
