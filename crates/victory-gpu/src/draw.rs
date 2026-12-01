@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::host::{HostList, transition};
+use crate::skip_clear;
 use crate::indirect::uav_barrier;
 use crate::object::This;
 use crate::pipeline::host::{EmulatedMeshPipeline, HostPipeline, Stage};
@@ -354,6 +355,8 @@ enum BindTarget<'a> {
 /// recorded into `MeshEmuBuffers::slots[slot]` and whose graphics draw is
 /// deferred until the batch flushes.
 struct PendingEmuDraw {
+    /// Pixel count slot of the captured frame (`crate::draw_map`).
+    query: Option<u32>,
     slot: usize,
     gfx_root: ID3D12RootSignature,
     gfx_pso: ID3D12PipelineState,
@@ -1196,8 +1199,11 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| d.note.clone());
                 l.SetGraphicsRootShaderResourceView(d.vs_srv_param, bufs.slots[d.slot].1);
-                l.ExecuteIndirect(&d.draw_sig, 1, &d.bounded, d.draw_offset, None, 0);
             }
+            crate::draw_map::query_begin_at(l, d.query);
+            // SAFETY: as above.
+            unsafe { l.ExecuteIndirect(&d.draw_sig, 1, &d.bounded, d.draw_offset, None, 0) };
+            crate::draw_map::query_end_only(l, d.query);
             #[cfg(feature = "diagnostics")]
             let _ = d.pipeline_raw;
         }
@@ -3096,6 +3102,9 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            if skip_clear::on() {
+                self.clear_skipped_outputs(list);
+            }
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
@@ -3219,6 +3228,78 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
         })
+    }
+
+    /// `VICTORY_SKIP_CLEAR=1`: the images a skipped dispatch would have
+    /// written are cleared to "nothing here" instead of keeping whatever the
+    /// memory held. A skipped producer (clouds and fog) otherwise leaves its
+    /// volume unwritten and the passes that still read it (translucent glass
+    /// reading the air's light) show coloured garbage. Four-channel images get
+    /// (0, 0, 0, 1) (no light, all light through), the others 0; integer and
+    /// array images are left as they are. Each image once a frame.
+    fn clear_skipped_outputs(&mut self, list: &HostList) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if !p.compute {
+            return;
+        }
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        let places: Vec<(u8, u32)> = t
+            .used
+            .iter()
+            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+            .map(|u| (u.slot, u.table_offset_dwords))
+            .collect();
+        if places.is_empty() {
+            return;
+        }
+        self.ensure_descriptor_heaps(list, true);
+        for at in places {
+            let Some((desc, gpu, resource)) = self.table_uav(t, at) else {
+                continue;
+            };
+            let Some(value) = skip_clear::value(&desc) else {
+                skip_clear::note(&p.name, at, &desc, false);
+                continue;
+            };
+            if !skip_clear::first_this_frame(resource.as_raw() as usize) {
+                continue;
+            }
+            let Some(cpu) = skip_clear::cpu_view(&resource, &desc) else {
+                continue;
+            };
+            skip_clear::note(&p.name, at, &desc, true);
+            list.keep(&resource);
+            // SAFETY: an open list with the title's view heap bound (above);
+            // `gpu` is the image's view in it and `cpu` the same view in a
+            // heap the shaders do not see; the title writes the image here.
+            unsafe { list.list.ClearUnorderedAccessViewFloat(gpu, cpu, &resource, &value, &[]) };
+        }
+    }
+
+    /// [`Self::table_view`] for an unordered view, with its resource.
+    fn table_uav(
+        &self,
+        t: &crate::pipeline::Translated,
+        (slot, offset): (u8, u32),
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
+        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return None;
+        };
+        let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let start = self.user_value(true, slot, RootType::Table, 0);
+        let host = crate::resource::host_resource(resource as This)?;
+        // SAFETY: a live resource.
+        let desc = unsafe { host.GetDesc() };
+        let _ = t;
+        Some((desc, heap.gpu_handle((start + offset * 4) / 32), host.clone()))
     }
 
     /// The view a shader of the bound pipeline reads through a table, at
@@ -3565,6 +3646,9 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        if crate::draw_map::skip_draw() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
@@ -3595,7 +3679,10 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     // SAFETY: an open list with everything set.
+                    let q = crate::draw_map::query_begin(&list.list);
+                    // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    crate::draw_map::query_end(&list.list, q);
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -3752,8 +3839,11 @@ impl State {
                 if needs_topo {
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                 }
-                l.DrawInstanced(emu.max_primitives * 3, chunk, 0, 0);
             }
+            let q = crate::draw_map::query_begin(l);
+            // SAFETY: an open list with pass-through VS SRV, RT/DS states, and TRIANGLELIST topology set.
+            unsafe { l.DrawInstanced(emu.max_primitives * 3, chunk, 0, 0) };
+            crate::draw_map::query_end(l, q);
             self.mesh_scissor(list, false);
             // SAFETY: restore scratch buffer to UNORDERED_ACCESS.
             unsafe {
@@ -4227,6 +4317,9 @@ impl State {
         first_instance: u32,
     ) {
         self.clear_window(list);
+        if crate::draw_map::skip_draw() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -4243,11 +4336,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let q = crate::draw_map::query_begin(&list.list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::draw_map::query_end(&list.list, q);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
             if crate::draw_map::is_recording() {
@@ -4347,6 +4442,9 @@ impl State {
         first_instance: u32,
     ) {
         self.clear_window(list);
+        if crate::draw_map::skip_draw() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -4359,11 +4457,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let q = crate::draw_map::query_begin(&list.list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::draw_map::query_end(&list.list, q);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
             if crate::draw_map::is_recording() {
@@ -4511,6 +4611,10 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        // The skip test (`crate::draw_map::skip_draw`): draws only.
+        if kind != DISPATCH && crate::draw_map::skip_draw() {
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -4880,7 +4984,10 @@ impl State {
                     list.keep(&emu.cs_root);
                     list.keep(&dispatch_sig);
                     list.keep(&draw_sig);
+                    let query = crate::draw_map::alloc_query();
+                    crate::draw_map::set_last_query(query);
                     self.emu_batch.push(PendingEmuDraw {
+                        query,
                         slot,
                         gfx_root: p.root.clone(),
                         gfx_pso: p.pso.clone(),
@@ -5001,8 +5108,11 @@ impl State {
                     if needs_topo {
                         l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                     }
-                    l.ExecuteIndirect(&draw_sig, 1, &bounded, at + draw_sub, None, 0);
                 }
+                let q = crate::draw_map::query_begin(l);
+                // SAFETY: open list with pass-through VS SRV, pre-clamped DrawArguments at `at + draw_sub`.
+                unsafe { l.ExecuteIndirect(&draw_sig, 1, &bounded, at + draw_sub, None, 0) };
+                crate::draw_map::query_end(l, q);
                 self.mesh_scissor(list, false);
                 // SAFETY: restore scratch buffer to UNORDERED_ACCESS.
                 unsafe {
@@ -5174,8 +5284,11 @@ impl State {
                 if needs_topo {
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                 }
-                l.ExecuteIndirect(&draw_sig, 1, &bufs.meta_buf, 0, None, 0);
             }
+            let q = crate::draw_map::query_begin(l);
+            // SAFETY: open list, pass-through VS SRV + indirect draw args + TRIANGLELIST topology set.
+            unsafe { l.ExecuteIndirect(&draw_sig, 1, &bufs.meta_buf, 0, None, 0) };
+            crate::draw_map::query_end(l, q);
             self.mesh_scissor(list, false);
             // SAFETY: restore scratch buffers to UNORDERED_ACCESS.
             unsafe {
@@ -5242,6 +5355,8 @@ impl State {
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        let q = if kind == DISPATCH { None } else { crate::draw_map::query_begin(&list.list) };
+        // SAFETY: as above.
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
@@ -5252,6 +5367,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        crate::draw_map::query_end(&list.list, q);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }

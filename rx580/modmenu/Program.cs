@@ -20,6 +20,7 @@ static class W
     [DllImport("user32")] public static extern IntPtr CallNextHookEx(IntPtr h, int c, IntPtr w, IntPtr l);
     [DllImport("kernel32", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandleW(string n);
     [DllImport("user32")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] public static extern short GetAsyncKeyState(int vk);
     [DllImport("user32")] public static extern bool GetWindowRect(IntPtr h, out R r);
     [DllImport("user32")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
     [DllImport("user32", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
@@ -334,8 +335,15 @@ class Menu : Form
         if (c >= 0 && game != IntPtr.Zero && W.GetForegroundWindow() == game)
         {
             int vk = Marshal.ReadInt32(l);
-            bool ext = (Marshal.ReadInt32(l, 8) & 1) != 0;
+            int flags = Marshal.ReadInt32(l, 8);
+            bool ext = (flags & 1) != 0;
             bool down = w == (IntPtr)0x100 || w == (IntPtr)0x104;
+            // Alt / Ctrl / Win basiliyken (Alt+Tab, Ctrl+Shift+Esc, Win+...) hicbir tusu yutma: Windows'a gitsin.
+            bool sys = (flags & 0x20) != 0                                   // LLKHF_ALTDOWN
+                || (W.GetAsyncKeyState(0x11) & 0x8000) != 0                  // Ctrl
+                || (W.GetAsyncKeyState(0x5B) & 0x8000) != 0                  // sol Win
+                || (W.GetAsyncKeyState(0x5C) & 0x8000) != 0;                 // sag Win
+            if (sys) return W.CallNextHookEx(IntPtr.Zero, c, w, l);
             if (vk == 0x2D || vk == 0x60 || vk == 0x30 || vk == 0x77) // Insert, Numpad 0, ust sira 0, F8 (numpad'siz klavyeler)
             {
                 if (down) { open = !open; Visible = open; }

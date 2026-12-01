@@ -13,6 +13,16 @@ use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, Ty, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
+
+/// Whether pixel float colour outputs are held to the console's HDR range
+/// (`VICTORY_HDR_CLAMP=1`; off by default so the shader cache keeps its key,
+/// see `victory-gpu` shader_cache.rs).
+pub fn hdr_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_some_and(|v| v == "1"))
+}
+
+const HDR_MAX: f32 = 65024.0;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
@@ -4681,6 +4691,26 @@ impl<'a> Lower<'a> {
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
         self.s.m.cmp(c, pred::IUGT, abs, inf)
+    }
+
+    /// Holds a pixel float colour output to the console's HDR range
+    /// `[-65024, 65024]`, a NaN to the top (`VICTORY_HDR_CLAMP=1`). Values
+    /// above 65504 become +Inf in the host's 16-bit float targets, which the
+    /// title's temporal passes keep and its tonemap turns into coloured
+    /// glitter that builds up (car glass, lamps). Ported from
+    /// Marvisak/VIctory 1aa3c0fe (trustno1-coder/VIctory-NVIDIA 2e855b0,
+    /// aki-gta6/aki-runtime 01f6f31 via ProjectLeonida/mandy 1411b6c).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let lo = self.binary(35, f, min); // FMax
+        let hi = self.binary(36, lo, max); // FMin
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, max, hi)
     }
 
     /// The median of three. With a NaN among them the hardware gives the
@@ -13473,11 +13503,13 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
-            let (el_row, el_col, el_comp) = {
+            let (el_row, el_col, el_comp, el_kind) = {
                 let el = &mut elements(self, primitive)[id];
                 el.usage |= 1 << col;
-                (el.row, el.col, el.comp)
+                (el.row, el.col, el.comp, el.kind)
             };
+            // A pixel program's render target colour (kind 16).
+            let colour = !mesh && self.s.pixel && el_kind == 16;
             if let Some((_, out_uav, group_base, base_off, stride_dwords)) = emu_store {
                 if let Some(row) = el_row {
                     let flat = self.mesh_thread();
@@ -13509,13 +13541,16 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let (suffix, x) = match el_comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", f)
+                    (".f32", if colour { self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
             };
