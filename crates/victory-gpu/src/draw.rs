@@ -520,8 +520,12 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n, true);
+        if crate::descriptor::batch_free() {
+            crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+        } else {
+            for &(heap, first, n) in &self.dynamic {
+                crate::descriptor::release_dynamic(heap, first, n, true);
+            }
         }
     }
 }
@@ -535,6 +539,12 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        if crate::descriptor::batch_free() {
+            let mut released = Vec::new();
+            self.drain_tables(&mut released);
+            crate::descriptor::release_dynamic_batch(&released, false);
+            return;
+        }
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -545,6 +555,24 @@ impl State {
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n, false);
         }
+        self.fresh_tables.clear();
+        self.recording = 0;
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = true;
+    }
+
+    /// Moves this list's dynamic slot allocations into `out` so a whole
+    /// submission landing can release them under a single heap lock.
+    pub(crate) fn drain_tables(&mut self, out: &mut Vec<(usize, u32, u32)>) {
+        if self.tables_gone && self.dynamic.is_empty() {
+            return;
+        }
+        if self.tables_gone {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
+        }
+        out.extend(self.dynamic.drain(..));
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();

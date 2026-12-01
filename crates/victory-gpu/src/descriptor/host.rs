@@ -3045,6 +3045,65 @@ impl HostHeap {
         }
     }
 
+    /// Gives back many `(first, n)` dynamic slot ranges under a single lock
+    /// acquisition, eliminating per-table mutex contention with recording
+    /// threads during submission landing (`VICTORY_BATCH_FREE=1`).
+    pub(crate) fn release_many(&self, ranges: &[(u32, u32)], discarded: bool) {
+        if ranges.is_empty() {
+            return;
+        }
+        let clear_discarded = discarded
+            && self
+                .texture_pressure
+                .load(std::sync::atomic::Ordering::Relaxed);
+        let mut resources = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut given_total = 0u32;
+            for &(first, n) in ranges {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let end = (at + n).min(self.dynamic) as usize;
+                if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                    let given = slots.iter().filter(|taken| **taken).count() as u32;
+                    if clear_discarded && given != 0 {
+                        let count = slots.len() as u32;
+                        if let (Some(block), Some(host)) = (&self.null_views, host()) {
+                            // SAFETY: this heap holds the initialized null block.
+                            let source = unsafe { block.GetCPUDescriptorHandleForHeapStart() };
+                            self.copy_nulls(
+                                host,
+                                source,
+                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                first,
+                                count,
+                            );
+                        } else {
+                            for index in first..first + count {
+                                null_view(self.cpu(index));
+                            }
+                        }
+                        resources.extend(
+                            self.kept[first as usize..first as usize + count as usize]
+                                .iter()
+                                .filter_map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take()),
+                        );
+                    }
+                    given_total += given;
+                    slots.fill(false);
+                }
+            }
+            if given_total > 0 {
+                self.free.fetch_add(given_total, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if !resources.is_empty() {
+            crate::host::retire(resources);
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {

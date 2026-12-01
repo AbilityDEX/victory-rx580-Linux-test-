@@ -985,6 +985,20 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// Whether dynamic descriptor table releases are batched per landing / list
+/// under a single heap lock (`VICTORY_BATCH_FREE=1`; off by default).
+#[cfg(windows)]
+pub(crate) fn batch_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BATCH_FREE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("batched dynamic descriptor frees active (VICTORY_BATCH_FREE=1)");
+        }
+        on
+    })
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
@@ -995,6 +1009,44 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32, discarded: bool) 
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n, discarded);
+    }
+}
+
+/// Gives back a batch of `(heap, first, n)` dynamic slot ranges with a single
+/// `SHADER_HEAPS` read lock and one heap lock per distinct `heap`.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)], discarded: bool) {
+    if items.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // Fast path: nearly all dynamic tables belong to the single view heap.
+    let first_heap = items[0].0;
+    if items.iter().all(|&(h, _, _)| h == first_heap) {
+        if heaps.iter().any(|&(_, _, h)| h == first_heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(first_heap as *const Heap) }.host.get()
+        {
+            let ranges: Vec<(u32, u32)> = items.iter().map(|&(_, f, n)| (f, n)).collect();
+            host.release_many(&ranges, discarded);
+        }
+        return;
+    }
+    let mut grouped: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
+    for &(heap, first, n) in items {
+        if let Some(entry) = grouped.iter_mut().find(|(h, _)| *h == heap) {
+            entry.1.push((first, n));
+        } else {
+            grouped.push((heap, vec![(first, n)]));
+        }
+    }
+    for (heap, ranges) in grouped {
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_many(&ranges, discarded);
+        }
     }
 }
 

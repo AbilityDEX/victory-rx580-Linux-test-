@@ -165,6 +165,21 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// keeps them: its state goes with its last part.
 #[cfg(windows)]
 pub(crate) fn tables_done(lists: &[This]) {
+    if crate::descriptor::batch_free() {
+        let mut released = Vec::new();
+        for &this in lists {
+            if this.is_null() {
+                continue;
+            }
+            // SAFETY: the title passes our lists.
+            let list = unsafe { &*this.cast::<List>() };
+            if list.earlier.is_empty() {
+                list.state.lock().unwrap_or_else(|e| e.into_inner()).drain_tables(&mut released);
+            }
+        }
+        crate::descriptor::release_dynamic_batch(&released, false);
+        return;
+    }
     for &this in lists {
         if this.is_null() {
             continue;
@@ -209,6 +224,12 @@ impl Detached {
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+    }
+
+    /// Collects this list's dynamic descriptor slots into `out` for batched
+    /// release across a whole landing (`VICTORY_BATCH_FREE=1`).
+    pub(crate) fn drain_tables(&mut self, out: &mut Vec<(usize, u32, u32)>) {
+        self._state.drain_tables(out);
     }
 }
 

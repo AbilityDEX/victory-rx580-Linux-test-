@@ -6367,6 +6367,8 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        let batch_free = crate::descriptor::batch_free();
+        let mut released_tables = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
@@ -6384,8 +6386,14 @@ impl Host {
                     if let Some(pb) = flight.prelude_batch {
                         give_prelude_batch(flight.number, pb);
                     }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
+                    if batch_free {
+                        for detached in &mut flight.lists {
+                            detached.drain_tables(&mut released_tables);
+                        }
+                    } else {
+                        for detached in &mut flight.lists {
+                            detached.release_tables();
+                        }
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -6399,6 +6407,10 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
+        }
+        if !released_tables.is_empty() {
+            crate::descriptor::release_dynamic_batch(&released_tables, false);
+            telling = crate::land::spent(crate::land::stat::READ_BACKS, telling);
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
@@ -6998,6 +7010,8 @@ impl Host {
             // In the order given: what tells the title the card is done.
             let mut last = 0;
             let mut landed = Vec::new();
+            let batch_free = crate::descriptor::batch_free();
+            let mut released_tables = Vec::new();
             for item in items {
                 match item {
                     Late::Run(mut flight) => {
@@ -7011,14 +7025,23 @@ impl Host {
                         if let Some(pb) = flight.prelude_batch {
                             give_prelude_batch(flight.number, pb);
                         }
-                        for detached in &mut flight.lists {
-                            detached.release_tables();
+                        if batch_free {
+                            for detached in &mut flight.lists {
+                                detached.drain_tables(&mut released_tables);
+                            }
+                        } else {
+                            for detached in &mut flight.lists {
+                                detached.release_tables();
+                            }
                         }
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                     Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
                 }
+            }
+            if !released_tables.is_empty() {
+                crate::descriptor::release_dynamic_batch(&released_tables, false);
             }
             if last > 0 {
                 FINISHED.store(last, Ordering::Release);
