@@ -446,6 +446,15 @@ pub(crate) fn cut_list(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+/// Whether a submitted title command list leaves `list.host == None` until its
+/// next `Reset` instead of holding an idle host list (`VICTORY_LAZY_LISTS=1` or
+/// live `@lazy_lists=1`; default OFF). Ported from Echidna `0d3e854` (saves
+/// ~640 MB median / ~1 GB peak RAM on 16 GB PCs).
+#[cfg(windows)]
+fn lazy_lists() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::LazyLists, "VICTORY_LAZY_LISTS")
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a new, closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
@@ -483,15 +492,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         if host_list(this).is_some_and(|h| h.parked()) {
             continue;
         }
-        // The title's next call on its list is a reset, which wants it
-        // closed.
-        let Some(fresh) = closed_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let taken = if lazy_lists() {
+            list.host.take()
+        } else {
+            // The title's next call on its list is a reset, which wants it closed.
+            let Some(fresh) = closed_list() else {
+                continue;
+            };
+            list.host.replace(fresh)
+        };
+        let Some(host) = taken else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -559,16 +572,24 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         if host_list(this).is_some_and(|h| h.parked()) {
             continue;
         }
-        // The title's next call on its list is a reset, which wants it
-        // closed.
-        let Some(fresh) = closed_list() else {
-            continue;
+        let fresh = if lazy_lists() {
+            None
+        } else {
+            // The title's next call on its list is a reset, which wants it closed.
+            let Some(fresh) = closed_list() else {
+                continue;
+            };
+            Some(fresh)
         };
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let taken = match fresh {
+                Some(fresh) => (*list).host.replace(fresh),
+                None => (*list).host.take(),
+            };
+            let Some(host) = taken else {
                 continue;
             };
             let uploads =
@@ -770,6 +791,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.host.is_none()
+            && let Some(fresh) = closed_list()
+        {
+            list.host = Some(fresh);
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
