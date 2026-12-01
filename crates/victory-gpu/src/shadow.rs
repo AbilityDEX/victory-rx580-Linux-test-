@@ -1120,7 +1120,35 @@ impl Flights {
 /// later flight at this moment, and a store there, even of the value just
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
+/// Whether copy-back diff/merge loops use runtime-dispatched 256-bit AVX2 SIMD
+/// and thread-local scratch buffers (`VICTORY_SIMD_COPYBACK=1` or live
+/// `@simd_copy_back=1`; default OFF).
+fn simd_copy_back() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::SimdCopyBack, "VICTORY_SIMD_COPYBACK")
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx2() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+thread_local! {
+    /// Reusable scratch buffer eliminating per-piece `Vec<u8>` heap allocations
+    /// in copy-back/merge hot paths when `@simd_copy_back=1` is active.
+    static WAS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if simd_copy_back() && has_avx2() {
+        // SAFETY: `has_avx2()` checked runtime AVX2 support.
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -1130,6 +1158,92 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
         *h = (*h & !wrote) | (*n & wrote);
     }
     differs != 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let n = now.len().min(held.len()).min(title.len());
+    let mut i = 0usize;
+    let mut acc = _mm256_setzero_si256();
+    let (np, hp, tp) = (now.as_ptr(), held.as_mut_ptr(), title.as_mut_ptr());
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n <= slice.len()`, unaligned loads/stores.
+        unsafe {
+            let vn = _mm256_loadu_si256(np.add(i) as *const __m256i);
+            let vh = _mm256_loadu_si256(hp.add(i) as *const __m256i);
+            let vt = _mm256_loadu_si256(tp.add(i) as *const __m256i);
+            let eq = _mm256_cmpeq_epi8(vn, vh);
+            let merged = _mm256_blendv_epi8(vn, vt, eq);
+            acc = _mm256_or_si256(acc, _mm256_xor_si256(merged, vt));
+            _mm256_storeu_si256(tp.add(i) as *mut __m256i, merged);
+            _mm256_storeu_si256(hp.add(i) as *mut __m256i, vn);
+        }
+        i += 32;
+    }
+    let mut differs = _mm256_testz_si256(acc, acc) == 0;
+    if i < n {
+        differs |= merge_piece_scalar(&now[i..n], &mut held[i..n], &mut title[i..n]);
+    }
+    differs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn card_merge_loop_avx2(title: &mut [u8], gpu: &[u8], old: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let n = title.len().min(gpu.len()).min(old.len());
+    let mut i = 0usize;
+    let mut acc = _mm256_setzero_si256();
+    let (tp, gp, op) = (title.as_mut_ptr(), gpu.as_ptr(), old.as_mut_ptr());
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n <= slice.len()`.
+        unsafe {
+            let vt = _mm256_loadu_si256(tp.add(i) as *const __m256i);
+            let vg = _mm256_loadu_si256(gp.add(i) as *const __m256i);
+            let vo = _mm256_loadu_si256(op.add(i) as *const __m256i);
+            let eq = _mm256_cmpeq_epi8(vg, vo);
+            let merged = _mm256_blendv_epi8(vg, vt, eq);
+            acc = _mm256_or_si256(acc, _mm256_xor_si256(merged, vt));
+            _mm256_storeu_si256(tp.add(i) as *mut __m256i, merged);
+            _mm256_storeu_si256(op.add(i) as *mut __m256i, merged);
+        }
+        i += 32;
+    }
+    let mut differs = _mm256_testz_si256(acc, acc) == 0;
+    let mut tail_diff = 0u8;
+    for ((t, g), o) in title[i..n].iter_mut().zip(&gpu[i..n]).zip(old[i..n].iter_mut()) {
+        let wrote = if *g != *o { 0xffu8 } else { 0 };
+        let merged = (*t & !wrote) | (*g & wrote);
+        tail_diff |= merged ^ *t;
+        *t = merged;
+        *o = merged;
+    }
+    differs |= tail_diff != 0;
+    differs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn xor_bytes_avx2(a: &[u8], b: &[u8], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len()).min(out.len());
+    let mut i = 0usize;
+    let (ap, bp, op) = (a.as_ptr(), b.as_ptr(), out.as_mut_ptr());
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`.
+        unsafe {
+            let va = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let vb = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+            _mm256_storeu_si256(op.add(i) as *mut __m256i, _mm256_xor_si256(va, vb));
+        }
+        i += 32;
+    }
+    while i < n {
+        out[i] = a[i] ^ b[i];
+        i += 1;
+    }
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -1442,6 +1556,15 @@ const DIFF_CHUNK: usize = 32;
 
 /// Where `a` and `b` first differ within their common length.
 fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if simd_copy_back() && has_avx2() {
+        // SAFETY: `has_avx2()` checked runtime AVX2 support.
+        return unsafe { first_difference_avx2(a, b) };
+    }
+    first_difference_scalar(a, b)
+}
+
+fn first_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -1452,8 +1575,45 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn first_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let len = a.len().min(b.len());
+    let mut i = 0usize;
+    let (ap, bp) = (a.as_ptr(), b.as_ptr());
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len`.
+        let diff = unsafe {
+            let va = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let vb = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32)
+        };
+        if diff != 0 {
+            return Some(i + diff.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    while i < len {
+        if a[i] != b[i] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Where `a` and `b` last differ within their common length.
 fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if simd_copy_back() && has_avx2() {
+        // SAFETY: `has_avx2()` checked runtime AVX2 support.
+        return unsafe { last_difference_avx2(a, b) };
+    }
+    last_difference_scalar(a, b)
+}
+
+fn last_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -1466,6 +1626,34 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         .zip(&b_chunks[chunk])
         .rposition(|(x, y)| x != y)
         .map(|i| chunk * DIFF_CHUNK + i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn last_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let len = a.len().min(b.len());
+    let aligned = len & !31;
+    for i in (aligned..len).rev() {
+        if a[i] != b[i] {
+            return Some(i);
+        }
+    }
+    let mut i = aligned;
+    let (ap, bp) = (a.as_ptr(), b.as_ptr());
+    while i >= 32 {
+        i -= 32;
+        // SAFETY: `i + 32 <= len`.
+        let diff = unsafe {
+            let va = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let vb = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32)
+        };
+        if diff != 0 {
+            return Some(i + 31 - diff.leading_zeros() as usize);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1506,6 +1694,97 @@ mod difference_tests {
         b[64] = 1;
         assert_eq!(first_difference(&b, &a), Some(32));
         assert_eq!(last_difference(&a, &b), Some(64));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_copy_back_matches_scalar() {
+        if !super::has_avx2() {
+            return;
+        }
+        let mut seed = 0x517cc1b727220a95u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for &len in &[0usize, 1, 7, 15, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, 128, 129, 257, 513] {
+            let old: Vec<u8> = (0..len + 3).map(|_| next() as u8).collect();
+            let mut host = old.clone();
+            let mut title = old.clone();
+            for i in 0..len + 3 {
+                let r = next() % 11;
+                if r == 0 || r == 1 {
+                    host[i] ^= (next() as u8) | 1;
+                }
+                if r == 1 || r == 2 {
+                    title[i] ^= (next() as u8) | 1;
+                }
+            }
+            for off in 0..3 {
+                let o = &old[off..off + len];
+                let h = &host[off..off + len];
+                let t = &title[off..off + len];
+                // 1. first_difference & last_difference
+                assert_eq!(
+                    unsafe { super::first_difference_avx2(h, o) },
+                    super::first_difference_scalar(h, o),
+                    "first_difference len={len} off={off}"
+                );
+                assert_eq!(
+                    unsafe { super::last_difference_avx2(h, o) },
+                    super::last_difference_scalar(h, o),
+                    "last_difference len={len} off={off}"
+                );
+                // 2. merge_piece
+                let (mut h1, mut t1) = (o.to_vec(), t.to_vec());
+                let (mut h2, mut t2) = (o.to_vec(), t.to_vec());
+                let r1 = super::merge_piece_scalar(h, &mut h1, &mut t1);
+                let r2 = unsafe { super::merge_piece_avx2(h, &mut h2, &mut t2) };
+                assert_eq!((r2, &h2, &t2), (r1, &h1, &t1), "merge_piece len={len} off={off}");
+                // 3. card_merge_loop_avx2
+                let (mut t1, mut o1) = (t.to_vec(), o.to_vec());
+                let (mut t2, mut o2) = (t.to_vec(), o.to_vec());
+                let mut d1 = 0u8;
+                for ((tt, gg), oo) in t1.iter_mut().zip(h).zip(o1.iter_mut()) {
+                    let w = if *gg != *oo { 0xffu8 } else { 0 };
+                    let m = (*tt & !w) | (*gg & w);
+                    d1 |= m ^ *tt;
+                    *tt = m;
+                    *oo = m;
+                }
+                let d2 = unsafe { super::card_merge_loop_avx2(&mut t2, h, &mut o2) };
+                assert_eq!((d2, &t2, &o2), (d1 != 0, &t1, &o1), "card_merge len={len} off={off}");
+                // 4. back_piece_merge_avx2 + xor_bytes_avx2
+                let (mut t1, mut h1, mut m1, mut r1) = (t.to_vec(), h.to_vec(), vec![0u8; len], Vec::new());
+                let (mut t2, mut h2, mut m2, mut r2) = (t.to_vec(), h.to_vec(), vec![0u8; len], Vec::new());
+                let mut diff1 = 0u8;
+                for (((tt, hh), oo), mm) in t1.iter_mut().zip(h1.iter_mut()).zip(o).zip(m1.iter_mut()) {
+                    let gpu = if (*hh != *oo) & (*tt == *oo) { 0xffu8 } else { 0 };
+                    let merged = (*tt & !gpu) | (*hh & gpu);
+                    *mm = merged ^ *tt;
+                    diff1 |= *mm;
+                    *tt = merged;
+                    *hh = merged;
+                }
+                if diff1 != 0 {
+                    let mut i = 0;
+                    while i < len {
+                        while i < len && m1[i] == 0 { i += 1; }
+                        let s = i;
+                        while i < len && m1[i] != 0 { i += 1; }
+                        if i > s { r1.push((s, i - s)); }
+                    }
+                }
+                let any2 = unsafe { super::back_piece_merge_avx2(&mut t2, &mut h2, o, &mut m2, &mut r2) };
+                assert_eq!(any2, diff1 != 0, "back_piece any len={len} off={off}");
+                assert_eq!((&t2, &h2, &m2, &r2), (&t1, &h1, &m1, &r1), "back_piece len={len} off={off}");
+                let mut x2 = vec![0u8; len];
+                unsafe { super::xor_bytes_avx2(&t2, &m2, &mut x2) };
+                assert_eq!(x2, t, "xor_bytes recovers original title len={len} off={off}");
+            }
+        }
     }
 }
 
@@ -2093,6 +2372,11 @@ fn back_piece(
     // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
     mask.clear();
     mask.resize(n, 0);
+    #[cfg(target_arch = "x86_64")]
+    if simd_copy_back() && has_avx2() {
+        // SAFETY: `has_avx2()` checked runtime AVX2 support.
+        return unsafe { back_piece_merge_avx2(title, host, old, mask, runs) }.then_some((first, n));
+    }
     let mut differs = 0u8;
     for (((t, h), o), m) in title.iter_mut().zip(host.iter_mut()).zip(old).zip(mask.iter_mut()) {
         let gpu = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
@@ -2119,6 +2403,102 @@ fn back_piece(
         }
     }
     Some((first, n))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn back_piece_merge_avx2(
+    title: &mut [u8],
+    host: &mut [u8],
+    old: &[u8],
+    mask: &mut [u8],
+    runs: &mut Vec<(usize, usize)>,
+) -> bool {
+    use std::arch::x86_64::*;
+    let n = title.len().min(host.len()).min(old.len()).min(mask.len());
+    let zero = _mm256_setzero_si256();
+    let (tp, hp, op, mp) = (title.as_mut_ptr(), host.as_mut_ptr(), old.as_ptr(), mask.as_mut_ptr());
+    let mut i = 0usize;
+    let mut in_run = false;
+    let mut run_start = 0usize;
+    let mut any_diff = false;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n`.
+        let changed = unsafe {
+            let vt = _mm256_loadu_si256(tp.add(i) as *const __m256i);
+            let vh = _mm256_loadu_si256(hp.add(i) as *const __m256i);
+            let vo = _mm256_loadu_si256(op.add(i) as *const __m256i);
+            let eq_ho = _mm256_cmpeq_epi8(vh, vo);
+            let eq_to = _mm256_cmpeq_epi8(vt, vo);
+            let gpu = _mm256_andnot_si256(eq_ho, eq_to);
+            let merged = _mm256_blendv_epi8(vt, vh, gpu);
+            let diff = _mm256_xor_si256(merged, vt);
+            _mm256_storeu_si256(mp.add(i) as *mut __m256i, diff);
+            _mm256_storeu_si256(tp.add(i) as *mut __m256i, merged);
+            _mm256_storeu_si256(hp.add(i) as *mut __m256i, merged);
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(diff, zero)) as u32)
+        };
+        if changed == 0 {
+            if in_run {
+                runs.push((run_start, i - run_start));
+                in_run = false;
+            }
+        } else {
+            any_diff = true;
+            if changed == u32::MAX {
+                if !in_run {
+                    in_run = true;
+                    run_start = i;
+                }
+            } else {
+                let mut bit = 0u32;
+                let mut rem = changed;
+                while bit < 32 {
+                    if in_run {
+                        let ones = rem.trailing_ones().min(32 - bit);
+                        bit += ones;
+                        if bit < 32 {
+                            runs.push((run_start, i + bit as usize - run_start));
+                            in_run = false;
+                            rem >>= ones;
+                        }
+                    } else {
+                        let zeros = rem.trailing_zeros().min(32 - bit);
+                        bit += zeros;
+                        if bit < 32 {
+                            in_run = true;
+                            run_start = i + bit as usize;
+                            rem >>= zeros;
+                        }
+                    }
+                }
+            }
+        }
+        i += 32;
+    }
+    while i < n {
+        let gpu = if (host[i] != old[i]) & (title[i] == old[i]) { 0xffu8 } else { 0 };
+        let merged = (title[i] & !gpu) | (host[i] & gpu);
+        let diff = merged ^ title[i];
+        mask[i] = diff;
+        title[i] = merged;
+        host[i] = merged;
+        if diff != 0 {
+            any_diff = true;
+            if !in_run {
+                in_run = true;
+                run_start = i;
+            }
+        } else if in_run {
+            runs.push((run_start, i - run_start));
+            in_run = false;
+        }
+        i += 1;
+    }
+    if in_run {
+        runs.push((run_start, n - run_start));
+    }
+    any_diff
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -3663,9 +4043,31 @@ impl Shadow {
                 };
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
-                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
                 if !runs.is_empty() {
-                    written += put_changed(start + at + first, &was[..n], &title[..n]);
+                    if simd_copy_back() {
+                        WAS_SCRATCH.with(|cell| {
+                            let mut was = cell.borrow_mut();
+                            was.clear();
+                            was.resize(n, 0);
+                            #[cfg(target_arch = "x86_64")]
+                            if has_avx2() {
+                                // SAFETY: `has_avx2()` checked runtime AVX2 support.
+                                unsafe { xor_bytes_avx2(&title[..n], &mask[..n], &mut was[..n]) };
+                            } else {
+                                for ((w, t), m) in was.iter_mut().zip(&title[..n]).zip(&mask[..n]) {
+                                    *w = *t ^ *m;
+                                }
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            for ((w, t), m) in was.iter_mut().zip(&title[..n]).zip(&mask[..n]) {
+                                *w = *t ^ *m;
+                            }
+                            written += put_changed(start + at + first, &was[..n], &title[..n]);
+                        });
+                    } else {
+                        let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
+                        written += put_changed(start + at + first, &was[..n], &title[..n]);
+                    }
                 }
             }
             // Our write shows as a title write at the copy's next refresh,
@@ -3748,6 +4150,17 @@ impl Shadow {
         // that declared the range lands (the snapshot stays as it is).
         if !crate::host::read_into((start + at) as *const u8, title) {
             return 0;
+        }
+        if simd_copy_back() {
+            return WAS_SCRATCH.with(|cell| {
+                let mut was = cell.borrow_mut();
+                was.clear();
+                was.extend_from_slice(title);
+                if !merge_piece(now, held, title) {
+                    return 0;
+                }
+                put_changed(start + at, &was, title)
+            });
         }
         let was = title.clone();
         if !merge_piece(now, held, title) {
@@ -5156,17 +5569,55 @@ impl Shadow {
             // title's, and may have been written again since.
             // As in `copy_back`: the card's byte where it is not what it
             // was before the submission, else the title's.
-            let mut differs = 0u8;
-            let was = title.clone();
-            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
-                let wrote = if *g != *o { 0xffu8 } else { 0 };
-                let merged = (*t & !wrote) | (*g & wrote);
-                differs |= merged ^ *t;
-                *t = merged;
-                *o = merged;
-            }
-            if differs != 0 {
-                written = put_changed(start + at, &was, title);
+            if simd_copy_back() {
+                written = WAS_SCRATCH.with(|cell| {
+                    let mut was = cell.borrow_mut();
+                    was.clear();
+                    was.extend_from_slice(title);
+                    let changed = {
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2() {
+                            // SAFETY: `has_avx2()` checked runtime AVX2 support.
+                            unsafe { card_merge_loop_avx2(title, gpu, old) }
+                        } else {
+                            let mut d = 0u8;
+                            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
+                                let wrote = if *g != *o { 0xffu8 } else { 0 };
+                                let merged = (*t & !wrote) | (*g & wrote);
+                                d |= merged ^ *t;
+                                *t = merged;
+                                *o = merged;
+                            }
+                            d != 0
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let mut d = 0u8;
+                            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
+                                let wrote = if *g != *o { 0xffu8 } else { 0 };
+                                let merged = (*t & !wrote) | (*g & wrote);
+                                d |= merged ^ *t;
+                                *t = merged;
+                                *o = merged;
+                            }
+                            d != 0
+                        }
+                    };
+                    if changed { put_changed(start + at, &was, title) } else { 0 }
+                });
+            } else {
+                let mut differs = 0u8;
+                let was = title.clone();
+                for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
+                    let wrote = if *g != *o { 0xffu8 } else { 0 };
+                    let merged = (*t & !wrote) | (*g & wrote);
+                    differs |= merged ^ *t;
+                    *t = merged;
+                    *o = merged;
+                }
+                if differs != 0 {
+                    written = put_changed(start + at, &was, title);
+                }
             }
         } else {
             // Title memory is not mapped there: the copy keeps what the
@@ -5227,6 +5678,22 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
+        if simd_copy_back() {
+            return WAS_SCRATCH.with(|cell| {
+                let mut was = cell.borrow_mut();
+                was.clear();
+                was.extend_from_slice(title);
+                let mut changed = false;
+                for (a, b) in outside(at, at + n, skip) {
+                    let (a, b) = (a - at, b - at);
+                    changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+                }
+                if !mapped || !changed {
+                    return 0;
+                }
+                put_changed(start + at, &was, title)
+            });
+        }
         let was = title.clone();
         let mut changed = false;
         for (a, b) in outside(at, at + n, skip) {
