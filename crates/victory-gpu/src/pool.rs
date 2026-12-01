@@ -206,12 +206,19 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// A place for `len` bytes at a multiple of `align`: `(hole_size, start, aligned_at)`.
+    /// Picks the smallest fitting range when `tight`, else the lowest.
+    fn place(&self, len: u64, align: u64, tight: bool) -> Option<(u64, u64, u64)> {
+        let mut places = self.0.iter().filter_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            (at + len <= start + size).then_some((size, start, at))
+        });
+        if tight { places.min() } else { places.next() }
+    }
+
+    /// Takes a place for `len` bytes at a multiple of `align`.
+    fn take(&mut self, len: u64, align: u64, tight: bool) -> Option<u64> {
+        let (size, start, at) = self.place(len, align, tight)?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -295,6 +302,12 @@ fn fullest() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_some_and(|v| v != "0"))
 }
 
+/// Whether texture pieces are cut from the tightest hole across all eligible
+/// blocks (`VICTORY_POOL_TIGHT=1` or live `@pool_tight=1`; default OFF).
+fn tightest() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::PoolTight, "VICTORY_POOL_TIGHT")
+}
+
 impl<B: Clone> Pool<B> {
     #[cfg(test)]
     const fn new(most: usize) -> Pool<B> {
@@ -337,8 +350,37 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
+        let tight = tightest();
         let mut found = None;
-        if self.fullest || self.drain_sparse {
+        if tight {
+            let max_free = if self.drain_sparse { block_bytes / 2 } else { u64::MAX };
+            let mut order: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    (ripe.is(b) && b.free_bytes >= len && b.free_bytes <= max_free)
+                        .then_some((if self.fullest || self.drain_sparse { b.free_bytes } else { i as u64 }, i))
+                })
+                .collect();
+            if self.fullest || self.drain_sparse {
+                order.sort_unstable();
+            }
+            let mut best: Option<(u64, usize)> = None;
+            for (_, i) in order {
+                if let Some(block) = self.blocks[i].as_ref()
+                    && let Some((size, ..)) = block.free.place(len, align, true)
+                    && best.is_none_or(|(least, _)| size < least)
+                {
+                    best = Some((size, i));
+                    if size == len {
+                        break;
+                    }
+                }
+            }
+            found = best.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align, true)?)));
+        } else if self.fullest || self.drain_sparse {
             // Least free first; empty blocks (spares, made ahead) last.
             // When `drain_sparse` is active, skip sparse blocks (>50% empty) so
             // they drain to 100% free and are returned to DXGI.
@@ -354,12 +396,12 @@ impl<B: Clone> Pool<B> {
                 })
                 .collect();
             order.sort_unstable();
-            found = order.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = order.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align, false)?)));
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
                     && ripe.is(block)
-                    && let Some(start) = block.free.take(len, align)
+                    && let Some(start) = block.free.take(len, align, false)
                 {
                     found = Some((i, start));
                     break;
@@ -371,7 +413,7 @@ impl<B: Clone> Pool<B> {
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align, tight)?)));
         }
         let (i, start) = match found {
             Some(found) => found,
@@ -379,7 +421,7 @@ impl<B: Clone> Pool<B> {
             None => {
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
+                (i, self.blocks[i].as_mut()?.free.take(len, align, false)?)
             }
         };
         if ripe.ahead > 0 && !self.drain_sparse {
@@ -995,15 +1037,19 @@ mod tests {
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
         let mut r = Ranges::new(1024);
-        assert_eq!(r.take(100, 64), Some(0));
-        assert_eq!(r.take(100, 64), Some(128));
-        assert_eq!(r.take(28, 4), Some(100));
-        assert_eq!(r.take(2000, 4), None);
+        assert_eq!(r.take(100, 64, false), Some(0));
+        assert_eq!(r.take(100, 64, false), Some(128));
+        assert_eq!(r.take(28, 4, false), Some(100));
+        assert_eq!(r.take(2000, 4, false), None);
         r.give(128, 100);
         r.give(0, 100);
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+        let hole = || Ranges(BTreeMap::from([(0, 512), (600, 64)]));
+        assert_eq!(hole().take(64, 4, true), Some(600));
+        assert_eq!(hole().take(64, 4, false), Some(0));
+        assert_eq!(hole().take(64, 64, true), Some(0));
     }
 
     #[test]

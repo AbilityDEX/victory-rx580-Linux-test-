@@ -408,12 +408,22 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
-/// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: [`cards`] is on, the size is within
-/// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+/// The bytes of the card's buffer for a copy of `len` bytes (`rounded` to 64 KiB):
+/// on AMD RX drivers a committed buffer of 64 KiB consumes 256 KiB VRAM whereas
+/// 65,280 bytes consumes 64 KiB (`VICTORY_CARD_COPY_TRIM=1`; env-only, default OFF).
+fn card_bytes(len: u64, rounded: u64) -> u64 {
+    const BELOW: u64 = (64 << 10) - 256;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPY_TRIM").is_some_and(|v| v == "1"));
+    if on && len <= BELOW { rounded.min(BELOW) } else { rounded }
+}
+
+/// A buffer of `bytes` bytes ([`card_bytes`]) in the card's memory for a title
+/// buffer's copy of `size` bytes, if the copy is to be there: [`cards`] is on,
+/// the size is within [`card_limits`] and below 1 GiB (the compare counts in
+/// 32 bits), and the host has what it takes (`Host::card_ready`).
+fn card_for(size: u64, bytes: u64) -> Option<ID3D12Resource> {
+    let there = card_room_for(size, bytes);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -422,8 +432,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    let (buffer, _) = host.shared_buffer(size)?;
-    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    let (buffer, _) = host.shared_buffer(bytes)?;
+    CARD_BYTES[0].fetch_add(bytes, Ordering::Relaxed);
     Some(buffer)
 }
 
@@ -442,7 +452,7 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64, bytes: u64) -> Option<ID3D12Resource> {
     if !cards() {
         return None;
     }
@@ -496,13 +506,13 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if CARD_BYTES[0].fetch_add(bytes, Ordering::Relaxed) + bytes > most {
+        CARD_BYTES[0].fetch_sub(bytes, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    let buffer = host.uav_buffer(bytes);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        CARD_BYTES[0].fetch_sub(bytes, Ordering::Relaxed);
     }
     buffer
 }
@@ -5802,7 +5812,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let card_size = card_bytes(len, size);
+        let (buffer, card) = match card_for(size, card_size) {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -5818,7 +5829,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     masks: Mutex::default(),
                     touched: Default::default(),
                     me: Default::default(),
-                    size,
+                    size: card_size,
                 };
                 (on_card, Some(card))
             }

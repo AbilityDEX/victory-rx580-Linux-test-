@@ -1528,6 +1528,27 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 32;
 
+/// Whether indirect clamp & batch buffers stay under AMD's 64 KiB -> 256 KiB
+/// committed-buffer cliff (56 KiB = 7 batches) and pool `indirect_args` across
+/// lists (`VICTORY_CLAMP_POOL=1`; env-only, default OFF).
+fn clamp_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_POOL").is_some_and(|v| v == "1"))
+}
+
+fn batches_a_buffer() -> u32 {
+    if clamp_pool() { 7 } else { BATCHES }
+}
+
+fn clamp_bytes() -> u64 {
+    if clamp_pool() {
+        use crate::indirect::batch::{JOBS, SLOT};
+        u64::from(7 * JOBS * SLOT)
+    } else {
+        64 << 10
+    }
+}
+
 /// Pooled indirect-batch UAV buffer in `D3D12_RESOURCE_STATE_COMMON`, shared
 /// across all `HostList`s so idle lists never retain duplicate VRAM buffers.
 struct BatchBuf(ID3D12Resource);
@@ -1538,6 +1559,7 @@ unsafe impl Send for BatchBuf {}
 
 static SPARE_BATCH: Mutex<Vec<BatchBuf>> = Mutex::new(Vec::new());
 const SPARE_BATCH_MAX: usize = 64;
+const SPARE_CLAMP_MAX: usize = 1024;
 
 fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
@@ -1552,7 +1574,13 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     if buffers.is_empty() {
         return;
     }
-    let limit = if keep_freed() { SPARE_BATCH_MAX } else { 16 };
+    let limit = if clamp_pool() {
+        SPARE_CLAMP_MAX
+    } else if keep_freed() {
+        SPARE_BATCH_MAX
+    } else {
+        16
+    };
     let mut overflow = Vec::new();
     {
         let mut spare = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -3847,14 +3875,13 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            return true;
         }
-    }
-    *ranges = out;
+        false
+    });
 }
 
 /// Whether anything is in the air.
@@ -8536,8 +8563,16 @@ impl HostList {
         {
             let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
             let left = std::mem::take(&mut args.1);
-            let buffers = std::mem::take(&mut args.0);
+            let mut buffers = std::mem::take(&mut args.0);
             drop(args);
+            if clamp_pool() {
+                let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_some_and(|(_, cap)| *cap == clamp_bytes())
+                    && let Some((buf, _)) = slot.take()
+                {
+                    buffers.push(buf);
+                }
+            }
             if left == 0 {
                 give_batch_buffers(buffers);
             }
@@ -9482,7 +9517,8 @@ impl HostList {
     /// list. Smaller buffers replaced mid-list stay alive until
     /// [`HostList::reset`].
     pub(crate) fn indirect_scratch(&self, size: u64) -> Option<ID3D12Resource> {
-        let needed = size.max(64 << 10);
+        let min_bytes = clamp_bytes();
+        let needed = size.max(min_bytes);
         let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((buffer, cap)) = &*slot
             && *cap >= needed
@@ -9490,12 +9526,17 @@ impl HostList {
             return Some(buffer.clone());
         }
         let prev = slot.as_ref().map_or(0, |(_, cap)| *cap);
-        let alloc = prev
-            .saturating_mul(2)
-            .max(needed)
-            .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
+        let (buffer, alloc) = if clamp_pool() && needed == min_bytes {
+            (take_batch_buffer(min_bytes)?, min_bytes)
+        } else {
+            let alloc = prev
+                .saturating_mul(2)
+                .max(needed)
+                .next_multiple_of(64 << 10);
+            let made = host()?.uav_buffer(alloc)?;
+            name(&made, || format!("indirect arguments {alloc:#x}"));
+            (made, alloc)
+        };
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
         if let Some((old_buf, _)) = old {
@@ -9512,10 +9553,11 @@ impl HostList {
     /// of its own: the executions before it may still read theirs.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
+        let per_buf = batches_a_buffer();
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
+        let (buffer, i) = ((args.1 / per_buf) as usize, args.1 % per_buf);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
+            let size = u64::from(per_buf * JOBS * SLOT);
             let made = take_batch_buffer(size)?;
             args.0.push(made);
         }
@@ -9530,7 +9572,7 @@ impl HostList {
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let used = std::mem::take(&mut args.1).div_ceil(batches_a_buffer()) as usize;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
