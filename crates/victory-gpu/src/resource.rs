@@ -446,7 +446,7 @@ pub(crate) fn twin_plane_copy(this: This) -> Option<std::sync::Arc<HostTexture>>
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
-#[cfg(all(windows, test))]
+#[cfg(windows)]
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
