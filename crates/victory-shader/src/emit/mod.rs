@@ -200,8 +200,9 @@ pub fn builder_fences() -> bool {
 
 /// Whether pixel shaders whose console `DB_SHADER_CONTROL` has bit 12
 /// (`DEPTH_BEFORE_SHADER`) set and that do not export depth or stencil ref
-/// emit DXIL `ForceEarlyDepthStencil` (`VICTORY_EARLY_DEPTH`, on by default;
-/// `=0` disables).
+/// emit DXIL `ForceEarlyDepthStencil` (`VICTORY_EARLY_DEPTH=1`; OFF by default:
+/// run 163243 (12-01) showed bit 12 is set on most pixel shaders, so turning it on
+/// re-translates thousands of shaders and rebuilds their pipelines on first start).
 ///
 /// Without `[earlydepthstencil]`, D3D12 runs the depth test after a pixel
 /// shader that writes UAVs, so glass pre-pass UAV depth writes still happen
@@ -209,7 +210,7 @@ pub fn builder_fences() -> bool {
 /// `victory-gpu::shader_cache`.
 pub fn early_depth() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
 }
 
 /// Whether a pixel shader with console `db_shader_control` and declared
