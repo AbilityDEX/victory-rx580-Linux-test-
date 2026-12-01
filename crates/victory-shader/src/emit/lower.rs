@@ -1617,6 +1617,8 @@ thread_local! {
     pub(super) static TEST_EMULATE_MESH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's `barycentrics_supported` setting, for its thread only.
     pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's `early_depth` setting, for its thread only.
+    pub(super) static TEST_EARLY_DEPTH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1906,7 +1908,17 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
-        if super::early_depth()
+        let early_depth_on = {
+            #[cfg(test)]
+            {
+                TEST_EARLY_DEPTH.get().unwrap_or_else(super::early_depth)
+            }
+            #[cfg(not(test))]
+            {
+                super::early_depth()
+            }
+        };
+        if early_depth_on
             && let StageIo::Ps { db_shader_control, .. } = x.native.io
             && super::wants_early_depth(
                 db_shader_control,

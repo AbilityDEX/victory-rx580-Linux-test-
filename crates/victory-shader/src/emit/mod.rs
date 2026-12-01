@@ -3408,6 +3408,12 @@ mod barycentric_tests {
 
     #[test]
     fn pixel_shader_with_depth_before_shader_emits_force_early_depth_stencil() {
+        struct EarlyDepthGuard(Option<bool>);
+        impl Drop for EarlyDepthGuard {
+            fn drop(&mut self) {
+                super::lower::TEST_EARLY_DEPTH.set(self.0);
+            }
+        }
         let [e0, e1] = exp_mrt0(2);
         let words = [v_add_f32(2, 0, 1), e0, e1, S_ENDPGM];
         let emit_with_db = |db_shader_control: u32| {
@@ -3446,6 +3452,12 @@ mod barycentric_tests {
             let io = crate::io::raise(&p, &native).unwrap();
             super::emit(&c, &native, &p, &st, &io, &res).unwrap()
         };
+        let _guard = EarlyDepthGuard(super::lower::TEST_EARLY_DEPTH.replace(Some(false)));
+        let off_without = emit_with_db(0x00450);
+        let off_with = emit_with_db(0x01450);
+        assert_eq!(off_without.dxil, off_with.dxil, "when opt-in is OFF, bit 12 must not change DXIL");
+
+        super::lower::TEST_EARLY_DEPTH.set(Some(true));
         let without = emit_with_db(0x00450);
         let with_early = emit_with_db(0x01450);
         assert_ne!(without.dxil, with_early.dxil, "DB_SHADER_CONTROL bit 12 must change emitted DXIL flags");
