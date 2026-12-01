@@ -62,6 +62,11 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether this placed copy stages its source via CPU upload memory.
+    pub(super) fn reads_cpu(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
