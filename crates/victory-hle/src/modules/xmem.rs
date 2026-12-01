@@ -657,7 +657,7 @@ fn section_pages(total_pages: usize) -> usize {
         if per == 0 || on_wine() {
             return (usize::MAX, false);
         }
-        let port = std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1");
+        let port = port_on();
         tracing::info!(
             mb = per * PAGE / MIB,
             keep_small_for_port = port,
@@ -1158,10 +1158,18 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
-/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1` or `VICTORY_PORT_ALL_HEAPS=1|2`;
+/// the GPU side's half is `victory_gpu`'s `port`): read here for xmem's part,
+/// [`arrange`] and [`section_pages`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("VICTORY_PORT_ALL_HEAPS")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| matches!(v, "1" | "2" | "all" | "ALL"))
+    });
     *ON
 }
 

@@ -1212,6 +1212,20 @@ extern "system" fn copy_page_mappings(
     if !aside {
         maps_aside::settled(maps_aside::Wait::AtOnce);
     }
+    #[cfg(windows)]
+    if crate::port::all_heaps() {
+        for b in batches.into_iter().flatten() {
+            if b.ranges.is_null() {
+                continue;
+            }
+            // SAFETY: each batch holds `count` ranges.
+            let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+            let total: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
+            if total > 0 && ranges.iter().any(|r| r.kind != 3) {
+                crate::port::note_tiled(b.destination, total);
+            }
+        }
+    }
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
     let gather = many.is_some() || aside;
