@@ -1601,6 +1601,20 @@ pub(crate) fn make_waiting() {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
+                let res = resource as This;
+                if let Some(pending) = crate::resource::texture_upload_pending_after(res) {
+                    if crate::resource::safe_texture_show() {
+                        if pending == u64::MAX {
+                            host.texture_slot_queue_now(index);
+                        } else {
+                            host.texture_slot_show_after_submission(pending, index, handle);
+                        }
+                        continue;
+                    }
+                    crate::descriptor::host::flash_diag::note(
+                        crate::descriptor::host::flash_diag::Event::WaitingUnuploaded,
+                    );
+                }
                 host.mirror(index, handle, true);
             }
         }

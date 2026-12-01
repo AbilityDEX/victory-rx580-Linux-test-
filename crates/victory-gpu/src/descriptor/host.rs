@@ -395,6 +395,89 @@ static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, 
 /// Slots held back by [`show_new_later`] since the start.
 pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// One-switch diagnostic (`VICTORY_FLASH_DIAG=1`, off by default) that counts
+/// per-frame events where a live shader-visible descriptor slot is exposed to
+/// a title-filled texture whose upload has not yet landed on the card (or made
+/// null for an evicted texture), emitting at most one summary line per second
+/// when any count is non-zero.
+pub(crate) mod flash_diag {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Event {
+        MirrorUnuploadedL0 = 0,
+        MirrorUnuploadedOther = 1,
+        MirrorUnuploadedRemade = 2,
+        MirrorAfterUnuploaded = 3,
+        WaitingUnuploaded = 4,
+        EarlyFlipUnuploaded = 5,
+        NullEvicted = 6,
+    }
+
+    const KINDS: usize = 7;
+    static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static NONZERO_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FLASH_DIAG").is_some_and(|v| v != "0"))
+    }
+
+    pub(crate) fn note(event: Event) {
+        if !on() {
+            return;
+        }
+        COUNTS[event as usize].fetch_add(1, Relaxed);
+        let frame = crate::frame::current();
+        if LAST_FRAME.swap(frame, Relaxed) != frame {
+            NONZERO_FRAMES.fetch_add(1, Relaxed);
+            maybe_log(frame);
+        }
+    }
+
+    fn maybe_log(frame: u64) {
+        let now = crate::host::now_ms();
+        let last = LAST_LOG_MS.load(Relaxed);
+        if last != 0 && now.saturating_sub(last) < 1000 {
+            return;
+        }
+        if LAST_LOG_MS.compare_exchange(last, now.max(1), Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let c = [0, 1, 2, 3, 4, 5, 6].map(|i| COUNTS[i].swap(0, Relaxed));
+        let frames = NONZERO_FRAMES.swap(0, Relaxed);
+        if c.iter().any(|&n| n != 0) {
+            tracing::info!(
+                frame,
+                nonzero_frames = frames,
+                mirror_unuploaded_l0 = c[0],
+                mirror_unuploaded_other = c[1],
+                mirror_unuploaded_remade = c[2],
+                mirror_after_unuploaded = c[3],
+                waiting_unuploaded = c[4],
+                early_flip_unuploaded = c[5],
+                null_evicted = c[6],
+                "flash diag (VICTORY_FLASH_DIAG=1): live slots exposed to unuploaded or evicted textures"
+            );
+        }
+    }
+}
+
+/// Resolves the title texture object for `view` without allocating a new host
+/// copy (`None` for buffers or placed textures not yet created).
+fn view_made_texture(view: &View) -> Option<crate::object::This> {
+    match view {
+        View::Shader(r, _) => Some(*r as crate::object::This),
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::texture_at_made(address, resource)
+        }
+        _ => None,
+    }
+}
+
 /// The submissions begun when the host texture `view` shows was made, if
 /// one begun before that may still run ([`crate::pool::begun_before`]). The
 /// host texture is made here if it is not yet, as [`make`] would.
@@ -408,8 +491,16 @@ fn begun_before(view: &View) -> Option<u64> {
     let View::Shader(resource, _) = shader else {
         return None;
     };
-    let texture = crate::resource::host_resource(resource as crate::object::This)?;
-    crate::pool::begun_before(texture)
+    let resource = resource as crate::object::This;
+    let texture = crate::resource::host_resource(resource)?;
+    let begun = crate::pool::begun_before(texture);
+    if crate::resource::safe_texture_show()
+        && let Some(pending) = crate::resource::texture_upload_pending_after(resource)
+        && pending != u64::MAX
+    {
+        return Some(begun.map_or(pending, |b| b.max(pending)));
+    }
+    begun
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -2445,20 +2536,66 @@ impl HostHeap {
         });
     }
 
+    /// As [`HostHeap::texture_slot_show_after`] when the texture's upload is
+    /// already in flight on submission `after`.
+    pub(crate) fn texture_slot_show_after_submission(&self, after: u64, index: u32, handle: u64) {
+        if after <= crate::host::submissions().1 {
+            let _ = self.mirror(index, handle, true);
+            return;
+        }
+        if !self.show_later(index, handle) {
+            return;
+        }
+        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let late = Some(crate::frame::current());
+        let asked = crate::host::now_ms();
+        let flip = Flip { after, heap, index, handle, key, late, asked };
+        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+    }
+
+    /// Marks title slot `index` due immediately for the next texture pass so
+    /// its texture is uploaded before the slot exposes it.
+    pub(crate) fn texture_slot_queue_now(&self, index: u32) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        let frame = crate::frame::current();
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.written(index, frame, 0, false);
+    }
+
     /// [`HostHeap::mirror`] of a slot whose table a draw read: a texture made
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if show_after()
+        let safe_show = crate::resource::safe_texture_show();
+        if (show_after() || safe_show)
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).map(|p| p.view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
-            && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            let resource = resource as crate::object::This;
+            let defer = if safe_show {
+                let _ = crate::resource::host_resource(resource);
+                crate::resource::texture_upload_pending(resource)
+            } else {
+                crate::resource::host_resource(resource).is_some_and(crate::pool::fresh)
+            };
+            if defer {
+                return self.texture_slot_show_after(list, index, handle);
+            }
+        }
+        if flash_diag::on()
+            && index < self.count
+            && !self.texture_slot_made_from(index, handle)
+            && let Some(view) = super::view(handle)
+            && let Some(res) = view_made_texture(&view)
+            && crate::resource::texture_upload_pending(res)
+        {
+            flash_diag::note(flash_diag::Event::MirrorAfterUnuploaded);
         }
         self.mirror(index, handle, true);
     }
@@ -2524,6 +2661,31 @@ impl HostHeap {
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
+                }
+            }
+            // Never flip a `show_new_later` slot before its texture's actual
+            // upload submission has finished on the card.
+            if let Some(res) = view_made_texture(&view)
+                && let Some(pending) = crate::resource::texture_upload_pending_after(res)
+            {
+                if crate::resource::safe_texture_show() {
+                    let waited = f.late.map_or(0, |s| crate::frame::current().saturating_sub(s));
+                    if pending != u64::MAX && pending > finished {
+                        drop(_made);
+                        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip { after: pending, ..f });
+                        continue;
+                    } else if pending == u64::MAX && waited < 4 {
+                        drop(_made);
+                        FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
+                            after: finished.saturating_add(1),
+                            late: f.late.or_else(|| Some(crate::frame::current())),
+                            ..f
+                        });
+                        continue;
+                    }
+                }
+                if flash_diag::on() {
+                    flash_diag::note(flash_diag::Event::EarlyFlipUnuploaded);
                 }
             }
             if let Some(kept) = make(&view, self.at(f.index)) {
@@ -3535,8 +3697,31 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             if kept.is_some() {
+                if !later
+                    && !self.sampler
+                    && flash_diag::on()
+                    && is_texture_view(&view)
+                    && let Some(res) = view_made_texture(&view)
+                    && crate::resource::texture_upload_pending(res)
+                {
+                    flash_diag::note(if crate::resource::texture_is_l0(res) {
+                        flash_diag::Event::MirrorUnuploadedL0
+                    } else {
+                        flash_diag::Event::MirrorUnuploadedOther
+                    });
+                    if crate::resource::texture_was_gone(res) {
+                        flash_diag::note(flash_diag::Event::MirrorUnuploadedRemade);
+                    }
+                }
                 self.put(index);
             } else if !self.sampler {
+                if later
+                    && flash_diag::on()
+                    && let Some(r) = waiting
+                    && crate::resource::texture_was_gone(r as crate::object::This)
+                {
+                    flash_diag::note(flash_diag::Event::NullEvicted);
+                }
                 self.put_null_for(&view, index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));

@@ -129,7 +129,7 @@ fn vram_census() {
 /// smaller one keeps a 4 GB card from filling to the point where the system
 /// moves its memory into the PC's; on a bigger card it stands in for a small
 /// one in tests. (From readmet3xt-lab/foxhound, GPL-3.0-or-later.)
-fn vram_budget_cap() -> Option<u64> {
+pub(crate) fn vram_budget_cap() -> Option<u64> {
     static CAP: OnceLock<Option<u64>> = OnceLock::new();
     *CAP.get_or_init(|| {
         let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
