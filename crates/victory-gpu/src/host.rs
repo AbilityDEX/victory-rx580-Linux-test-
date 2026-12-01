@@ -3444,6 +3444,9 @@ mod relay_tests {
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
 fn late_most() -> usize {
+    if let Some(live) = crate::switch::live_late_wait_lists() {
+        return live;
+    }
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
