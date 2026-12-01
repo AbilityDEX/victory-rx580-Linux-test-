@@ -533,6 +533,7 @@ fn skips_read() -> u32 {
             crate::read_live_audio(text);
             crate::igpu_fg::read_live(text);
             crate::switch::read_live(text);
+            crate::cores::live_updated();
             tracing::info!(shaders = all.len(), "draws and dispatches left out (VICTORY_SKIP_PIPELINES, VICTORY_SKIP_FILE)");
             *SKIPS.write().unwrap_or_else(|e| e.into_inner()) = Some(all);
             SKIPS_READ.fetch_add(1, std::sync::atomic::Ordering::Release);

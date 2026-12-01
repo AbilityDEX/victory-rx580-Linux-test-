@@ -3,8 +3,9 @@
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
 /// The system's processor sets of group 0: each one's id, its efficiency
-/// class (higher is faster) and its core (which two of them may share).
-fn cpu_sets() -> Vec<(u32, u8, u8)> {
+/// class (higher is faster), its core (which two of them may share), and its
+/// logical processor index.
+fn cpu_sets_full() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,11 +25,81 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex, set.LogicalProcessorIndex));
         }
         at += info.Size as usize;
     }
     sets
+}
+
+fn cpu_sets() -> Vec<(u32, u8, u8)> {
+    cpu_sets_full().into_iter().map(|(id, eff, core, _)| (id, eff, core)).collect()
+}
+
+/// Logical processors of group 0 that the title pinned threads onto.
+static TITLE_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_LIVE_PLACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether `victory-list` threads move to slow cores left by the title
+/// (`VICTORY_PLACE_APART=1` or live `@place_apart=1`, default OFF).
+fn place_apart() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::PlaceApart, "VICTORY_PLACE_APART")
+}
+
+/// Whether `victory-submit` moves to fast cores left by the title
+/// (`VICTORY_PLACE_LANE=1` or live `@place_lane=1`, default OFF).
+fn place_lane() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::PlaceLane, "VICTORY_PLACE_LANE")
+}
+
+fn left_of(sets: &[(u32, u8, u8, u8)], asked: u64, fast: Option<bool>) -> Vec<u32> {
+    if asked == 0 {
+        return Vec::new();
+    }
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    sets.iter()
+        .filter(|c| (c.3 >= 64 || asked >> c.3 & 1 == 0) && fast.is_none_or(|f| (c.1 == best) == f))
+        .map(|c| c.0)
+        .collect()
+}
+
+/// Records the title's `SetThreadGroupAffinity` mask and re-places registered
+/// threads when `VICTORY_PLACE_APART` or `VICTORY_PLACE_LANE` is enabled.
+pub fn title_affinity(mask: usize, group: u16) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if group != 0 {
+        return;
+    }
+    static SEEN: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match seen.iter_mut().find(|s| s.0 == mask as u64) {
+            Some(s) => s.1 += 1,
+            None => {
+                seen.push((mask as u64, 1));
+                tracing::info!(mask = format_args!("{mask:#x}"), "the title pins a thread to these processors, the first time");
+            }
+        }
+    }
+    let full = cpu_sets_full();
+    let all = full.iter().filter(|c| c.3 < 64).fold(0u64, |acc, c| acc | 1 << c.3);
+    if all == 0 || (mask as u64 & all) == all {
+        return;
+    }
+    let was = TITLE_ASKED.fetch_or(mask as u64, Relaxed);
+    if (was | mask as u64) != was && (place_apart() || place_lane()) {
+        place_again();
+    }
+}
+
+/// Called after `skip.txt` is re-read; re-applies thread placement if
+/// `@place_apart` or `@place_lane` changed.
+pub(crate) fn live_updated() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let bits = u8::from(place_apart()) | (u8::from(place_lane()) << 1);
+    if LAST_LIVE_PLACE.swap(bits, Relaxed) != bits {
+        place_again();
+    }
 }
 
 /// The bytes of the last-level cache each processor set of group 0 shares,
@@ -246,10 +317,64 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// Registered threads for `VICTORY_PLACE_APART` / `VICTORY_PLACE_LANE`:
+/// `(handle, stage, name)`.
+static PLACED: std::sync::Mutex<Vec<(usize, u32, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn place_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Threading::SetThreadSelectedCpuSets;
+    let full = cpu_sets_full();
+    let asked = TITLE_ASKED.load(Relaxed);
+    let apart = place_apart();
+    let lane = place_lane();
+    if !apart && !lane {
+        settle();
+        return;
+    }
+    let slow_left = if apart && asked != 0 { left_of(&full, asked, Some(false)) } else { Vec::new() };
+    let fast_left = if lane && asked != 0 { left_of(&full, asked, Some(true)) } else { Vec::new() };
+    let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    for (handle, _from, what) in placed.iter() {
+        let target: Option<&[u32]> = match what.as_str() {
+            "victory-list" if apart && !slow_left.is_empty() => Some(&slow_left),
+            "victory-submit" if lane && !fast_left.is_empty() => Some(&fast_left),
+            _ => None,
+        };
+        if let Some(ids) = target {
+            // SAFETY: open thread handle and system-provided CPU set IDs.
+            unsafe { SetThreadSelectedCpuSets(*handle as _, ids.as_ptr(), ids.len() as u32) };
+        }
+    }
+    tracing::info!(
+        threads = placed.len(),
+        apart,
+        lane,
+        slow_left = slow_left.len(),
+        fast_left = fast_left.len(),
+        title = format_args!("{asked:#x}"),
+        "our threads are placed again (VICTORY_PLACE_*)"
+    );
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
     };
+    // Always register `victory-list` and `victory-submit` so live `@place_apart` /
+    // `@place_lane` can place them even on homogeneous CPUs or stage < 3.
+    let register_for_place = what == "victory-list" || what == "victory-submit";
+    let mut handle = std::ptr::null_mut();
+    if register_for_place {
+        // SAFETY: our own thread; handle kept open for process lifetime.
+        handle = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+        if !handle.is_null() {
+            PLACED.lock().unwrap_or_else(|e| e.into_inner()).push((handle as usize, from, what.to_string()));
+            if place_apart() || place_lane() {
+                place_again();
+            }
+        }
+    }
     if stage() < from {
         return;
     }
@@ -264,14 +389,21 @@ fn ask(what: &str, from: u32) {
     if fast.is_empty() {
         return;
     }
-    // SAFETY: our own thread; the handle stays open.
-    let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+    let thread = if !handle.is_null() {
+        handle
+    } else {
+        // SAFETY: our own thread; the handle stays open.
+        unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) }
+    };
     if thread.is_null() {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "victory-submit"));
     settle();
+    if place_apart() || place_lane() {
+        place_again();
+    }
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
