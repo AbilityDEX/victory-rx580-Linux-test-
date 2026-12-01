@@ -1620,6 +1620,10 @@ pub(crate) struct HostList {
     /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE` on this list; all
     /// cleared back to `UNORDERED_ACCESS` before the next batch or on `close()`.
     emu_in_srv: AtomicU16,
+    /// Whether a shader/UAV write occurred since the last global UAV barrier (`VICTORY_PRECISE_BARRIERS`).
+    uav_dirty: std::sync::atomic::AtomicBool,
+    /// Whether any GPU work (including read-only draws/copies/clears) occurred since the last global UAV barrier.
+    work_dirty: std::sync::atomic::AtomicBool,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -5463,6 +5467,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 emu_in_srv: AtomicU16::new(0),
+                uav_dirty: std::sync::atomic::AtomicBool::new(true),
+                work_dirty: std::sync::atomic::AtomicBool::new(true),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
@@ -8358,6 +8364,8 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.emu_in_srv.store(0, Ordering::Relaxed);
+        self.uav_dirty.store(true, Ordering::Relaxed);
+        self.work_dirty.store(true, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8380,6 +8388,33 @@ impl HostList {
                 give_batch_buffers(buffers);
             }
         }
+    }
+
+    /// Marks that GPU work (even read-only draws/clears/copies) was recorded on this list.
+    pub(crate) fn mark_gpu_work(&self) {
+        self.work_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Marks that a shader/UAV write may have occurred on this list.
+    pub(crate) fn mark_uav_dirty(&self) {
+        self.uav_dirty.store(true, Ordering::Relaxed);
+        self.work_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Clears pending UAV and GPU work dirty flags after a global UAV barrier.
+    pub(crate) fn clear_gpu_dirty(&self) {
+        self.uav_dirty.store(false, Ordering::Relaxed);
+        self.work_dirty.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a shader/UAV write may need ordering.
+    pub(crate) fn uav_dirty(&self) -> bool {
+        self.uav_dirty.load(Ordering::Relaxed)
+    }
+
+    /// Whether any GPU work was recorded since the last global UAV barrier.
+    pub(crate) fn work_dirty(&self) -> bool {
+        self.work_dirty.load(Ordering::Relaxed)
     }
 
     /// Something changed in this list that bringing a draw's textures and

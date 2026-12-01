@@ -3207,6 +3207,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.mark_uav_dirty();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if crate::draw_map::is_recording() {
@@ -4566,10 +4567,12 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
+        list.mark_gpu_work();
         if p.is_none_or(|p| {
             p.stages.iter().any(|stage| stage.translated().stores)
                 || p.mesh_emu.as_ref().is_some_and(|e| e.cs_stage.translated().stores)
         }) {
+            list.mark_uav_dirty();
             self.batch = None;
         }
         if let Some(p) = p
@@ -5051,6 +5054,8 @@ impl State {
                     });
                     if crate::toggled!("VICTORY_MESH_BATCH_SYNC") {
                         self.drew(list, Some(p));
+                    } else {
+                        list.mark_uav_dirty();
                     }
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     if crate::draw_map::is_recording() {
@@ -5419,6 +5424,7 @@ impl State {
             self.mesh_scissor(list, false);
         }
         if kind == DISPATCH {
+            list.mark_uav_dirty();
             self.buffers_written();
         } else {
             self.drew(list, Some(p));
