@@ -1663,6 +1663,7 @@ pub(crate) fn refresh_batch() -> bool {
 ///
 /// `stamp`: the copy's stamp and the title address its offsets count from,
 /// which takes the range if the answer is yes ([`Stamp`]).
+#[cfg(test)]
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, stamp: Option<(&Stamp, usize)>) -> bool {
     read_journal().nothing_new(start, end, base, copied, ranged, stamp)
 }

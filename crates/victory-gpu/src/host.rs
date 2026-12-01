@@ -3926,6 +3926,32 @@ fn fill_is_titles(src: usize, len: usize) -> bool {
     !crate::watch::landed_lately(src, len, 600) || mode == 1 && crate::watch::written_since_taken(src, len)
 }
 
+/// Whether a small placed copy (<= 64 KiB) into bytes that flights in the air
+/// may write is taken for the title's own (`VICTORY_PLACED_TITLE=1` or live
+/// `@placed_title=1`, default OFF): title memory takes it at submission so
+/// CPU fills reading its destination do not stall waiting for every flight.
+/// `VICTORY_PLACED_UNDECLARED=0` disables the undeclared-destination shortcut.
+fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
+    crate::live_off!(crate::switch::LiveFlag::PlacedTitle, "VICTORY_PLACED_TITLE")
+        && placed_is_titles_rule(
+            len,
+            declared,
+            || crate::toggled!("VICTORY_PLACED_UNDECLARED"),
+            || crate::watch::landed_lately(dst, len, 600),
+        )
+}
+
+/// Destination rule of [`placed_is_titles`], evaluating predicates lazily.
+fn placed_is_titles_rule(
+    len: usize,
+    declared: bool,
+    undeclared: impl FnOnce() -> bool,
+    landed_lately: impl FnOnce() -> bool,
+) -> bool {
+    const SMALL: usize = 64 << 10;
+    len <= SMALL && ((!declared && undeclared()) || !landed_lately())
+}
+
 /// Diagnostics: the waits for flights, by what waited, why it was not done
 /// on the card ([`card_steps`]), its bytes, and the declared write it lies
 /// in (start, bytes).
@@ -9678,22 +9704,36 @@ impl HostList {
                 Step::Placed(p) => {
                     let started = std::time::Instant::now();
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    let titles = !free && p.titles(air);
                     batch.fill();
-                    if free {
+                    if free || titles {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
                         batch.title_written();
                     }
-                    if !free {
+                    if !free && !titles {
                         place::left_to_landing(p.dst, p.len);
                     }
-                    if let Some(bytes) = p.prepare(free) {
+                    if titles {
+                        static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            tracing::info!(
+                                n,
+                                dst = format_args!("{:#x}", p.dst),
+                                src = format_args!("{:#x}", p.src),
+                                len = p.len,
+                                "a copy at its place taken for the title's own under flights' declared writes (VICTORY_PLACED_TITLE)"
+                            );
+                        }
+                    }
+                    if let Some(bytes) = p.prepare(free, titles) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
                     // Raise the floor after `prepare` wrote title memory (non-free
                     // placed copies land via GPU copy-back and raise the floor there).
-                    if free && crate::descriptor::in_shader_heap(p.dst, p.len) {
+                    if (free || titles) && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
                     }
                     (started, p.len)
