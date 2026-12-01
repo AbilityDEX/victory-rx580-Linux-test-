@@ -723,7 +723,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
-fn bury_lag() -> u64 {
+pub(crate) fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
         let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
@@ -1615,6 +1615,72 @@ fn prelude_off_line() -> bool {
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether each submission's preludes are recorded into a single pooled
+/// submission-scoped `ID3D12CommandAllocator` (`VICTORY_PRELUDE_BATCH=1`;
+/// off by default so `VICTORY_LAZY_PRELUDE`, `VICTORY_PRELUDE_OFF_LINE`, and
+/// `VICTORY_ALLOCATOR_POOL` remain unchanged). Also lowers the minimum send
+/// buffer allocation from 8 MiB to 512 KiB unless `VICTORY_SEND_MIN_KB` is set.
+pub(super) fn prelude_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRELUDE_BATCH").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("submission-scoped PreludeBatch pool active (VICTORY_PRELUDE_BATCH=1)");
+        }
+        on
+    })
+}
+
+/// A list's planned prelude work, computed sequentially in submission order.
+struct PreludePlan {
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
+
+// SAFETY: `D3D12_RESOURCE_BARRIER` borrows `ID3D12Resource` pointers kept alive
+// by `HostList::states`, `syncs`, and `uploads` for the duration of `Host::submit`.
+unsafe impl Send for PreludePlan {}
+unsafe impl Sync for PreludePlan {}
+
+/// A submission-scoped prelude command allocator shared across all prelude
+/// command lists of one submission (recorded sequentially so at most one list
+/// is open on `allocator` at any instant), recycled after `bury_lag()`
+/// submissions complete.
+struct PreludeBatch {
+    allocator: ID3D12CommandAllocator,
+    lists: Vec<ID3D12GraphicsCommandList>,
+}
+
+// SAFETY: D3D12 command allocators and command lists are free-threaded;
+// returned batches are gated by `bury_lag()` before reuse.
+unsafe impl Send for PreludeBatch {}
+
+const PRELUDE_BATCH_MOST: usize = 48;
+static PRELUDE_BATCHES: Mutex<std::collections::VecDeque<(u64, PreludeBatch)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn take_prelude_batch() -> Option<PreludeBatch> {
+    let safe = FINISHED.load(Ordering::Acquire).saturating_sub(bury_lag());
+    let mut spare = PRELUDE_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.front().is_some_and(|(at, _)| *at <= safe) {
+        let (_, batch) = spare.pop_front()?;
+        return Some(batch);
+    }
+    None
+}
+
+fn give_prelude_batch(at: u64, batch: PreludeBatch) {
+    let mut spare = PRELUDE_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.len() < PRELUDE_BATCH_MOST {
+        spare.push_back((at, batch));
+    } else {
+        drop(spare);
+        retire(batch);
+    }
 }
 
 /// Whether host lists share their command allocators (by default;
@@ -3263,6 +3329,8 @@ struct Sent {
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
+    /// Shared prelude allocator/lists for this submission (`VICTORY_PRELUDE_BATCH=1`).
+    prelude_batch: Option<PreludeBatch>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
@@ -3563,6 +3631,7 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
+    prelude_batch: Option<PreludeBatch>,
     texture_back_ranges: Vec<(usize, usize)>,
 }
 
@@ -5136,6 +5205,79 @@ impl Host {
         }
     }
 
+    /// Records every non-empty `PreludePlan` of one submission sequentially into
+    /// a single pooled `PreludeBatch` (one `ID3D12CommandAllocator` shared across
+    /// all prelude command lists in the submission; at most one list is open at
+    /// any instant). Enabled behind `VICTORY_PRELUDE_BATCH=1`.
+    fn record_prelude_batch(
+        &self,
+        runs: &[&HostList],
+        plans: &[(Option<PreludePlan>, Vec<(crate::texture::PreludeUpload, bool)>)],
+    ) -> Option<(PreludeBatch, Vec<Option<ID3D12CommandList>>)> {
+        if plans.iter().all(|(p, _)| p.is_none()) {
+            return None;
+        }
+        let mut batch = take_prelude_batch().unwrap_or_else(|| {
+            // SAFETY: plain direct command allocator creation.
+            let allocator: ID3D12CommandAllocator = unsafe {
+                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            }
+            .unwrap_or_else(|e| fail(format_args!("no host allocator for a state prelude batch ({e})")));
+            LISTS[1].fetch_add(1, Ordering::Relaxed);
+            PreludeBatch { allocator, lists: Vec::new() }
+        });
+        let mut out: Vec<Option<ID3D12CommandList>> = vec![None; plans.len()];
+        // SAFETY: `batch.allocator` completed at least `bury_lag()` submissions ago,
+        // each list is closed before the next opens on `batch.allocator`, and every
+        // referenced texture is kept alive by `HostList::states` / `plan.syncs` / `uploads`.
+        let recorded: windows::core::Result<()> = unsafe {
+            (|| {
+                batch.allocator.Reset()?;
+                let mut used = 0usize;
+                for (i, (plan, uploads)) in plans.iter().enumerate() {
+                    let Some(plan) = plan else { continue };
+                    let list: &ID3D12GraphicsCommandList = if used < batch.lists.len() {
+                        let l = &batch.lists[used];
+                        l.Reset(&batch.allocator, None)?;
+                        l
+                    } else {
+                        let l: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                            0,
+                            D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            &batch.allocator,
+                            None,
+                        )?;
+                        batch.lists.push(l);
+                        &batch.lists[used]
+                    };
+                    if !plan.aliasing.is_empty() {
+                        list.ResourceBarrier(&plan.aliasing);
+                    }
+                    if !plan.to_copy.is_empty() {
+                        list.ResourceBarrier(&plan.to_copy);
+                    }
+                    for (depth, twin, colour) in &plan.syncs {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
+                    for (upload, _) in uploads {
+                        upload.record(runs[i], list);
+                    }
+                    if !plan.barriers.is_empty() {
+                        list.ResourceBarrier(&plan.barriers);
+                    }
+                    list.Close()?;
+                    out[i] = list.cast().ok();
+                    used += 1;
+                }
+                Ok(())
+            })()
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host state prelude batch did not record ({e})"));
+        }
+        Some((batch, out))
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
@@ -6147,6 +6289,9 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    if let Some(pb) = flight.prelude_batch {
+                        give_prelude_batch(flight.number, pb);
+                    }
                     for detached in &mut flight.lists {
                         detached.release_tables();
                     }
@@ -6437,6 +6582,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                prelude_batch: sent.prelude_batch,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -6507,6 +6653,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
+                prelude_batch: sent.prelude_batch,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
@@ -6768,6 +6915,9 @@ impl Host {
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        if let Some(pb) = flight.prelude_batch {
+                            give_prelude_batch(flight.number, pb);
                         }
                         for detached in &mut flight.lists {
                             detached.release_tables();
@@ -7034,32 +7184,65 @@ impl Host {
         // they do is decided here, in the order of the submissions.
         let preludes_off_line = publish && prelude_off_line();
         let mut preludes = Vec::new();
-        #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
-        for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
-            firsts.push(lists.len());
-            if preludes_off_line && uploads.is_empty() {
-                if let Some(work) = list.prelude_work() {
+        let prelude_batch = if prelude_batch() {
+            let mut plans = Vec::with_capacity(runs.len());
+            for list in runs {
+                let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+                let plan = list.plan_prelude(&uploads);
+                plans.push((plan, uploads));
+            }
+            let (pb, recorded_preludes) = match self.record_prelude_batch(runs, &plans) {
+                Some((pb, cmds)) => (Some(pb), cmds),
+                None => (None, vec![None; runs.len()]),
+            };
+            #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
+            for (_run, (list, prelude)) in runs.iter().zip(recorded_preludes).enumerate() {
+                firsts.push(lists.len());
+                if let Some(prelude) = prelude {
                     #[cfg(feature = "diagnostics")]
                     marks.push((lists.len(), crate::copystat::Timed::Prelude));
-                    lists.push(work.list.cast().ok());
-                    preludes.push(work);
+                    lists.push(Some(prelude));
                 }
-            } else if let Some(prelude) = list.prelude(&uploads) {
                 #[cfg(feature = "diagnostics")]
-                marks.push((lists.len(), crate::copystat::Timed::Prelude));
-                lists.push(Some(prelude));
+                marks.push((
+                    lists.len(),
+                    match &own {
+                        Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
+                        _ => crate::copystat::Timed::Title(_run),
+                    },
+                ));
+                lists.push(list.list.cast().ok());
             }
-            #[cfg(feature = "diagnostics")]
-            marks.push((
-                lists.len(),
-                match &own {
-                    Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
-                    _ => crate::copystat::Timed::Title(_run),
-                },
-            ));
-            lists.push(list.list.cast().ok());
-        }
+            pb
+        } else {
+            #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
+            for (_run, list) in runs.iter().enumerate() {
+                let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+                firsts.push(lists.len());
+                if preludes_off_line && uploads.is_empty() {
+                    if let Some(work) = list.prelude_work() {
+                        #[cfg(feature = "diagnostics")]
+                        marks.push((lists.len(), crate::copystat::Timed::Prelude));
+                        lists.push(work.list.cast().ok());
+                        preludes.push(work);
+                    }
+                } else if let Some(prelude) = list.prelude(&uploads) {
+                    #[cfg(feature = "diagnostics")]
+                    marks.push((lists.len(), crate::copystat::Timed::Prelude));
+                    lists.push(Some(prelude));
+                }
+                #[cfg(feature = "diagnostics")]
+                marks.push((
+                    lists.len(),
+                    match &own {
+                        Some(own) if std::ptr::eq(own.list(), *list) => crate::copystat::Timed::Steps,
+                        _ => crate::copystat::Timed::Title(_run),
+                    },
+                ));
+                lists.push(list.list.cast().ok());
+            }
+            None
+        };
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
@@ -7149,6 +7332,7 @@ impl Host {
                 card: None,
                 back,
                 own,
+                prelude_batch,
                 texture_back_ranges,
                 writes,
                 handoff: Some(Box::new(handoff)),
@@ -7225,6 +7409,7 @@ impl Host {
                 card,
                 back,
                 own,
+                prelude_batch,
                 texture_back_ranges,
                 writes,
                 handoff: None,
@@ -7311,6 +7496,9 @@ impl Host {
             let _ = (_i, started);
         }
         let _ = &firsts;
+        if let Some(pb) = prelude_batch {
+            give_prelude_batch(this_submission, pb);
+        }
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -8308,14 +8496,10 @@ impl HostList {
         })
     }
 
-    /// Transitions the textures this list uses from their real states to the
-    /// states it starts in, and updates their real states to what it leaves
-    /// them in (`None` if none needs changing); if the list uses a depth-buffer
-    /// colour twin it first copies the side the list uses as it finds it
-    /// from the other, if a list submitted earlier left it behind. For
-    /// title-written textures refreshed on this submission (`uploads`), it
-    /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    /// Plans the transitions, depth/twin syncs, and aliasing barriers needed
+    /// before this list runs, updating global texture/twin states in submission
+    /// order.
+    fn plan_prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8344,79 +8528,101 @@ impl HostList {
         let mut aliasing = Vec::new();
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
+        if syncs.is_empty() && uploads.is_empty() {
+            barriers.reserve(states.len().min(32));
+            for (_, &(first, last, ref copy)) in states.iter() {
+                let real = copy.state.swap(last, Ordering::Relaxed);
+                if real != first {
+                    barriers.push(transition(&copy.texture, host_state(real), host_state(first)));
+                }
+            }
+        } else {
+            let mut copying = std::collections::HashMap::with_capacity((syncs.len() * 2 + uploads.len()).max(4));
+            for (depth, twin, colour) in &syncs {
+                let (from, to) = if *colour {
+                    (depth, &twin.colour)
+                } else {
+                    (&twin.colour, depth)
+                };
+                for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                    let key = std::sync::Arc::as_ptr(texture) as usize;
+                    let real = texture.state.load(Ordering::Relaxed);
+                    copying.insert(key, state);
+                    if real != state {
+                        to_copy.push(transition(
                             &texture.texture,
-                            host_state(state),
                             host_state(real),
+                            host_state(state),
                         ));
+                        if !states.contains_key(&key) {
+                            barriers.push(transition(
+                                &texture.texture,
+                                host_state(state),
+                                host_state(real),
+                            ));
+                        }
                     }
                 }
             }
-        }
-        for (upload, first_upload) in uploads {
-            let copy = &upload.copy;
-            let key = std::sync::Arc::as_ptr(copy) as usize;
-            // A texture cut from a block may lie where another did: what the card
-            // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload && crate::pool::is_placed(&copy.texture) {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            // SAFETY: a borrowed pointer the barrier never releases.
-                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
-                        }),
-                    },
-                });
-            }
-            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
-            if real != COPY_DEST {
-                to_copy.push(transition(
-                    &copy.texture,
-                    host_state(real),
-                    host_state(COPY_DEST),
-                ));
-                copying.insert(key, COPY_DEST);
-                if !states.contains_key(&key) {
-                    barriers.push(transition(
-                        &copy.texture,
-                        host_state(COPY_DEST),
-                        host_state(real),
-                    ));
+            for (upload, first_upload) in uploads {
+                let copy = &upload.copy;
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                // A texture cut from a block may lie where another did: what the card
+                // holds of that one is done with before the first upload into this one.
+                if crate::pool::on() && *first_upload && crate::pool::is_placed(&copy.texture) {
+                    aliasing.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                                // SAFETY: a borrowed pointer the barrier never releases.
+                                pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                            }),
+                        },
+                    });
                 }
-            } else {
-                copying.insert(key, COPY_DEST);
+                let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+                if real != COPY_DEST {
+                    to_copy.push(transition(
+                        &copy.texture,
+                        host_state(real),
+                        host_state(COPY_DEST),
+                    ));
+                    copying.insert(key, COPY_DEST);
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(
+                            &copy.texture,
+                            host_state(COPY_DEST),
+                            host_state(real),
+                        ));
+                    }
+                } else {
+                    copying.insert(key, COPY_DEST);
+                }
             }
+            barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copying.get(key).copied().unwrap_or(real);
+                (real != *first)
+                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            }));
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
+        Some(PreludePlan { aliasing, to_copy, syncs, barriers })
+    }
+
+    /// Transitions the textures this list uses from their real states to the
+    /// states it starts in, and updates their real states to what it leaves
+    /// them in (`None` if none needs changing); if the list uses a depth-buffer
+    /// colour twin it first copies the side the list uses as it finds it
+    /// from the other, if a list submitted earlier left it behind. For
+    /// title-written textures refreshed on this submission (`uploads`), it
+    /// records `CopyTextureRegion` right before the list runs.
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+        let PreludePlan { aliasing, to_copy, syncs, barriers } = self.plan_prelude(uploads)?;
         let Some((allocator, list)) = self.prelude_parts() else {
             fail(format_args!("no host list for a state prelude"));
         };

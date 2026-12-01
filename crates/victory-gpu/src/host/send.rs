@@ -152,8 +152,46 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// Optional `VICTORY_SEND_SPARE_MB` overrides the cap; with
+/// `VICTORY_PRELUDE_BATCH=1` on limited-RAM hosts defaults to 128 MiB.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    static KEPT: OnceLock<u64> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        if let Some(mb) = std::env::var("VICTORY_SEND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return mb << 20;
+        }
+        if on_card() {
+            256 << 20
+        } else if super::prelude_batch() && crate::residency::limited_host_ram() {
+            128 << 20
+        } else {
+            768 << 20
+        }
+    })
+}
+
+/// Minimum allocation size for a submission's send buffer.
+/// Default is 8 MiB (unchanged). Setting `VICTORY_SEND_MIN_KB` (e.g. `512`) or
+/// enabling `VICTORY_PRELUDE_BATCH=1` lowers the floor (512 KiB) to avoid 16x
+/// Shared GPU over-allocation on typical ~380 KiB world submissions.
+fn min_size() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        if let Some(kb) = std::env::var("VICTORY_SEND_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return (kb.max(64)) << 10;
+        }
+        if super::prelude_batch() {
+            512 << 10
+        } else {
+            8 << 20
+        }
+    })
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -178,7 +216,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = size.max(min_size()).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -197,8 +235,13 @@ pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    let mut dropped = Vec::new();
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+        dropped.push(spare.remove(0));
+    }
+    drop(spare);
+    for mem in dropped {
+        crate::host::retire_resource(mem.buffer);
     }
 }
 
