@@ -8,6 +8,10 @@ use crate::{Console, Unimplemented};
 #[path = "fsr_4k.rs"]
 mod fsr_4k;
 
+#[cfg(windows)]
+#[path = "scripthook_host.rs"]
+mod scripthook_host;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -315,6 +319,12 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    scripthook_host::start(
+        title_dir,
+        image.base(),
+        u64::from(image.info().size_of_image),
+        image.info().timestamp,
+    );
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
