@@ -6814,14 +6814,18 @@ impl Host {
         // is out: until the flights sent so far have landed (those published
         // behind them have none yet, and only this thread sends them).
         if h.flown && self.card_results_low() {
+            let pp_wf = crate::prep_parts::start();
             let sent = SENT_FENCE.load(Ordering::Relaxed);
             let waiting = std::time::Instant::now();
             relay_wait(WHY_MOST, |line| {
                 !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence <= sent))
             });
             SEND_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            crate::prep_parts::stop(crate::prep_parts::Part::WaitFence, pp_wf);
         }
+        let pp_card = crate::prep_parts::start();
         let card = h.take.take().and_then(|take| self.card_record(take, None, h.flown));
+        crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_card);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             h.lists.push(Some(check));
         }
@@ -6842,18 +6846,24 @@ impl Host {
         // closed before any is sent.
         if !h.preludes.is_empty() {
             stage.next("sending: the lists' preludes");
+            let pp_pre = crate::prep_parts::start();
             h.preludes.drain(..).for_each(PreludeWork::record);
+            crate::prep_parts::stop(crate::prep_parts::Part::TexUpload, pp_pre);
         }
         stage.next("sending: waiting for the heaps' records");
+        let pp_wh = crate::prep_parts::start();
         drop(h.heaps);
+        crate::prep_parts::stop(crate::prep_parts::Part::WaitHeap, pp_wh);
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
+        let pp_hs = crate::prep_parts::start();
         crate::descriptor::make_waiting();
         // The slots its steps on the card fill, after the records.
         if let Some(slots) = h.slots.take() {
             stage.next("sending: the slots steps on the card fill");
             slots.write(true);
         }
+        crate::prep_parts::stop(crate::prep_parts::Part::HeapSync, pp_hs);
         #[cfg(feature = "diagnostics")]
         split.part(15);
         stage.next("sending: the lists");
@@ -6875,6 +6885,7 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let pp_ecl = crate::prep_parts::start();
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -6885,6 +6896,7 @@ impl Host {
             }
             self.queue.Signal(&self.fence, h.fence)
         };
+        crate::prep_parts::stop(crate::prep_parts::Part::ExecuteCommandLists, pp_ecl);
         signaled(h.fence);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
@@ -6899,13 +6911,16 @@ impl Host {
         // The present behind its copy.
         if let Some(chain) = h.present.take() {
             stage.next("sending: the host's Present");
+            let pp_pr = crate::prep_parts::start();
             // SAFETY: our swap chain; no other thread calls it until this
             // present is counted made ([`present_off_line`]).
             let _ = unsafe { chain.Present(0, DXGI_PRESENT(0)) };
+            crate::prep_parts::stop(crate::prep_parts::Part::WaitPresent, pp_pr);
             PRESENTS_MADE.fetch_add(1, Ordering::Release);
         }
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::prep_parts::flush_local();
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -7150,11 +7165,13 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
+        let pp_t = crate::prep_parts::start();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // What goes to the queue from here goes behind what was published.
         if !publish {
             wait_sent();
         }
+        crate::prep_parts::stop(crate::prep_parts::Part::WaitFence, pp_t);
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -7162,14 +7179,17 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
+        let pp_t = crate::prep_parts::start();
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
         let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
+        crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_t);
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        let pp_t = crate::prep_parts::start();
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
@@ -7185,6 +7205,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        crate::prep_parts::stop(crate::prep_parts::Part::WaitFence, pp_t);
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
@@ -7192,11 +7213,13 @@ impl Host {
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`),
         // otherwise the enqueue-time `heap_sync` stamp (`SyncRounds`).
+        let pp_t = crate::prep_parts::start();
         let heaps_on = crate::port_journal::on();
         let heaps_synced = match crate::port_journal::needed() {
             0 => crate::descriptor::begin_sync_heaps_for(heap_sync),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
+        crate::prep_parts::stop(crate::prep_parts::Part::HeapSync, pp_t);
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -7208,6 +7231,7 @@ impl Host {
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
+        let pp_t = crate::prep_parts::start();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -7230,6 +7254,7 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        crate::prep_parts::stop(crate::prep_parts::Part::SweepOther, pp_t);
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
@@ -7258,9 +7283,12 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         // What the submission asks about and refreshes in front of its
         // steps, in one walk over them ([`one_walk`]).
+        let pp_t = crate::prep_parts::start();
         let walked = (refresh_front() && one_walk()).then(|| batch.gather(runs, &parts));
+        crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_t);
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
+        let pp_watch = crate::prep_parts::start();
         if crate::watch::once() {
             let ranges: Vec<(usize, usize)> = match &walked {
                 Some(walked) => walked.asked(),
@@ -7300,20 +7328,31 @@ impl Host {
             }
             let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
             if !stale.is_empty() {
+                crate::prep_parts::stop(crate::prep_parts::Part::Watch, pp_watch);
+                let pp_wf = crate::prep_parts::start();
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges);
                 settled += settling.elapsed();
+                crate::prep_parts::stop(crate::prep_parts::Part::WaitFence, pp_wf);
+            } else {
+                crate::prep_parts::stop(crate::prep_parts::Part::Watch, pp_watch);
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
+            crate::prep_parts::stop(crate::prep_parts::Part::Watch, pp_watch);
+            let pp_wf = crate::prep_parts::start();
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
+            crate::prep_parts::stop(crate::prep_parts::Part::WaitFence, pp_wf);
+        } else {
+            crate::prep_parts::stop(crate::prep_parts::Part::Watch, pp_watch);
         }
         #[cfg(feature = "diagnostics")]
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        let pp_copies = crate::prep_parts::start();
         if let Some(walked) = walked {
             batch.refresh_walked(walked);
         } else if refresh_front() {
@@ -7333,10 +7372,13 @@ impl Host {
                 let plan = list.plan_prelude(&uploads);
                 plans.push((plan, uploads));
             }
+            crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_copies);
+            let pp_pre = crate::prep_parts::start();
             let (pb, recorded_preludes) = match self.record_prelude_batch(runs, &plans) {
                 Some((pb, cmds)) => (Some(pb), cmds),
                 None => (None, vec![None; runs.len()]),
             };
+            crate::prep_parts::stop(crate::prep_parts::Part::TexUpload, pp_pre);
             #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
             for (_run, (list, prelude)) in runs.iter().zip(recorded_preludes).enumerate() {
                 firsts.push(lists.len());
@@ -7357,10 +7399,14 @@ impl Host {
             }
             pb
         } else {
+            crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_copies);
             #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
             for (_run, list) in runs.iter().enumerate() {
+                let pp_rd = crate::prep_parts::start();
                 let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+                crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_rd);
                 firsts.push(lists.len());
+                let pp_pre = crate::prep_parts::start();
                 if preludes_off_line && uploads.is_empty() {
                     if let Some(work) = list.prelude_work() {
                         #[cfg(feature = "diagnostics")]
@@ -7373,6 +7419,7 @@ impl Host {
                     marks.push((lists.len(), crate::copystat::Timed::Prelude));
                     lists.push(Some(prelude));
                 }
+                crate::prep_parts::stop(crate::prep_parts::Part::TexUpload, pp_pre);
                 #[cfg(feature = "diagnostics")]
                 marks.push((
                     lists.len(),
@@ -7385,6 +7432,7 @@ impl Host {
             }
             None
         };
+        let pp_tail = crate::prep_parts::start();
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
@@ -7411,10 +7459,16 @@ impl Host {
         let flown = late && relay();
         // (Published: the thread that sends it waits, for the flights it sent.)
         if flown && !publish && self.card_results_low() {
+            crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_tail);
+            let pp_wf = crate::prep_parts::start();
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
+            crate::prep_parts::stop(crate::prep_parts::Part::WaitFence, pp_wf);
+        } else {
+            crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_tail);
         }
+        let pp_card = crate::prep_parts::start();
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
@@ -7435,6 +7489,7 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        crate::prep_parts::stop(crate::prep_parts::Part::Copies, pp_card);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
             marks.push((lists.len(), crate::copystat::Timed::Compare));
@@ -7480,15 +7535,20 @@ impl Host {
                 handoff: Some(Box::new(handoff)),
             };
             working(was_working);
+            crate::prep_parts::flush_local();
             return Some((submitted, sent));
         }
         stage.next("submit: waiting for the heaps' records");
+        let pp_wh = crate::prep_parts::start();
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
         crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
+        crate::prep_parts::stop(crate::prep_parts::Part::WaitHeap, pp_wh);
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
+        let pp_mw = crate::prep_parts::start();
         crate::descriptor::make_waiting();
+        crate::prep_parts::stop(crate::prep_parts::Part::HeapSync, pp_mw);
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -7516,6 +7576,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let pp_ecl = crate::prep_parts::start();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -7525,6 +7586,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            crate::prep_parts::stop(crate::prep_parts::Part::ExecuteCommandLists, pp_ecl);
             signaled(*submitted);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -7557,6 +7619,7 @@ impl Host {
                 handoff: None,
             };
             working(was_working);
+            crate::prep_parts::flush_local();
             return Some((submitted, sent));
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
@@ -7580,6 +7643,7 @@ impl Host {
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
+            let pp_ecl = crate::prep_parts::start();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
@@ -7588,6 +7652,7 @@ impl Host {
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                crate::prep_parts::stop(crate::prep_parts::Part::ExecuteCommandLists, pp_ecl);
                 signaled(*submitted);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
@@ -7646,6 +7711,7 @@ impl Host {
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        crate::prep_parts::flush_local();
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -11403,6 +11469,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             crate::shadow::back_line(frames);
+            crate::prep_parts::line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {
@@ -12042,6 +12109,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            let pp_pr = crate::prep_parts::start();
             let status = match &p.output {
                 PresentOutput::Direct(sc) if !handed => sc.Present(0, DXGI_PRESENT(0)),
                 PresentOutput::Direct(_) => windows::Win32::Foundation::S_OK,
@@ -12051,6 +12119,8 @@ impl Host {
                 }
                 PresentOutput::Detached => windows::Win32::Foundation::S_OK,
             };
+            crate::prep_parts::stop(crate::prep_parts::Part::WaitPresent, pp_pr);
+            crate::prep_parts::flush_local();
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());

@@ -1161,6 +1161,7 @@ impl State {
         if self.emu_batch.is_empty() {
             return;
         }
+        let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecMeshFallback);
         let batch = std::mem::take(&mut self.emu_batch);
         let Some(bufs) = crate::host::host().and_then(|h| h.mesh_emu_buffers()) else {
             return;
@@ -3133,6 +3134,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecDispatch);
         self.clear_window(list);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3750,6 +3752,7 @@ impl State {
         emu: &EmulatedMeshPipeline,
         x: u32,
     ) -> bool {
+        let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecMeshFallback);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -4353,6 +4356,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecDrawIndexed);
         self.clear_window(list);
         if crate::draw_map::skip_draw() {
             return;
@@ -4478,6 +4482,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecDrawIndexed);
         self.clear_window(list);
         if crate::draw_map::skip_draw() {
             return;
@@ -4707,6 +4712,11 @@ impl State {
             None => None,
         };
         let is_emu_mesh = kind == MESH && p.mesh_emu.is_some();
+        let _pp = crate::prep_parts::Scope::rec(if is_emu_mesh {
+            crate::prep_parts::Part::RecMeshFallback
+        } else {
+            crate::prep_parts::Part::RecIndirect
+        });
         let emu_single_info = if is_emu_mesh && max == 1 && counter.is_none() {
             let emu = p.mesh_emu.as_ref().expect("mesh_emu");
             let Some(bufs) = crate::host::host().and_then(|h| h.mesh_emu_buffers()) else {

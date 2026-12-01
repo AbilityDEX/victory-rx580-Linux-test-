@@ -504,6 +504,7 @@ pub(crate) fn sync_heaps() {
     if !sync_on() {
         return;
     }
+    let _pp = crate::prep_parts::Scope::flushed(crate::prep_parts::Part::HeapSync);
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);

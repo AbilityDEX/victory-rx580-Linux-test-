@@ -743,6 +743,8 @@ extern "system" fn close(this: This) -> HRESULT {
         state.flush_emu_batch(host);
         host.close();
     });
+    #[cfg(windows)]
+    crate::prep_parts::flush_local();
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
