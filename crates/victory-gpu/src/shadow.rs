@@ -6087,6 +6087,100 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether the span-aware 8-slot thread-local MRU cache is active
+/// (`VICTORY_SHADOW_MRU=1` or live `@shadow_mru=1`; default OFF).
+///
+/// Unlike [`FOUND`] (which keys by exact `(address, len)` and misses on every
+/// varying offset inside the 174 MiB constant ring, VB/IB, or indirect arg
+/// buffers), [`SPAN_MRU`] caches `(k_start, next_start, e_end)` so every offset
+/// inside a hot buffer hits without touching the global `BUFFERS` RwLock.
+fn shadow_mru_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::ShadowMru, "VICTORY_SHADOW_MRU")
+}
+
+const SPAN_MRU_LEN: usize = 8;
+
+struct SpanMruEntry {
+    k_start: u64,
+    next_start: u64,
+    e_end: u64,
+    changed: u64,
+    shadow: std::sync::Weak<Shadow>,
+}
+
+impl Default for SpanMruEntry {
+    fn default() -> Self {
+        Self {
+            k_start: 0,
+            next_start: 0,
+            e_end: 0,
+            changed: 0,
+            shadow: std::sync::Weak::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SPAN_MRU: std::cell::RefCell<[SpanMruEntry; SPAN_MRU_LEN]> =
+        std::cell::RefCell::new(std::array::from_fn(|_| SpanMruEntry::default()));
+}
+
+#[inline]
+fn span_mru_matches(k_start: u64, next_start: u64, e_end: u64, address: u64, end: u64) -> bool {
+    address >= k_start && address < next_start && end <= e_end
+}
+
+fn found_span(address: u64, end: u64) -> Option<Arc<Shadow>> {
+    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let shadow = SPAN_MRU.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        for i in 0..SPAN_MRU_LEN {
+            let e = &entries[i];
+            if e.changed == changed && span_mru_matches(e.k_start, e.next_start, e.e_end, address, end) {
+                let upgraded = e.shadow.upgrade();
+                if i > 0 && upgraded.is_some() {
+                    entries.swap(0, i);
+                }
+                return upgraded;
+            }
+        }
+        None
+    })?;
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+}
+
+fn remember_span(k_start: u64, next_start: u64, e_end: u64, changed: u64, shadow: &Arc<Shadow>) {
+    if next_start <= k_start {
+        return;
+    }
+    SPAN_MRU.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        // Update in place if this exact span is already present, else shift right and insert at 0.
+        if let Some(pos) = entries.iter().position(|e| e.k_start == k_start && e.e_end == e_end) {
+            entries[pos] = SpanMruEntry {
+                k_start,
+                next_start,
+                e_end,
+                changed,
+                shadow: Arc::downgrade(shadow),
+            };
+            if pos > 0 {
+                entries.swap(0, pos);
+            }
+            return;
+        }
+        entries.rotate_right(1);
+        entries[0] = SpanMruEntry {
+            k_start,
+            next_start,
+            e_end,
+            changed,
+            shadow: Arc::downgrade(shadow),
+        };
+    });
+}
+
 /// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
 fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
@@ -6235,19 +6329,30 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
-    let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    let end = address.checked_add(len.max(1))?;
+    let mru = shadow_mru_on();
+    if mru && let Some(shadow) = found_span(address, end) {
         return Some(shadow);
     }
-    let end = address.checked_add(len.max(1))?;
+    let quick = quick_find();
+    if !mru && quick && let Some(shadow) = found(address, len) {
+        return Some(shadow);
+    }
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
-                if quick {
+            Some((k, Entry { shadow: Some(shadow), end: e_end })) => {
+                let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+                if mru {
+                    let next_start = map
+                        .range((std::ops::Bound::Excluded(*k), std::ops::Bound::Unbounded))
+                        .next()
+                        .map_or(u64::MAX, |((s, _), _)| *s);
+                    remember_span(k.0, next_start, *e_end, changed, shadow);
+                } else if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, changed, shadow);
                 }
                 return Some(shadow.clone());
             }
@@ -6941,4 +7046,41 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod span_mru_tests {
+    use super::span_mru_matches;
+    use std::collections::BTreeMap;
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    #[test]
+    fn span_mru_predicate_matches_btreemap_lookup() {
+        let mut map: BTreeMap<(u64, usize), u64> = BTreeMap::new();
+        map.insert((0x1000, 1), 0x5000);
+        map.insert((0x2000, 2), 0x3000);
+        map.insert((0x6000, 3), 0x9000);
+        map.insert((0x6000, 4), 0x7000);
+        for (k, &e_end) in &map {
+            let next_start = map
+                .range((Excluded(*k), Unbounded))
+                .next()
+                .map_or(u64::MAX, |((s, _), _)| *s);
+            for addr in (0x0800..0x9800).step_by(0x400) {
+                for len in [0x200u64, 0x800, 0x1800, 0x2800] {
+                    let end = addr + len;
+                    if span_mru_matches(k.0, next_start, e_end, addr, end) {
+                        let got = map
+                            .range(..=(addr, usize::MAX))
+                            .rev()
+                            .take(64)
+                            .find(|(_, e)| **e >= end)
+                            .map(|(mk, _)| *mk);
+                        assert_eq!(got, Some(*k), "addr={addr:#x} end={end:#x} k={k:#x?} next={next_start:#x}");
+                    }
+                }
+            }
+        }
+        assert!(!span_mru_matches(0x6000, 0x6000, 0x9000, 0x6000, 0x8000));
+    }
 }
