@@ -25,3 +25,47 @@ Goal: 1-3k draws -> 33 ms/frame (30 fps), 6k+ draws -> <66 ms/frame (15 fps). Pi
   `rec (state, drawIdx, disp, ind, meshEmu) | prep (watch, copies, texUp, heapSync, sweep) | waits (fence, heap, present) | ecl`.
 - **Expected**: Identifies the dominant ms slice of `preparing` (43-50 ms) with near-zero overhead when on and zero when off.
 - **Measured**: Pending Claude test run.
+
+
+### Task 11: VIctory-reloaded ports (Biskwit, GPL-3)
+- `3f74e50d` **Live switch table (`switch.rs`)**: `@<name>=0|1` in `skip.txt` parsed alongside skip rules.
+- `501eca5b` **`VICTORY_TAKE_UNLOCKED` / `@take_unlocked=1`** (LIVE, default OFF): `card_take` skips `CARD_WORK` mutex when `card_ready()`, `card_record` snapshots `befores` once.
+- `1a18d539` **`VICTORY_WIDE_WAKE` / `@wide_wake=1`** (LIVE, default OFF): `notify_one` per shareable job in `shadow.rs` instead of `notify_all` thundering herd.
+- `85939d35` **`VICTORY_PAGE_MAP_ASIDE` / `@page_map_aside=1`** (LIVE, default OFF): defers `CopyPageMappingsBatchX` behind a page-only queue wait instead of blocking the calling title thread.
+- `9f5d9f06` **`VICTORY_PLACE_APART` / `@place_apart=1`**, **`VICTORY_PLACE_LANE` / `@place_lane=1`** (LIVE, default OFF), **`VICTORY_TITLE_AFFINITY=0`** (env): hybrid core pinning (`victory-list` to E-cores, lane to P-core, lift Xbox 6-core affinity mask).
+
+### Task 12: deVIant GPU-side batching & precise barriers (DanShag/deVIant, GPL-3)
+- `3b8f54be` **`VICTORY_PLACED_MIRROR` / `@placed_mirror=1`** (LIVE, default OFF): same-list fills after GPU placed copies read the submission-time source through the preamble (`MOST` 12288 -> 32768).
+- `a942ccbb` **`VICTORY_PRECISE_BARRIERS` / `@precise_barriers=1`** (LIVE, default OFF): `BarrierNeed::{None, RawOrWaw, WarOrUnknown}` + `uav_dirty`/`work_dirty` tracking (with `HANDOFF.md` `flush_emu_batch` safety guard).
+- `f6e369fc` **`VICTORY_INDIRECT_BATCH8` / `@indirect_batch8=1`** (LIVE, default OFF): 8-source 256-thread (`numthreads(256,1,1)` = 4 native GCN wave64s) indirect clamp pass.
+- `4569a242` **`VICTORY_MESH_PACKED` / `@mesh_packed=1`** (LIVE, default OFF): `Record::MeshPacked` GPU bump allocator packing up to 192 indirect mesh draws into `out_buf`/`slots[0]` with 1 UAV->SRV transition per wave.
+
+### Task 11 Follow-up (Claude priority request)
+- `050071b1` **Main OFF-by-default switches exposed LIVE**: `@port_guard=1` (`VICTORY_PORT_GUARD`, verified RwLock/VIEWS live-safe), `@port_journal=1` (`VICTORY_PORT_JOURNAL`), `@ask_noreset=1` (`VICTORY_ASK_NORESET`), `@ask_spread=1` (`VICTORY_ASK_SPREAD`). Confirmed `OFF_LINE`, `UNDER_MASKS`, `CARD_NEAR`, `PRESENT_OFF_LINE`, `ONE_WALK`, `PRELUDE_OFF_LINE`, `PLAN_ONCE`, `REFRESH_STAMPS`, and `Ahead` index are already ON by default in `main`.
+- `0d9a7305` **`VICTORY_PRELUDE_OFFLINE_BATCH` / `@prelude_offline_batch=1`** (LIVE, default OFF): unifies `VICTORY_PRELUDE_BATCH=1` + `VICTORY_PRELUDE_OFF_LINE`, recording pooled batched preludes (including texture uploads & prefill buffers) on `victory-send` instead of blocking the submitting thread.
+
+
+### Task 13: d4gb/lowend copy ports + CPU-count thread profile
+- `237e02e9` **`VICTORY_WATCH_WORDS` / `@watch_words=1`** (LIVE, default OFF): 64-block word-at-a-time clean check (`Blocks::all`) in `watch.rs::guard`.
+- `7d391b2d` **`VICTORY_REFRESH_BATCH` / `@refresh_batch=1`** (LIVE, default OFF): amortized `JournalRead` + `pending_any`/`ranged_any` atomic empty flags + pre-`ask_ahead` batched no-op refresh filtering via `wide_chunks` (with deferred `stamp_register` outside the read lock).
+- `620f9a69` **`VICTORY_PLACED_TITLE` / `@placed_title=1`** (LIVE, default OFF; optional `VICTORY_PLACED_UNDECLARED=0`): small <=64 KiB title-owned placed copies write title memory at submission without stalling CPU readers for every flight.
+- `282adfdc` **`VICTORY_HELPER_PRIORITY` / `@helper_priority=1`** (LIVE, default OFF): raises `victory-heap-sync`, `victory-aside`, `land` pools, and `victory-wide` to `THREAD_PRIORITY_ABOVE_NORMAL` (lowend measured 8.6 -> 9.6 fps & -5.5 ms refreshes on 6-core CPU).
+- `ce0821db` **`VICTORY_CLAMP_POOL=1`** (env, default OFF), **`VICTORY_CARD_COPY_TRIM=1`** (env, default OFF), **`VICTORY_POOL_TIGHT` / `@pool_tight=1`** (LIVE, default OFF): 56 KiB pooled clamp/indirect buffers + 65,280 B small card copies (avoids AMD 64 KiB -> 256 KiB VRAM cliff, saving ~1.5 GB VRAM) + tightest-hole texture allocation + in-place `join_ranges`.
+- `4ed3c338` **`VICTORY_CPU_PROFILE=1`** (env, default OFF): auto-scales `THIN_THREADS`, `LAND_THREADS`, `MAP_THREADS`, `WIDE_THREADS`, `UNDER_THREADS`, `VIEW_THREADS`, and `DSTORAGE_WORKERS` from logical CPU count (4/6/8/12/16/24+ tiers) when individual env vars are unset.
+
+
+### Task 15: Project-Echidna (Kachow) CPU-side ports (fauxn9/Project-Echidna, GPL-3)
+- `3c02090f` **`VICTORY_GUARD_BATCH` / `@guard_batch=1`** (LIVE, default OFF): guards all view-memory refresh ranges in a submission in one `watch::guard_ahead` batch right after `ask_once` (using `AskingMany`, unstamping `VICTORY_REFRESH_STAMPS` via `j.note`, compatible with `PORT_GUARD` + `PORT_JOURNAL` + `REFRESH_BATCH`).
+- `f5bd7392` **`VICTORY_HEAP_PASS_LITE` / `@heap_pass_lite=1`** (LIVE, default OFF): incremental per-copy `SweepRanges` (eliminates 72k-slot full HashMap rebuild every pass!), bitmask `Slots::take_with` (`buffer_slots_to_sweep`), and single-lock `HostList::defer_refreshes` (1 lock instead of ~4,200).
+- `e1e34776` **`VICTORY_LAZY_LISTS` / `@lazy_lists=1`** (LIVE, default OFF): submitted command lists release their host list (`None`) until their next `Reset` (Echidna measured median RAM 18,232 -> 17,596 MB, peak 19,636 -> 18,581 MB on 16 GB PC).
+- `74dd99a5` **`VICTORY_STAGING_RAM_RESERVE_MB=<MB>`** (env, default `0`): refuses speculative texture staging growth when free physical RAM (`GlobalMemoryStatusEx::ullAvailPhys`) falls below reserve (works standalone even without `VICTORY_RESIDENCY=1`).
+- `b888d0a8` **`VICTORY_SECTION_MB=<MB>`** (env, default `0`): splits `XMemAllocatePhysicalPages` into bounded sections (e.g. 16 MiB) + converts `inplace.rs` `sections`/`whole` from `Vec` to `BTreeMap` for O(log N) lookup. **Bonus**: keeps allocations <= 256 MiB single-section when `VICTORY_PORT_CONSTANTS=1` so Renderer Port #1 and `VICTORY_SECTION_MB=16` work together!
+- `3dbef091` **`@late_wait_lists=<N>`** (LIVE integer override for `VICTORY_LATE_WAIT_LISTS`, default `256`, clamped `1..=4096`).
+
+### Task 14: NO LIMITS (original optimizations for RX 580 + i5-9600K)
+- `0d9a7305` (14a, shipped in Task 11 follow-up) **`VICTORY_PRELUDE_OFFLINE_BATCH` / `@prelude_offline_batch=1`** (LIVE, default OFF): unifies `PRELUDE_BATCH` + `PRELUDE_OFF_LINE` on `victory-send`.
+- `5c29362b` (14b) **`VICTORY_SIMD_COPYBACK` / `@simd_copy_back=1`** (LIVE, default OFF): runtime-dispatched 256-bit AVX2 diff/merge/xor (`first_difference_avx2`, `last_difference_avx2`, `merge_piece_avx2`, `card_merge_loop_avx2`, `xor_bytes_avx2`, `back_piece_merge_avx2`) + reusable `thread_local! WAS_SCRATCH` in `shadow.rs` (eliminates heap allocs and accelerates the ~9-10 ms/frame CPU copy-back path by 4-8x on i5-9600K AVX2; verified bit-exact vs scalar via `simd_copy_back_matches_scalar`).
+- `70a8f496` (14c) **`VICTORY_STATE_CACHE` / `@state_cache=1`** (LIVE, default OFF): lock-free per-`draw::State` `HostStateCache` caching graphics & compute root slots (CBV/SRV/UAV/descriptor table/root constants up to 32 params, O(1) epoch invalidation), `IASetVertexBuffers`, and `IASetIndexBuffer` with strict invalidation at `reset`, `replay`, `external_compute`, `SetDescriptorHeaps`, root-signature changes, direct emulated mesh root sets, and `rectangles()`.
+- `1393fcd7` (14d) **`VICTORY_PORT_ALL_HEAPS=1|2`** (env, default OFF; optional `VICTORY_PORT_MAX_MB`, default `1024`): extends Renderer Port #1 (`OpenExistingHeapFromAddress1` zero-copy) beyond 4 GiB to non-tile-mapped 64-bit section stretches, tracking `CopyPageMappingsBatchX` virtual spans in `port::TILED_RANGES` to strictly exclude tile-mapped ranges (and `title_memory_freeing` any overlap before mapping). Mode `1` keeps large `>= 16 MiB` card buffers in GDDR5 VRAM while putting `< 16 MiB` buffers and all loose windows in place; mode `2` ports `>= 16 MiB` 64-bit buffers too. Also enables `xmem::port_on()` automatically.
+- `ad502171` (14e) **`VICTORY_SUBMIT_COALESCE` / `@submit_coalesce=1`** (LIVE, default OFF): exposes upstream submission coalescing (`VICTORY_JOIN_PARTS=8`, up to 8 ready submissions / 48 lists per `Host::submit`) as a live switch.
+- `6047f4d0` (unit-test fix) `watch.rs`: made `Blocks::all(a, b)` vacuously true on empty ranges `[a, a)` (caught by `watch::blocks_all_tests`; all 12 targeted `victory-gpu` unit tests pass).
