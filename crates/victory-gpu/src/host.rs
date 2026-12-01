@@ -704,6 +704,10 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Approximate count of objects waiting in `RETIRED` across all shards so
+/// async `bury()` can fall back to synchronous draining if a burst piles up.
+static RETIRED_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -716,6 +720,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIRED_PENDING.fetch_add(1, Ordering::Relaxed);
     retired().push_back((started, Retired::Any(Box::new(object))));
 }
 
@@ -729,6 +734,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIRED_PENDING.fetch_add(1, Ordering::Relaxed);
     retired().push_back((started, Retired::Resource(object)));
 }
 
@@ -746,21 +752,92 @@ pub(crate) fn bury_lag() -> u64 {
     })
 }
 
+/// Whether retired D3D12 resources are dropped asynchronously on a bounded
+/// background reaper thread (`VICTORY_BURY_ASYNC=1`; off by default so main
+/// drops synchronously on landing). When enabled, wakes `victory-bury` every
+/// ~16 ms and still drains synchronously immediately on `critical_commit()`
+/// or when > 256 objects are pending.
+fn bury_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BURY_ASYNC").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("bounded async bury reaper active (VICTORY_BURY_ASYNC=1)");
+        }
+        on
+    })
+}
+
+fn bury_now(finished: u64) {
+    let finished = finished.saturating_sub(bury_lag());
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for part in &RETIRED {
+        let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
+        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        if n > 0 {
+            done.extend(retired.drain(..n));
+        }
+    }
+    if !done.is_empty() {
+        let _ = RETIRED_PENDING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(done.len()))
+        });
+    }
+    drop(done);
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
-            let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-            if n == 0 {
-                continue;
-            }
-            retired.drain(..n).collect()
-        };
-        drop(done);
+    if !bury_async()
+        || crate::residency::critical_commit()
+        || RETIRED_PENDING.load(Ordering::Relaxed) > 256
+    {
+        bury_now(finished);
+        return;
+    }
+    static TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_WAKE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WAKE: OnceLock<std::sync::Arc<(Mutex<u64>, std::sync::Condvar)>> = OnceLock::new();
+    TARGET.fetch_max(finished, Ordering::Release);
+    let now = coarse_ms();
+    let last = LAST_WAKE.load(Ordering::Relaxed);
+    if now < last + 16
+        || LAST_WAKE
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let pair = WAKE.get_or_init(|| {
+        let pair = std::sync::Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
+        let worker_pair = std::sync::Arc::clone(&pair);
+        let _ = std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                let (lock, cv) = &*worker_pair;
+                let mut seen = 0u64;
+                loop {
+                    let target = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while *guard <= seen {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        seen = *guard;
+                        seen
+                    };
+                    let _ = std::panic::catch_unwind(|| bury_now(target));
+                }
+            });
+        pair
+    });
+    let target = TARGET.load(Ordering::Acquire);
+    if let Ok(mut guard) = pair.0.try_lock()
+        && target > *guard
+    {
+        *guard = target;
+        pair.1.notify_one();
     }
 }
 
