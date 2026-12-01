@@ -1,6 +1,9 @@
-//! The `VICTORY_*` on/off switches (`VICTORY_D3D12_DEBUG=1` and its siblings).
+//! The `VICTORY_*` on/off switches (`VICTORY_D3D12_DEBUG=1` and its siblings)
+//! and live `@<name>=0|1` overrides parsed from `VICTORY_SKIP_FILE` (`skip.txt`).
 
 use std::ffi::OsStr;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 /// Whether a switch's value turns it on: it is set, and is not `0`.
 ///
@@ -13,6 +16,124 @@ fn value_is_on(value: Option<&OsStr>) -> bool {
 /// Whether the environment variable `name` switches something on.
 pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
+}
+
+/// Live-togglable boolean switches readable at runtime from `@<key>=0|1` lines
+/// in `%LOCALAPPDATA%\victory-rx580\skip.txt` (`VICTORY_SKIP_FILE`), falling
+/// back to their `VICTORY_<ENV>` environment variable (default OFF).
+///
+/// Encoding in `LIVE_FLAGS`: `0` = unset in skip.txt (use env default OFF),
+/// `1` = forced OFF (`@key=0`), `2` = forced ON (`@key=1`).
+#[cfg(windows)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub(crate) enum LiveFlag {
+    PageMapAside = 0,
+    TakeUnlocked = 1,
+    AheadIndex = 2,
+    WideWake = 3,
+    PlaceApart = 4,
+    PlaceLane = 5,
+    IndirectBatch8 = 6,
+    MeshPacked = 7,
+    PreciseBarriers = 8,
+    PlacedMirror = 9,
+    PlacedTitle = 10,
+    RefreshBatch = 11,
+    WatchWords = 12,
+    HelperPriority = 13,
+    ClampPool = 14,
+    PoolTight = 15,
+    // Task 14 novel FPS-wave switches:
+    PreludeOfflineBatch = 16,
+    StateCache = 17,
+    PortAllHeaps = 18,
+    SimdCopyBack = 19,
+    SubmitCoalesce = 20,
+}
+
+#[cfg(windows)]
+const LIVE_COUNT: usize = 21;
+
+#[cfg(windows)]
+const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
+    ("page_map_aside", LiveFlag::PageMapAside),
+    ("take_unlocked", LiveFlag::TakeUnlocked),
+    ("ahead_index", LiveFlag::AheadIndex),
+    ("wide_wake", LiveFlag::WideWake),
+    ("place_apart", LiveFlag::PlaceApart),
+    ("place_lane", LiveFlag::PlaceLane),
+    ("indirect_batch8", LiveFlag::IndirectBatch8),
+    ("mesh_packed", LiveFlag::MeshPacked),
+    ("precise_barriers", LiveFlag::PreciseBarriers),
+    ("placed_mirror", LiveFlag::PlacedMirror),
+    ("placed_title", LiveFlag::PlacedTitle),
+    ("refresh_batch", LiveFlag::RefreshBatch),
+    ("watch_words", LiveFlag::WatchWords),
+    ("helper_priority", LiveFlag::HelperPriority),
+    ("clamp_pool", LiveFlag::ClampPool),
+    ("pool_tight", LiveFlag::PoolTight),
+    ("prelude_offline_batch", LiveFlag::PreludeOfflineBatch),
+    ("state_cache", LiveFlag::StateCache),
+    ("port_all_heaps", LiveFlag::PortAllHeaps),
+    ("simd_copy_back", LiveFlag::SimdCopyBack),
+    ("submit_coalesce", LiveFlag::SubmitCoalesce),
+];
+
+#[cfg(windows)]
+static LIVE_FLAGS: [AtomicU8; LIVE_COUNT] = [const { AtomicU8::new(0) }; LIVE_COUNT];
+
+/// Parses `@<key>=0|1` lines from `VICTORY_SKIP_FILE` (`skip.txt`).
+#[cfg(windows)]
+pub(crate) fn read_live(text: &str) {
+    let mut vals = [0u8; LIVE_COUNT];
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix('@') else { continue };
+        let Some((k, v)) = rest.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        let parsed = match v {
+            "1" | "on" | "true" => 2u8,
+            "0" | "off" | "false" => 1u8,
+            _ => continue,
+        };
+        for &(key, flag) in &LIVE_KEYS {
+            if k.eq_ignore_ascii_case(key) {
+                vals[flag as usize] = parsed;
+                break;
+            }
+        }
+    }
+    for (slot, val) in LIVE_FLAGS.iter().zip(vals) {
+        slot.store(val, Relaxed);
+    }
+}
+
+/// Fast-path live switch check (default OFF). If `@<key>` is set in `skip.txt`,
+/// that value wins immediately; otherwise returns `env_default`.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn live_or(flag: LiveFlag, env_default: bool) -> bool {
+    match LIVE_FLAGS[flag as usize].load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => env_default,
+    }
+}
+
+/// Live-overridable default-OFF switch: checks `@<key>` in `skip.txt` first,
+/// then cached `VICTORY_<ENV>` env var (default OFF).
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! live_off {
+    ($flag:expr, $env:literal) => {{
+        static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let env_on = *ENV.get_or_init(|| $crate::switch::on($env));
+        $crate::switch::live_or($flag, env_on)
+    }};
 }
 
 /// A switch that is on unless its variable is `0`, read once; with
@@ -68,5 +189,16 @@ mod tests {
         for value in ["", "true", "yes", "2", "00", " 0", "0 "] {
             assert!(value_is_on(Some(OsStr::new(value))), "{value:?}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_flags_parse_and_override() {
+        super::read_live("@watch_words=1\n@placed_mirror=0\n");
+        assert!(super::live_or(super::LiveFlag::WatchWords, false));
+        assert!(!super::live_or(super::LiveFlag::PlacedMirror, true));
+        assert!(!super::live_or(super::LiveFlag::TakeUnlocked, false));
+        super::read_live("");
+        assert!(!super::live_or(super::LiveFlag::WatchWords, false));
     }
 }
