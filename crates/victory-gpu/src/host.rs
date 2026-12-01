@@ -9053,7 +9053,10 @@ impl HostList {
                 }
             }
         } else {
-            let mut copying = std::collections::HashMap::with_capacity((syncs.len() * 2 + uploads.len()).max(4));
+            let mut copying: ByCopy<u32> = std::collections::HashMap::with_capacity_and_hasher(
+                (syncs.len() * 2 + uploads.len()).max(4),
+                Default::default(),
+            );
             for (depth, twin, colour) in &syncs {
                 let (from, to) = if *colour {
                     (depth, &twin.colour)
@@ -11148,6 +11151,55 @@ impl Batch {
         self.refresh_spans_do(spans, due);
     }
 
+    /// Whether unchanged refresh spans are filtered out (in parallel when many)
+    /// BEFORE `ask_ahead()` / `GetWriteWatch` asking (Dark-Victory `4ecf4d9`).
+    /// Default OFF (`@drop_noop_refresh=1` or `VICTORY_DROP_NOOP_REFRESH=1`).
+    fn drop_noop_refresh_on() -> bool {
+        crate::live_off!(crate::switch::LiveFlag::DropNoopRefresh, "VICTORY_DROP_NOOP_REFRESH")
+    }
+
+    /// Drops refresh spans already known to copy nothing before `ask_ahead()`
+    /// asks the kernel or workers are woken (in parallel when > 256).
+    fn drop_noop(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+        if spans.is_empty() {
+            return;
+        }
+        const PARALLEL: usize = 256;
+        const GROUP: usize = 64;
+        #[cfg(feature = "diagnostics")]
+        let all = spans.len();
+        if spans.len() > PARALLEL {
+            use std::sync::atomic::AtomicBool;
+            let shared = std::sync::Arc::new(std::mem::take(spans));
+            let keep: std::sync::Arc<Vec<AtomicBool>> =
+                std::sync::Arc::new((0..shared.len()).map(|_| AtomicBool::new(false)).collect());
+            {
+                let (shared, keep) = (shared.clone(), keep.clone());
+                crate::shadow::wide_chunks(shared.len(), GROUP, move |range| {
+                    for i in range {
+                        let (shadow, from, to) = &shared[i];
+                        keep[i].store(!shadow.nothing_new(*from, *to - *from), Ordering::Relaxed);
+                    }
+                });
+            }
+            let mut out = Vec::with_capacity(shared.len());
+            for (i, span) in std::sync::Arc::try_unwrap(shared)
+                .unwrap_or_else(|shared| (*shared).clone())
+                .into_iter()
+                .enumerate()
+            {
+                if keep[i].load(Ordering::Relaxed) {
+                    out.push(span);
+                }
+            }
+            *spans = out;
+        } else {
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        }
+        #[cfg(feature = "diagnostics")]
+        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+    }
+
     /// Of [`Batch::refresh_front`]: `spans` (copy, from, to) and the textures
     /// `due` are brought up to date, on several threads.
     fn refresh_spans_do(
@@ -11164,10 +11216,12 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // many: then beside the others (or dropped in parallel ahead of
+        // `ask_ahead()` under `@drop_noop_refresh=1`).
         const FEW: usize = 256;
         let mut spans = spans;
         let batch = crate::watch::refresh_batch();
+        let drop_noop = Self::drop_noop_refresh_on();
         // (Renderer port #6: on the threads beside, whatever their number.)
         let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
         if batch {
@@ -11214,6 +11268,9 @@ impl Batch {
             }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        } else if drop_noop {
+            let _known = crate::timeline::span("refreshes in front: drop no-op spans");
+            Self::drop_noop(&mut spans);
         } else if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
@@ -11236,7 +11293,7 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if !batch && many && shadow.nothing_new(*from, *to - *from) {
+            if !batch && !drop_noop && many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                 return;
@@ -11374,7 +11431,12 @@ impl Batch {
         let light = crate::watch::light();
         // Renderer port #6: looked at on the threads beside, below.
         let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
-        if light && self.refreshes.len() <= FEW && !beside {
+        let drop_noop = light && Self::drop_noop_refresh_on();
+        if drop_noop {
+            let started = std::time::Instant::now();
+            Self::drop_noop(&mut self.refreshes);
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        } else if light && self.refreshes.len() <= FEW && !beside {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -11423,7 +11485,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 if crate::watch::refresh_batch() {
                     const CHUNK: usize = 32;
-                    let check_noop = refreshes.len() > FEW || beside;
+                    let check_noop = !drop_noop && (refreshes.len() > FEW || beside);
                     crate::shadow::wide_chunks(refreshes.len(), CHUNK, move |range| {
                         if !check_noop {
                             for i in range {
@@ -11467,7 +11529,7 @@ impl Batch {
                 } else {
                     crate::shadow::wide_each(refreshes.len(), move |i| {
                         let (shadow, from, to) = &refreshes[i];
-                        if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                        if !drop_noop && (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                             #[cfg(feature = "diagnostics")]
                             FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                             return;

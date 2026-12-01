@@ -821,10 +821,17 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-/// The barrier on host resources, or `None` if it names a resource the host
-/// GPU does not have (buffers so far).
+/// Whether a UAV barrier on a depth-stencil texture waits for both plane twins
+/// (stencil twin + depth-plane twin, ported from VIctory-Neo `d533ce6d`).
+/// Default OFF (`@depth_twin_uav=1` or `VICTORY_DEPTH_TWIN_UAV=1`).
 #[cfg(windows)]
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+fn depth_twin_uav() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::DepthTwinUav, "VICTORY_DEPTH_TWIN_UAV")
+}
+
+/// The barriers a title barrier `b` records on host resources, appended to `out`.
+#[cfg(windows)]
+fn host_barriers(list: &crate::host::HostList, b: &Barrier, out: &mut Vec<Barrier>) {
     use windows::core::Interface;
     let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
@@ -832,48 +839,79 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // A split barrier's first half: its second half transitions.
             const BEGIN_ONLY: u32 = 1;
             if b.flags & BEGIN_ONLY != 0 {
-                return None;
+                return;
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
-            let (texture, before) = list.transition(b.first, wanted)?;
-            Some(Barrier {
+            let Some((texture, before)) = list.transition(b.first, wanted) else {
+                return;
+            };
+            out.push(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
                 last: u64::from(crate::host::legal_state(texture, wanted)),
-            })
+            });
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
+        1 => {
+            let first = if b.first.is_null() {
                 b.first
             } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
+                let Some(h) = host(b.first) else { return };
+                h
+            };
+            let second = if b.second == 0 {
                 0
             } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+                let Some(h) = host(b.second as This) else { return };
+                h as u64
+            };
+            out.push(Barrier { first, second, ..*b });
+        }
+        2 => {
+            if b.first.is_null() {
+                out.push(*b);
+                return;
+            }
+            // A depth texture's unordered access is its colour twin's (and
+            // under `@depth_twin_uav=1`, also its depth-plane twin's for
+            // tiled lighting material classes).
+            if depth_twin_uav() {
+                let mut pushed = false;
+                if let Some(twin) = crate::resource::twin_resource(b.first) {
+                    out.push(Barrier {
+                        first: twin.as_raw().cast_const().cast(),
+                        ..*b
+                    });
+                    pushed = true;
                 }
-            },
-            ..*b
-        }),
-        _ => None,
+                if let Some(plane) = crate::resource::twin_plane_resource(b.first) {
+                    out.push(Barrier {
+                        first: plane.as_raw().cast_const().cast(),
+                        ..*b
+                    });
+                    pushed = true;
+                }
+                if pushed {
+                    return;
+                }
+                if let Some(first) = host(b.first) {
+                    out.push(Barrier { first, ..*b });
+                }
+                return;
+            }
+            let first = match crate::resource::twin_resource(b.first) {
+                Some(twin) => twin.as_raw().cast_const().cast(),
+                None => match host(b.first) {
+                    Some(h) => h,
+                    None => return,
+                },
+            };
+            out.push(Barrier { first, ..*b });
+        }
+        _ => {}
     }
 }
 
@@ -901,10 +939,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host: Vec<Barrier> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            host_barriers(list, b, &mut host);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
