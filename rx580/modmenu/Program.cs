@@ -265,8 +265,9 @@ class Menu : Form
         A(o, "Dil: Türkçe|Language: English", "dili değiştirir|switch language", () => { en = !en; SaveFile(Auto); });
         A(o, "Tam görüntü (hepsi açık)|Full image (all on)", "bütün geçişler çalışır|every pass runs", () => { foreach (var x in all.Where(x => x.IsGroup && x.Key != "killfx")) x.Off = false; Apply(); });
         // Balanced: screen probes, probes, reflections, shadows, AO and culling stay on (with them off the player glows
-        // white at night); world probe gather stays off (breaks the night picture); killfx off (GPU hang suspect).
-        A(o, "Dengeli ayar|Balanced preset", "bulut, sis, RT, ölüm/kan efektleri kapalı|clouds, fog, RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "bvhskin" or "fog" or "fogvol" or "cloudbake" or "probegather" or "dof" or "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
+        // white at night); killfx off (GPU hang suspect). 12-01: the user's set (both 4 GB and 8 GB): RT character
+        // skinning, world probe gather and depth of field back on (earlier note: probe gather off had fixed the night picture).
+        A(o, "Dengeli ayar|Balanced preset", "bulut, sis, RT, ölüm/kan efektleri kapalı|clouds, fog, RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "fog" or "fogvol" or "cloudbake" or "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
         foreach (var n in new[] { 1, 2, 3 })
         {
             A(o, $"Kaydet {n}|Save {n}", "şimdiki ayarı saklar|stores the current set", () => { SaveFile(Slot(n)); Say((en ? "saved: " : "kaydedildi: ") + n); });
