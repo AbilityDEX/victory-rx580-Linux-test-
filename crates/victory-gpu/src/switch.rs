@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
 /// Whether a switch's value turns it on: it is set, and is not `0`.
 ///
@@ -54,10 +54,14 @@ pub(crate) enum LiveFlag {
     PortJournal = 21,
     AskNoReset = 22,
     AskSpread = 23,
+    // Task 15 (Project-Echidna / Kachow) switches:
+    GuardBatch = 24,
+    HeapPassLite = 25,
+    LazyLists = 26,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 24;
+const LIVE_COUNT: usize = 27;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -85,20 +89,37 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("port_journal", LiveFlag::PortJournal),
     ("ask_noreset", LiveFlag::AskNoReset),
     ("ask_spread", LiveFlag::AskSpread),
+    ("guard_batch", LiveFlag::GuardBatch),
+    ("heap_pass_lite", LiveFlag::HeapPassLite),
+    ("lazy_lists", LiveFlag::LazyLists),
 ];
 
 #[cfg(windows)]
 static LIVE_FLAGS: [AtomicU8; LIVE_COUNT] = [const { AtomicU8::new(0) }; LIVE_COUNT];
 
-/// Parses `@<key>=0|1` lines from `VICTORY_SKIP_FILE` (`skip.txt`).
+/// Live integer override for `VICTORY_LATE_WAIT_LISTS` (`@late_wait_lists=<N>`
+/// in `skip.txt`; `0` = unset, fall back to env/default 256).
+#[cfg(windows)]
+static LIVE_LATE_WAIT_LISTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Parses `@<key>=0|1` (and `@late_wait_lists=<N>`) lines from `VICTORY_SKIP_FILE` (`skip.txt`).
 #[cfg(windows)]
 pub(crate) fn read_live(text: &str) {
     let mut vals = [0u8; LIVE_COUNT];
+    let mut late_lists = 0usize;
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix('@') else { continue };
         let Some((k, v)) = rest.split_once('=') else { continue };
         let k = k.trim();
         let v = v.trim();
+        if k.eq_ignore_ascii_case("late_wait_lists") {
+            if let Ok(n) = v.parse::<usize>()
+                && n > 0
+            {
+                late_lists = n.clamp(1, 4096);
+            }
+            continue;
+        }
         let parsed = match v {
             "1" | "on" | "true" => 2u8,
             "0" | "off" | "false" => 1u8,
@@ -114,6 +135,16 @@ pub(crate) fn read_live(text: &str) {
     for (slot, val) in LIVE_FLAGS.iter().zip(vals) {
         slot.store(val, Relaxed);
     }
+    LIVE_LATE_WAIT_LISTS.store(late_lists, Relaxed);
+}
+
+/// Live `@late_wait_lists=<N>` override if set (> 0), else `None`.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn live_late_wait_lists() -> Option<usize> {
+    let n = LIVE_LATE_WAIT_LISTS.load(Relaxed);
+    (n > 0).then_some(n)
 }
 
 /// Fast-path live switch check (default OFF). If `@<key>` is set in `skip.txt`,

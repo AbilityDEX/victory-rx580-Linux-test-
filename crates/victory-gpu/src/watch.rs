@@ -841,6 +841,54 @@ impl Drop for Asking {
     }
 }
 
+/// Multiple disjoint page ranges held in [`ASKING`] until dropped
+/// (`guard_ahead`, ported from Echidna `cdc95cf` / foxhound `dd8c48a`).
+struct AskingMany(Vec<(usize, usize)>);
+
+impl AskingMany {
+    fn hold(mut ranges: Vec<(usize, usize)>) -> AskingMany {
+        ranges.retain(|r| r.0 < r.1);
+        ranges.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (first, last) in ranges {
+            match joined.last_mut() {
+                Some(before) if first <= before.1 => before.1 = before.1.max(last),
+                _ => joined.push((first, last)),
+            }
+        }
+        if joined.is_empty() {
+            return AskingMany(joined);
+        }
+        let free = |held: &[(usize, usize)]| {
+            !held.iter().any(|&(a, b)| joined.get(joined.partition_point(|r| r.1 <= a)).is_some_and(|r| r.0 < b))
+        };
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !free(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while !free(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&joined);
+        AskingMany(joined)
+    }
+}
+
+impl Drop for AskingMany {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|r| self.0.binary_search(r).is_err());
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3028,9 +3076,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
     // of the 68 ms a frame of "guards" (run 58).
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
-    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+    let known = !guard_ask()
         && (PROTECTED.any(first, first + 1) || {
             // (Renderer port #6: shared, a look only.)
             let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
@@ -3150,6 +3197,85 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written)
+}
+
+fn guard_ask() -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+}
+
+/// Whether a submission guards the view memory its lists refresh in one batch
+/// right after its write-watch asking (`VICTORY_GUARD_BATCH=1` or live
+/// `@guard_batch=1`; default OFF). Ported from Echidna `cdc95cf` / foxhound `dd8c48a`.
+pub(crate) fn guard_batch() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::GuardBatch, "VICTORY_GUARD_BATCH")
+}
+
+/// Since the last frame line: [`guard_ahead`] batches, ranges, blocks written, ns.
+static GUARD_AHEAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Guards all view-memory ranges refreshed by a submission in one batch, noting
+/// dirty pages in the journal (and unstamping any `VICTORY_REFRESH_STAMPS`
+/// holders) and publishing the blocks so subsequent refreshes find them clean.
+pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    if !guard_batch() || !light() || guard_ask() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    {
+        let j = journal();
+        pieces.retain(|&(first, last)| !j.ahead.holds(first, last));
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    install();
+    if port_guard() {
+        let g = guards_timed_shared();
+        pieces.retain(|&(first, _)| {
+            VIEWS.any(first, first + 1) || PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first)
+        });
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let count = pieces.len() as u64;
+    let held = AskingMany::hold(pieces);
+    let mut written = Vec::new();
+    for &(first, last) in &held.0 {
+        if let Some(pages) = guard(first * PAGE, last * PAGE) {
+            written.extend(pages);
+        }
+    }
+    let found = written.len() as u64;
+    if !written.is_empty() {
+        let pages: Vec<(usize, u16)> = written.iter().map(|&page| (page, WHOLE)).collect();
+        if port_journal() {
+            note_shared(&pages);
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &(page, parts) in &pages {
+                j.note(page, parts, now);
+            }
+        }
+        publish(&written);
+    }
+    drop(held);
+    use std::sync::atomic::Ordering::Relaxed;
+    GUARD_AHEAD[0].fetch_add(1, Relaxed);
+    GUARD_AHEAD[1].fetch_add(count, Relaxed);
+    GUARD_AHEAD[2].fetch_add(found, Relaxed);
+    GUARD_AHEAD[3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+}
+
+pub(crate) fn guard_ahead_counts(frames: f64) -> [f64; 4] {
+    std::array::from_fn(|i| GUARD_AHEAD[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
 }
 
 /// The rest of [`guard`] with renderer port #6: the lock shared, and a

@@ -4121,6 +4121,23 @@ fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
+/// View-memory refresh ranges in `runs` for [`crate::watch::guard_ahead`]
+/// (`VICTORY_GUARD_BATCH` / `@guard_batch=1`).
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+                && out.last() != Some(&(*at, *at + *len))
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
+
 fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
     if written.is_empty() {
         return None;
@@ -4867,6 +4884,16 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
+    if crate::watch::guard_batch() {
+        let n = crate::watch::guard_ahead_counts(frames);
+        tracing::info!(
+            "view memory guarded ahead per frame (VICTORY_GUARD_BATCH): {:.1} batches, {:.1} ranges, {:.1} blocks written, {:.2} ms",
+            n[0],
+            n[1],
+            n[2],
+            n[3] / 1e6,
+        );
+    }
     crate::port_journal::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -7491,6 +7518,10 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&ranges);
+            if crate::watch::guard_batch() && crate::watch::light() {
+                stage.next("submit: guarding view memory ahead");
+                crate::watch::guard_ahead(&guarded_refreshes(runs));
+            }
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
