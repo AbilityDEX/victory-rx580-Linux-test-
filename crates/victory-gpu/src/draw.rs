@@ -5365,13 +5365,15 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 let note = self.op_text(format!("emulated packed mesh max {max} at {arguments:#x}"), false);
                 list.bind_pipeline(&p.name, &p.pso, &p.root);
-                list.keep(&bounded);
-                list.keep(&bufs.out_buf);
-                list.keep(&bufs.meta_buf);
-                list.keep(&emu.cs_pso);
-                list.keep(&emu.cs_root);
-                list.keep(&p_disp_sig);
-                list.keep(&p_draw_sig);
+                list.keep_emu_mesh(
+                    &bounded,
+                    &bufs.out_buf,
+                    &bufs.meta_buf,
+                    &emu.cs_pso,
+                    &emu.cs_root,
+                    &p_disp_sig,
+                    &p_draw_sig,
+                );
                 let query = crate::draw_map::alloc_query();
                 crate::draw_map::set_last_query(query);
                 self.emu_packed_est = self.emu_packed_est.saturating_add(est);
@@ -5656,13 +5658,15 @@ impl State {
                         false,
                     );
                     list.bind_pipeline(&p.name, &p.pso, &p.root);
-                    list.keep(&bounded);
-                    list.keep(slot_buf);
-                    list.keep(&bufs.meta_buf);
-                    list.keep(&emu.cs_pso);
-                    list.keep(&emu.cs_root);
-                    list.keep(&dispatch_sig);
-                    list.keep(&draw_sig);
+                    list.keep_emu_mesh(
+                        &bounded,
+                        slot_buf,
+                        &bufs.meta_buf,
+                        &emu.cs_pso,
+                        &emu.cs_root,
+                        &dispatch_sig,
+                        &draw_sig,
+                    );
                     let query = crate::draw_map::alloc_query();
                     crate::draw_map::set_last_query(query);
                     self.emu_batch.push(PendingEmuDraw {
@@ -5813,13 +5817,15 @@ impl State {
                     self.restore_topology(list);
                 }
                 list.bind_pipeline(&p.name, &p.pso, &p.root);
-                list.keep(&bounded);
-                list.keep(&bufs.out_buf);
-                list.keep(&bufs.meta_buf);
-                list.keep(&emu.cs_pso);
-                list.keep(&emu.cs_root);
-                list.keep(&dispatch_sig);
-                list.keep(&draw_sig);
+                list.keep_emu_mesh(
+                    &bounded,
+                    &bufs.out_buf,
+                    &bufs.meta_buf,
+                    &emu.cs_pso,
+                    &emu.cs_root,
+                    &dispatch_sig,
+                    &draw_sig,
+                );
                 self.drew(list, Some(p));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
                 if crate::draw_map::is_recording() {

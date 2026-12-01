@@ -3057,6 +3057,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Deduplication set for [`HostList::keep`] when `VICTORY_KEEP_DEDUP` /
+    /// `@keep_dedup=1` is active (keyed by COM interface pointer).
+    kept_seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -9687,10 +9690,57 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
+    ///
+    /// With `VICTORY_KEEP_DEDUP=1` (`@keep_dedup=1`, live, default OFF),
+    /// deduplicates by raw COM pointer before `QueryInterface` / `AddRef` /
+    /// `Vec::push` (eliminating tens of thousands of redundant ref-count ops
+    /// per frame and on reset).
     pub(crate) fn keep(&self, object: &impl Interface) {
+        if crate::live_off!(crate::switch::LiveFlag::KeepDedup, "VICTORY_KEEP_DEDUP") {
+            let raw = object.as_raw() as usize;
+            let mut deferred = self.deferred();
+            if !deferred.kept_seen.insert(raw) {
+                return;
+            }
+            if let Ok(object) = object.cast::<windows::core::IUnknown>() {
+                deferred.kept.push(object);
+            }
+            return;
+        }
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps the objects of an emulated indirect mesh draw alive in one
+    /// `Deferred` lock (deduplicated by raw COM pointer under `@keep_dedup=1`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn keep_emu_mesh(
+        &self,
+        bounded: &ID3D12Resource,
+        out_buf: &ID3D12Resource,
+        meta_buf: &ID3D12Resource,
+        cs_pso: &ID3D12PipelineState,
+        cs_root: &ID3D12RootSignature,
+        disp_sig: &ID3D12CommandSignature,
+        draw_sig: &ID3D12CommandSignature,
+    ) {
+        let dedup = crate::live_off!(crate::switch::LiveFlag::KeepDedup, "VICTORY_KEEP_DEDUP");
+        let mut deferred = self.deferred();
+        macro_rules! push_one {
+            ($obj:expr) => {
+                if !dedup || deferred.kept_seen.insert($obj.as_raw() as usize) {
+                    deferred.kept.push($obj.clone().into());
+                }
+            };
+        }
+        push_one!(bounded);
+        push_one!(out_buf);
+        push_one!(meta_buf);
+        push_one!(cs_pso);
+        push_one!(cs_root);
+        push_one!(disp_sig);
+        push_one!(draw_sig);
     }
 
     /// Whether this is the first time since the reset that the list asks

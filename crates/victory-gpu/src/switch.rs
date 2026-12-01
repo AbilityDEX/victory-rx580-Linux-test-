@@ -58,10 +58,16 @@ pub(crate) enum LiveFlag {
     GuardBatch = 24,
     HeapPassLite = 25,
     LazyLists = 26,
+    // Task 14 Round 2 switches:
+    KeepDedup = 27,
+    ShadowMru = 28,
+    EmuArena = 29,
+    DescCopyBatch = 30,
+    ParallelGather = 31,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 27;
+const LIVE_COUNT: usize = 32;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -92,6 +98,11 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("guard_batch", LiveFlag::GuardBatch),
     ("heap_pass_lite", LiveFlag::HeapPassLite),
     ("lazy_lists", LiveFlag::LazyLists),
+    ("keep_dedup", LiveFlag::KeepDedup),
+    ("shadow_mru", LiveFlag::ShadowMru),
+    ("emu_arena", LiveFlag::EmuArena),
+    ("desc_copy_batch", LiveFlag::DescCopyBatch),
+    ("parallel_gather", LiveFlag::ParallelGather),
 ];
 
 #[cfg(windows)]
