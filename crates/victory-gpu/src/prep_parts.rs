@@ -10,7 +10,9 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
 
 /// Breakdown buckets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,6 +44,47 @@ pub(crate) enum Part {
 const COUNT: usize = 14;
 
 static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+/// Recording chunk wall-time QPC ticks and OS CPU 100-ns ticks (to split `rec` into `cpu` vs `wait`).
+static REC_WALL_TICKS: AtomicU64 = AtomicU64::new(0);
+static REC_CPU_100NS: AtomicU64 = AtomicU64::new(0);
+
+/// Current thread OS CPU time (`kernel + user`, 100-ns units), or `0` when `VICTORY_PREP_PARTS` is OFF.
+#[inline(always)]
+pub(crate) fn thread_cpu_start() -> u64 {
+    if !on() {
+        return 0;
+    }
+    thread_cpu_now()
+}
+
+#[inline(always)]
+fn thread_cpu_now() -> u64 {
+    let mut c = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut e = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut k = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut u = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    // SAFETY: plain current-thread CPU time query.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0;
+    }
+    let kt = (u64::from(k.dwHighDateTime) << 32) | u64::from(k.dwLowDateTime);
+    let ut = (u64::from(u.dwHighDateTime) << 32) | u64::from(u.dwLowDateTime);
+    kt.wrapping_add(ut)
+}
+
+/// Records a thin-list recording chunk's wall QPC ticks and OS thread CPU 100-ns delta.
+#[inline(always)]
+pub(crate) fn add_rec_cpu_wall(wall_ticks: u64, cpu_since_100ns: u64) {
+    if wall_ticks != 0 {
+        REC_WALL_TICKS.fetch_add(wall_ticks, Relaxed);
+    }
+    if cpu_since_100ns != 0 {
+        let dt = thread_cpu_now().saturating_sub(cpu_since_100ns);
+        if dt != 0 {
+            REC_CPU_100NS.fetch_add(dt, Relaxed);
+        }
+    }
+}
 
 thread_local! {
     static LOCAL: Cell<[u64; COUNT]> = const { Cell::new([0; COUNT]) };
@@ -198,6 +241,9 @@ pub(crate) fn line(frames: f64) {
     let rec_ind = ms(Part::RecIndirect);
     let rec_mesh = ms(Part::RecMeshFallback);
     let rec_total = rec_state + rec_draw + rec_disp + rec_ind + rec_mesh;
+    let rec_wall = REC_WALL_TICKS.swap(0, Relaxed) as f64 * scale;
+    let rec_cpu = REC_CPU_100NS.swap(0, Relaxed) as f64 / (10_000.0 * frames);
+    let rec_wait = (rec_wall - rec_cpu).max(0.0);
 
     let heap_sync = ms(Part::HeapSync);
     let watch = ms(Part::Watch);
@@ -212,7 +258,7 @@ pub(crate) fn line(frames: f64) {
 
     tracing::info!(
         "prep parts per frame (VICTORY_PREP_PARTS=1): \
-         rec {rec_total:.1} ms (state {rec_state:.1}, drawIdx {rec_draw:.1}, disp {rec_disp:.1}, ind {rec_ind:.1}, meshEmu {rec_mesh:.1}) | \
+         rec {rec_total:.1} ms (cpu {rec_cpu:.1}, wait {rec_wait:.1} | state {rec_state:.1}, drawIdx {rec_draw:.1}, disp {rec_disp:.1}, ind {rec_ind:.1}, meshEmu {rec_mesh:.1}) | \
          prep: watch {watch:.1}, copies {copies:.1}, texUp {tex_up:.1}, heapSync {heap_sync:.1}, sweep {sweep:.1} | \
          waits: fence {wait_fence:.1}, heap {wait_heap:.1}, present {wait_present:.1} | \
          ecl {ecl:.1}"

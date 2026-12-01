@@ -78,6 +78,8 @@ mod picked;
 mod pool;
 #[cfg(windows)]
 mod prep_parts;
+#[cfg(windows)]
+mod thread_cpu;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]

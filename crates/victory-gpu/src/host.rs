@@ -12087,6 +12087,7 @@ impl Meter {
             spans::line(frames);
             crate::shadow::back_line(frames);
             crate::prep_parts::line(frames);
+            crate::thread_cpu::line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {

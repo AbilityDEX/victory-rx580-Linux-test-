@@ -249,11 +249,13 @@ impl Recording {
             };
             let began = std::time::Instant::now();
             let pp_start = crate::prep_parts::start();
+            let pp_cpu = crate::prep_parts::thread_cpu_start();
             let pp_sub_before = crate::prep_parts::rec_sub_ticks();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             if pp_start != 0 {
                 let pp_now = crate::prep_parts::start();
                 let chunk_ticks = pp_now.saturating_sub(pp_start);
+                crate::prep_parts::add_rec_cpu_wall(chunk_ticks, pp_cpu);
                 let sub_ticks = crate::prep_parts::rec_sub_ticks().wrapping_sub(pp_sub_before);
                 crate::prep_parts::add_ticks(
                     crate::prep_parts::Part::RecState,
