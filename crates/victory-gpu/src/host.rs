@@ -91,11 +91,12 @@ fn vram_census() {
     let t = |i: usize| crate::tiles::STATS[i].load(Relaxed);
     let [buf, bvh] = crate::shadow::vram_breakdown();
     let over_line = crate::resource::over_vram_line(budget, used, crate::resource::vram_margin_bytes());
+    let mem = Some([budget, used, shared_budget, shared]);
     tracing::info!(
         "VRAM census: budget {} MB, in use {} MB (shared {} MB, over the line by {} MB); title textures {} alive {} MB ({} let go as idle so far, {} MB; {} made again); \
          texture pool {} MB in blocks, {} MB free in them; level by level {} textures, {} MB given of {} MB in heaps (whole {} MB); \
          host textures in all {} {} MB (targets and twins {} MB); card buffer copies {} MB, by address {} MB; \
-         room for new textures {}",
+         room for new textures {} (dedicated {})",
         mb(budget),
         mb(used),
         mb(shared),
@@ -117,7 +118,8 @@ fn vram_census() {
         mb(buf),
         mb(bvh),
         // (With the shared budget: 0 there always said no, L0 overflow or not.)
-        crate::resource::room(Some([budget, used, shared_budget, shared])),
+        crate::resource::room(mem),
+        crate::resource::dedicated_room(mem),
     );
     if crate::ledger::on() {
         crate::ledger::log(used);

@@ -1900,6 +1900,22 @@ pub(crate) fn vram_line_bytes(budget: u64, margin: u64) -> u64 {
     budget.saturating_sub(margin.min(budget / 2))
 }
 
+/// Maximum dedicated texture-pool bytes when `VICTORY_VRAM_MARGIN_MB > 0` and
+/// L0 overflow is active. Reserves headroom for the city's non-texture dedicated
+/// allocations that arrive *after* the loading screen (~911-1,068 MB targets/twins,
+/// ~627 MB card buffers, ~80 MB by-address, ~128 MB mesh_emu_out, ~71 MB indirect
+/// batches, ~805 MB driver/heaps/PSOs/swapchain = ~2,780 MB) so the pool does not
+/// pre-fill dedicated VRAM to 1.1+ GB before the world loads and pin `in use`
+/// 740 MB over the line.
+#[cfg(any(windows, test))]
+pub(crate) fn dedicated_pool_cap_bytes(budget: u64, margin: u64) -> u64 {
+    const NON_TEXTURE_RESERVE_BYTES: u64 = 2780 << 20;
+    const MIN_POOL_CAP_BYTES: u64 = 128 << 20;
+    vram_line_bytes(budget, margin)
+        .saturating_sub(NON_TEXTURE_RESERVE_BYTES)
+        .max(MIN_POOL_CAP_BYTES)
+}
+
 /// Bytes by which `used` exceeds the VRAM line (`budget - margin`), or 0 when under.
 #[cfg(any(windows, test))]
 pub(crate) fn over_vram_line(budget: u64, used: u64, margin: u64) -> u64 {
@@ -1934,6 +1950,12 @@ pub(crate) fn dedicated_room(memory: Option<[u64; 4]>) -> bool {
         && let Some([budget, used, ..]) = memory
         && budget > 0
     {
+        if l0_overflow_enabled() {
+            let pool_blocks = crate::pool::memory()[0] << 20;
+            if pool_blocks >= dedicated_pool_cap_bytes(budget, margin) {
+                return false;
+            }
+        }
         let line = vram_line_bytes(budget, margin);
         let accounted = used
             .saturating_add(crate::shadow::card_room_kept())
@@ -5225,6 +5247,13 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(over_vram_line(3400 * MIB, 3350 * MIB, 300 * MIB), 250 * MIB);
         // Margin is clamped to at most half the budget.
         assert_eq!(vram_line_bytes(3400 * MIB, 3000 * MIB), 1700 * MIB);
+        // 4 GB profile (3400 MB - 300 MB = 3100 MB line) reserves ~2780 MB for
+        // non-texture city allocations -> 320 MB dedicated texture pool cap.
+        assert_eq!(dedicated_pool_cap_bytes(3400 * MIB, 300 * MIB), 320 * MIB);
+        // 8 GB profile keeps multi-GB dedicated pool headroom.
+        assert_eq!(dedicated_pool_cap_bytes(7300 * MIB, 300 * MIB), 4220 * MIB);
+        // Very tight budget still keeps at least 128 MB pool floor.
+        assert_eq!(dedicated_pool_cap_bytes(2500 * MIB, 300 * MIB), 128 * MIB);
     }
 
     #[test]

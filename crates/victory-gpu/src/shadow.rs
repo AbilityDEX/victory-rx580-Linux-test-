@@ -457,8 +457,16 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    let margin = crate::resource::vram_margin_bytes();
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+        && {
+            let limit = if margin > 0 {
+                crate::resource::vram_line_bytes(budget, margin).min(budget / 100 * hundredths)
+            } else {
+                budget / 100 * hundredths
+            };
+            used + size > limit
+        }
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
