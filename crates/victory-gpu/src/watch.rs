@@ -2614,9 +2614,9 @@ impl Blocks {
     }
 
     /// Whether every block of `[first, last)` is set (a 64-block word at a time
-    /// instead of counting block by block).
+    /// instead of counting block by block; vacuously true when `first >= last`).
     fn all(&self, first: usize, last: usize) -> bool {
-        self.0.all(first, last)
+        first >= last || self.0.all(first, last)
     }
 }
 
