@@ -422,9 +422,31 @@ pub(crate) fn twin_resource<'a>(
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
+/// Owned host copy of the colour twin of `this`, keeping the D3D12 resource
+/// alive across `CreateUnorderedAccessView` even if `this` is released or swept.
+#[cfg(windows)]
+pub(crate) fn twin_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    let (_, twin) = hosted(this, true)?;
+    twin.map(|t| t.colour.clone())
+}
+
+/// Owned host copy of the depth-plane twin of `this`, keeping the D3D12
+/// resource alive across `CreateUnorderedAccessView`.
+#[cfg(windows)]
+pub(crate) fn twin_plane_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    let (_, twin) = hosted(this, true)?;
+    twin?.plane.clone()
+}
+
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -3310,17 +3332,25 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        let address = std::ptr::from_ref::<Resource>(self) as usize;
+        let safe_drop = crate::descriptor::safe_view_drop();
+        if safe_drop {
+            // Make all views naming this resource stale FIRST, then wait for
+            // any thread currently making descriptor slots from those views so
+            // neither `Resource` nor its host copy/twin can vanish mid-mirror.
+            crate::descriptor::forget(address);
+            crate::descriptor::wait_view_makers();
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
-            let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             crate::texlate::gone(address);
             textures().remove(&address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                if targets.get(&at) == Some(&address) {
                     targets.remove(&at);
                 }
             }
@@ -3356,13 +3386,12 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::texture::forget(address);
+        if !safe_drop {
+            crate::descriptor::forget(address);
+        }
         if self.desc.dimension == BUFFER {
-            crate::shadow::unregister(
-                std::ptr::from_ref::<Resource>(self) as usize,
-                self.data() as u64,
-            );
+            crate::shadow::unregister(address, self.data() as u64);
         }
     }
 }
