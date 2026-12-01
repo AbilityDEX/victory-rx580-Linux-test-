@@ -229,6 +229,8 @@ pub(crate) struct Piece {
 struct Block<B> {
     memory: B,
     free: Ranges,
+    /// Bytes of `free` (pieces resting are not in it yet).
+    free_bytes: u64,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -252,6 +254,19 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Pieces are cut from the fullest block that has room, not the first
+    /// ([`fullest`]).
+    fullest: bool,
+}
+
+/// Whether textures go to the fullest block with room (`VICTORY_POOL_FULLEST=1`,
+/// the 4 GB profile). First-fit spread new textures over blocks that idle
+/// textures had left sparse, so they never emptied and stayed on the card:
+/// run 122110 (12-01, 3.4 GB budget) held 1,696 MB of 16 MB blocks with
+/// 757 MB free inside them. Fullest first lets the sparse ones drain and go.
+fn fullest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_some_and(|v| v != "0"))
 }
 
 impl<B: Clone> Pool<B> {
@@ -261,7 +276,7 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_block(most: usize, block: u64) -> Pool<B> {
-        Pool { block, blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { block, blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, fullest: false }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -288,13 +303,28 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if self.fullest {
+            // Least free first; empty blocks (spares, made ahead) last.
+            let mut order: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    (ripe.is(b) && b.free_bytes >= len).then_some((b.free_bytes, i))
+                })
+                .collect();
+            order.sort_unstable();
+            found = order.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -327,6 +357,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         let block = self.blocks[i].as_mut()?;
+        block.free_bytes -= len;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -357,6 +388,7 @@ impl<B: Clone> Pool<B> {
         self.blocks[i] = Some(Block {
             memory,
             free: Ranges::new(self.block),
+            free_bytes: self.block,
             used_to: 0,
             made,
             since: crate::host::now_ms(),
@@ -385,6 +417,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                block.free_bytes += piece.len;
                 any |= block.free.whole(block_bytes);
             }
         }
@@ -416,7 +449,9 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: std::sync::LazyLock<Mutex<Pool<ID3D12Heap>>> = std::sync::LazyLock::new(|| {
-    Mutex::new(Pool::with_block(spare_kept_override().unwrap_or(SPARE_KEPT), block_bytes()))
+    let mut pool = Pool::with_block(spare_kept_override().unwrap_or(SPARE_KEPT), block_bytes());
+    pool.fullest = fullest();
+    Mutex::new(pool)
 });
 static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> = std::sync::LazyLock::new(|| {
     Mutex::new(Pool::with_block(staging_kept(), block_bytes()))
@@ -487,7 +522,8 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
 /// Live pooled (`CreatePlacedResource`) textures: committed textures such as
 /// L0 shared-DDR5 overflow textures are NOT in this set and must not receive
 /// `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`.
-static PLACED: std::sync::LazyLock<std::sync::RwLock<std::collections::HashSet<usize>>> =
+/// (Each with the block it lies in.)
+static PLACED: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<usize, usize>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Whether `texture` was placed inside a `pool.rs` block (`CreatePlacedResource`).
@@ -495,7 +531,32 @@ pub(crate) fn is_placed(texture: &ID3D12Resource) -> bool {
     PLACED
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&(texture.as_raw() as usize))
+        .contains_key(&(texture.as_raw() as usize))
+}
+
+/// Whether the 4 GB placement is on ([`fullest`]): the idle sweep then lets
+/// go of textures in the sparsest blocks first ([`block_free`]).
+pub(crate) fn fullest_on() -> bool {
+    on() && fullest()
+}
+
+/// For each host texture of `textures` (raw pointers), the free bytes of the
+/// block it lies in; one in no block counts as a whole free block (letting it
+/// go gives all its bytes back at once). Letting go of a texture in a full
+/// block gives the card nothing back; in a sparse one it may empty the block.
+pub(crate) fn block_free(textures: &[usize]) -> Vec<u64> {
+    let block = block_bytes();
+    let placed = PLACED.read().unwrap_or_else(|e| e.into_inner());
+    let pool = lock(&TEXTURES);
+    textures
+        .iter()
+        .map(|raw| {
+            placed
+                .get(raw)
+                .and_then(|&i| pool.blocks.get(i)?.as_ref())
+                .map_or(block, |b| b.free_bytes)
+        })
+        .collect()
 }
 
 #[repr(C)]
@@ -723,7 +784,7 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
             // under a texture that may be alive.
             std::mem::forget(object);
         } else {
-            PLACED.write().unwrap_or_else(|e| e.into_inner()).insert(raw);
+            PLACED.write().unwrap_or_else(|e| e.into_inner()).insert(raw, piece.block);
         }
     }
 }
@@ -855,6 +916,40 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn fullest_first_lets_sparse_blocks_drain() {
+        let block = 16u64 << 20;
+        let mut pool: Pool<u32> = Pool::with_block(0, block);
+        pool.fullest = true;
+        let next = std::cell::Cell::new(0u32);
+        let make = || {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        let mb = 1u64 << 20;
+        // Block 0 full, block 1 half full.
+        let a: Vec<Piece> = (0..16).map(|_| pool.take(mb, 65536, 0, make).unwrap().0).collect();
+        let b: Vec<Piece> = (0..8).map(|_| pool.take(mb, 65536, 0, make).unwrap().0).collect();
+        assert!(a.iter().all(|p| p.block == 0) && b.iter().all(|p| p.block == 1));
+        // Most of block 0 goes idle: 12 MB free there, 8 MB in block 1.
+        for p in &a[..12] {
+            pool.give(*p, 0);
+        }
+        pool.rested(REST);
+        assert_eq!(pool.blocks[0].as_ref().unwrap().free_bytes, 12 * mb);
+        assert_eq!(pool.blocks[1].as_ref().unwrap().free_bytes, 8 * mb);
+        // New pieces fill block 1 (fuller), not the sparse block 0 first-fit would pick.
+        let c = pool.take(mb, 65536, REST, make).unwrap().0;
+        assert_eq!(c.block, 1);
+        // Block 0's last pieces go: it is let go.
+        for p in &a[12..] {
+            pool.give(*p, REST);
+        }
+        pool.rested(2 * REST);
+        assert!(pool.blocks[0].is_none());
+        assert_eq!(pool.blocks(), 1);
     }
 
     #[test]
@@ -1074,7 +1169,7 @@ mod tests {
             let raw = t.as_raw() as usize;
             assert!(is_placed(&t));
             drop(t);
-            assert!(!PLACED.read().unwrap().contains(&raw));
+            assert!(!PLACED.read().unwrap().contains_key(&raw));
         }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,

@@ -70,6 +70,75 @@ fn mesh_slot_bytes(slots: usize) -> u64 {
     }
 }
 
+/// One line a second of what holds the card's memory (`VRAM census`), for
+/// small cards: the budget and use the system reports, the title textures'
+/// host copies (alive, bytes, let go as idle since the start), the texture
+/// pool's blocks and what of them textures hold, textures taken level by
+/// level (tiles given, their heaps), render targets and twins, card copies
+/// of title buffers, and whether new textures have room.
+#[cfg(windows)]
+fn vram_census() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(host) = host() else {
+        return;
+    };
+    let mb = |b: u64| b >> 20;
+    let [budget, used, shared_budget, shared] = host.video_memory().unwrap_or_default();
+    let k = |i: usize| crate::resource::KINDS[i].load(Relaxed);
+    let all_tex = crate::resource::HOST_TEXTURES[1].load(Relaxed);
+    let pool_blocks = crate::pool::memory()[0] << 20;
+    let pool_free = crate::pool::texture_room();
+    let t = |i: usize| crate::tiles::STATS[i].load(Relaxed);
+    let [buf, bvh] = crate::shadow::vram_breakdown();
+    tracing::info!(
+        "VRAM census: budget {} MB, in use {} MB (shared {} MB); title textures {} alive {} MB ({} let go as idle so far, {} MB; {} made again); \
+         texture pool {} MB in blocks, {} MB free in them; level by level {} textures, {} MB given of {} MB in heaps (whole {} MB); \
+         host textures in all {} {} MB (targets and twins {} MB); card buffer copies {} MB, by address {} MB; \
+         room for new textures {}",
+        mb(budget),
+        mb(used),
+        mb(shared),
+        k(0),
+        mb(k(1)),
+        k(2),
+        mb(k(3)),
+        k(4),
+        mb(pool_blocks),
+        mb(pool_free),
+        t(0),
+        mb(t(2)),
+        mb(t(3)),
+        mb(t(1)),
+        crate::resource::HOST_TEXTURES[0].load(Relaxed),
+        mb(all_tex),
+        mb(all_tex.saturating_sub(k(1))),
+        mb(buf),
+        mb(bvh),
+        // (With the shared budget: 0 there always said no, L0 overflow or not.)
+        crate::resource::room(Some([budget, used, shared_budget, shared])),
+    );
+    if crate::ledger::on() {
+        crate::ledger::log(used);
+    }
+}
+
+/// The most of the card's memory taken as this process's budget, in bytes,
+/// whatever the system gives (`VICTORY_VRAM_BUDGET_MB=<n>`, 2048 at least;
+/// not given: the system's budget). Textures, card copies of title buffers
+/// and the room kept for render targets are sized from the budget, so a
+/// smaller one keeps a 4 GB card from filling to the point where the system
+/// moves its memory into the PC's; on a bigger card it stands in for a small
+/// one in tests. (From readmet3xt-lab/foxhound, GPL-3.0-or-later.)
+fn vram_budget_cap() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
+        let mb = mb.max(2048);
+        tracing::info!(mb, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
+        Some(mb << 20)
+    })
+}
+
 pub(crate) struct MeshEmuBuffers {
     pub(crate) slots: Vec<(ID3D12Resource, u64)>,
     pub(crate) out_buf: ID3D12Resource,
@@ -982,7 +1051,6 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
@@ -2260,6 +2328,18 @@ fn timing() -> bool {
 /// allocations a page fault hit (only with device-removed data on), or for
 /// the frame recorder (`VICTORY_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
+    if crate::ledger::on()
+        && let Ok(resource) = object.cast::<ID3D12Resource>()
+    {
+        let text = text();
+        crate::ledger::add(&resource, &text);
+        return name_known(object, move || text);
+    }
+    name_known(object, text);
+}
+
+/// [`name`] after the ledger.
+fn name_known(object: &impl Interface, text: impl FnOnce() -> String) {
     #[cfg(feature = "diagnostics")]
     if crate::book::on()
         && let Ok(resource) = object.cast::<ID3D12Resource>()
@@ -11062,6 +11142,7 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
+                vram_census();
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -11716,7 +11797,9 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
+        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

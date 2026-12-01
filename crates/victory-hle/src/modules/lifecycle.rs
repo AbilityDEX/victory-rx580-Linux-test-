@@ -304,6 +304,56 @@ fn wheel_client_xy(hwnd: HWND) -> Option<(i32, i32)> {
     Some((pt.x, pt.y))
 }
 
+/// The window's style and place before [`toggle_borderless`] made it cover
+/// its monitor; `None`: it is a window as made.
+static WINDOWED: Mutex<Option<(isize, RECT)>> = Mutex::new(None);
+
+/// F11: the title window without borders over its whole monitor, and back.
+/// With the mouse captured the cursor is held inside the client area, so the
+/// title bar's maximize button could not be reached (user, 12-01).
+fn toggle_borderless(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    if hwnd.is_null() {
+        return;
+    }
+    let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: plain window queries and changes on the title's live window,
+    // on its own thread (inside its window procedure).
+    unsafe {
+        let (style, rect, frame) = match saved.take() {
+            Some((style, rect)) => (style, rect, wm::HWND_NOTOPMOST),
+            None => {
+                let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+                let mut rect = RECT::default();
+                if wm::GetWindowRect(hwnd, &mut rect) == 0 {
+                    return;
+                }
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+                if GetMonitorInfoW(monitor, &mut info) == 0 {
+                    return;
+                }
+                *saved = Some((style, rect));
+                let popup = (style & !(wm::WS_OVERLAPPEDWINDOW as isize)) | wm::WS_POPUP as isize;
+                (popup, info.rcMonitor, wm::HWND_TOP)
+            }
+        };
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style);
+        wm::SetWindowPos(
+            hwnd,
+            frame,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+        );
+        tracing::info!(full = saved.is_some(), "F11: borderless full screen");
+    }
+    drop(saved);
+    super::gameinput::refresh_cursor_clip(hwnd);
+}
+
 fn release_drag_capture(hwnd: HWND) {
     if hwnd.is_null() {
         return;
@@ -486,6 +536,11 @@ extern "system" fn window_proc(
                 0x78 if super::gameinput::native_mouse_enabled() => {
                     // VK_F9 toggles manual mouse capture override.
                     super::gameinput::toggle_user_mouse_capture(hwnd);
+                    return 0;
+                }
+                0x7A => {
+                    // VK_F11: borderless full screen and back.
+                    toggle_borderless(hwnd);
                     return 0;
                 }
                 0xDB if super::gameinput::native_mouse_enabled() => {

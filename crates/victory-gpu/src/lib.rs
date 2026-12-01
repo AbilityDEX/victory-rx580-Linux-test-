@@ -48,6 +48,8 @@ pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
+mod ledger;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod igpu_fg;

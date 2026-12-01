@@ -1297,7 +1297,8 @@ fn video_memory_percent() -> u64 {
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
 /// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
-/// of the VRAM budget and 256 from 97 %).
+/// of the VRAM budget and 256 from 97 %; a size given is the most, and the
+/// same steps still take it lower).
 /// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
@@ -1317,11 +1318,14 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         1 => return 0,
         max => return cap_to(desc, u64::from(max)),
     }
-    let max = set.unwrap_or_else(|| match video_memory_percent() {
+    // A size given is the most: under pressure the steps below still take
+    // it lower (a 4 GB card at 512 goes on to 256 from 97 %).
+    let ladder = match video_memory_percent() {
         0..92 => 1024,
         92..97 => 512,
         _ => 256,
-    });
+    };
+    let max = set.map_or(ladder, |set| set.min(ladder));
     cap_to(desc, max)
 }
 
@@ -2278,6 +2282,16 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // `VICTORY_TEXTURE_IDLE_FLOOR_MS` (4 GB profile): nothing goes sooner.
+    // Over the budget for good (run 134027, 12-01: 3.9 of 3.4 GB) the 3 s
+    // of `vram_keep` let go of what the camera had just turned from: 1,442
+    // made again in five minutes, black until uploaded again, and in pooled
+    // blocks the card got none of it back.
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_IDLE_FLOOR_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    });
+    let idle_ms = idle_ms.max(floor);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2294,6 +2308,28 @@ pub(crate) fn let_go_idle() {
             }
         }
         by_age.sort_unstable();
+        // 4 GB placement (`VICTORY_POOL_FULLEST=1`): those in the sparsest
+        // pool blocks first (1 MiB steps), the longest idle among equals.
+        // Oldest-first let go of textures in every block alike, so none
+        // emptied: run 132329 (12-01) kept 714 MB free inside 1,640 MB of
+        // blocks while over the budget.
+        if crate::pool::fullest_on() && !by_age.is_empty() {
+            use windows::core::Interface;
+            let raws: Vec<usize> = by_age
+                .iter()
+                .map(|&(_, at)| {
+                    // SAFETY: as below (the table's lock is held).
+                    let r = unsafe { &*(at as *const Resource) };
+                    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                    made.as_ref().map_or(0, |(host, _)| host.texture.as_raw() as usize)
+                })
+                .collect();
+            let free = crate::pool::block_free(&raws);
+            let mut keyed: Vec<(std::cmp::Reverse<u64>, u64, usize)> =
+                by_age.iter().zip(free).map(|(&(age, at), f)| (std::cmp::Reverse(f >> 20), age, at)).collect();
+            keyed.sort_unstable();
+            by_age = keyed.into_iter().map(|(_, age, at)| (age, at)).collect();
+        }
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000

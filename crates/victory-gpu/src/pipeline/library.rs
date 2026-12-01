@@ -774,7 +774,19 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 /// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
 /// requested before or not, so that the driver's own cache holds it for
 /// later runs.
+///
+/// `VICTORY_EARLY_PIPELINES=0`: none is started early (the list is still
+/// kept and written for later runs). Each pipeline the driver makes holds
+/// card memory: on the RX 580 with the list's 4,739 started at load the
+/// card held about 1,065 MB that no resource of ours names, without the
+/// list 315 MB at load and about 850 MB once the world's own were made
+/// (12-01, runs 115803 and 120404): some 220 MB for 4 GB cards, paid for
+/// with compiles in the first minutes.
 pub(crate) fn wanted_early(key: &str) -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_EARLY_PIPELINES").is_some_and(|v| v == "0")) {
+        return false;
+    }
     static ALL: OnceLock<bool> = OnceLock::new();
     if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
