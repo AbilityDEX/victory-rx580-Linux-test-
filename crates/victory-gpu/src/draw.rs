@@ -4750,6 +4750,8 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let batch_copies = list_views && crate::descriptor::host::desc_copy_batch_on();
+            let mut copy_batch = crate::descriptor::host::DescCopyBatch::default();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4758,7 +4760,12 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(
+                        recording,
+                        words,
+                        index,
+                        batch_copies.then_some(&mut copy_batch),
+                    )
                 {
                     let kind = group
                         .entry(k)
@@ -4852,6 +4859,7 @@ impl State {
                     }
                 }
             }
+            copy_batch.flush();
             made.push((slot, first * 32));
         }
         made

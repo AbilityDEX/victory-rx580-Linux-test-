@@ -3148,7 +3148,17 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    ///
+    /// When `batch` is `Some` (`@desc_copy_batch=1`), queues the descriptor
+    /// copies into `batch` instead of calling `CopyDescriptorsSimple(1)` per
+    /// slot.
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        mut batch: Option<&mut DescCopyBatch>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3181,12 +3191,25 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, kept, listed });
             }
             let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(b) = batch.as_deref_mut() {
+                self.note_written(index);
+                b.push(self.cpu(index), views.slot(made.at));
+                if made.twin && twins {
+                    let raw_idx = self.raw + index;
+                    self.note_written(raw_idx);
+                    b.push(self.cpu(raw_idx), views.slot(made.at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
             } else {
-                self.clear_twin(index);
+                self.copy_from(index, views.slot(made.at));
+                if made.twin && twins {
+                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
             }
             self.keep(index, made.kept.clone());
             Some(made.listed)
@@ -6767,4 +6790,81 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Whether per-table `make_listed` descriptor copies are batched into a single
+/// `ID3D12Device::CopyDescriptors` call (`VICTORY_DESC_COPY_BATCH=1` or live
+/// `@desc_copy_batch=1`; default OFF).
+pub(crate) fn desc_copy_batch_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::DescCopyBatch, "VICTORY_DESC_COPY_BATCH")
+}
+
+/// Stack-buffered batch of single-descriptor CPU->GPU-heap copies flushed via
+/// `ID3D12Device::CopyDescriptors` (up to 64 descriptors per COM call instead
+/// of one `CopyDescriptorsSimple(1)` per slot).
+pub(crate) struct DescCopyBatch {
+    dsts: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    srcs: [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
+    len: usize,
+}
+
+impl Default for DescCopyBatch {
+    fn default() -> Self {
+        Self {
+            dsts: [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 64],
+            srcs: [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; 64],
+            len: 0,
+        }
+    }
+}
+
+impl DescCopyBatch {
+    #[inline]
+    fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if self.len == 64 {
+            self.flush();
+        }
+        self.dsts[self.len] = dst;
+        self.srcs[self.len] = src;
+        self.len += 1;
+    }
+
+    pub(crate) fn flush(&mut self) {
+        let n = self.len;
+        if n == 0 {
+            return;
+        }
+        self.len = 0;
+        let Some(host) = host() else { return };
+        // SAFETY: all queued handles point to live CBV/SRV/UAV descriptor slots
+        // in the current recording's thread-local `ListViews` heap and the
+        // target `HostHeap`. Passing `None` for range sizes copies 1 descriptor
+        // per range entry per D3D12 spec.
+        unsafe {
+            if n == 1 {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.dsts[0],
+                    self.srcs[0],
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            } else {
+                host.device.CopyDescriptors(
+                    n as u32,
+                    self.dsts.as_ptr(),
+                    None,
+                    n as u32,
+                    self.srcs.as_ptr(),
+                    None,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for DescCopyBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
