@@ -324,6 +324,7 @@ pub(crate) fn begin_sync_heaps_for(stamp: Option<u64>) -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
+            let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends (asked or early).
             struct Over;
@@ -356,6 +357,7 @@ pub(crate) fn begin_sync_heaps_for(stamp: Option<u64>) -> SyncedHeaps {
                 // point knows it must wait for the next round.
                 r.start_round();
                 drop(r);
+                priority.keep();
                 if asked {
                     last = std::time::Instant::now();
                 }

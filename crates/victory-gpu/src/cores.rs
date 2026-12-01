@@ -407,6 +407,41 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
+/// Whether submit-lane helper threads (`victory-wide`, `land` pools,
+/// `victory-heap-sync`, `victory-aside`) run at `THREAD_PRIORITY_ABOVE_NORMAL`
+/// (`VICTORY_HELPER_PRIORITY=1` or live `@helper_priority=1`; default OFF).
+fn helpers_raised() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::HelperPriority, "VICTORY_HELPER_PRIORITY")
+}
+
+/// Tracks and updates a helper thread's Windows priority when
+/// [`helpers_raised`] flips at runtime (via `@helper_priority=0|1`).
+pub(crate) struct Priority {
+    applied: Option<bool>,
+}
+
+impl Priority {
+    pub(crate) fn new() -> Self {
+        let mut priority = Self { applied: None };
+        priority.keep();
+        priority
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let on = helpers_raised();
+        if self.applied == Some(on) {
+            return;
+        }
+        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: current thread handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        self.applied = Some(on);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
