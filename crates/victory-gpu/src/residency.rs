@@ -35,6 +35,9 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Free physical RAM sampled alongside [`AVAILABLE_COMMIT`] for
+/// `VICTORY_STAGING_RAM_RESERVE_MB`.
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -68,8 +71,26 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+}
+
+/// Minimum free physical RAM left by speculative texture staging buffer growth
+/// (`VICTORY_STAGING_RAM_RESERVE_MB`; env-only, default `0` = disabled).
+/// Ported from Echidna `0759650` (prevents pagefile thrashing on 16 GB PCs).
+fn physical_reserve() -> u64 {
+    static RESERVE: OnceLock<u64> = OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let bytes = std::env::var("VICTORY_STAGING_RAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.saturating_mul(MIB));
+        if bytes > 0 {
+            tracing::info!(mb = bytes / MIB, "texture staging physical RAM reserve active (VICTORY_STAGING_RAM_RESERVE_MB)");
+        }
+        bytes
+    })
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -103,14 +124,19 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
-    if !on() {
+    let reserve = physical_reserve();
+    if !on() && reserve == 0 {
         return true;
     }
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    let commit = sample_commit(now);
+    if on() && !has_growth_reserve(commit, bake) {
+        return false;
+    }
+    reserve == 0 || AVAILABLE_PHYSICAL.load(Ordering::Relaxed) >= reserve
 }
 
 pub(crate) fn limited_host_ram() -> bool {
