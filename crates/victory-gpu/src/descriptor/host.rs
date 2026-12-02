@@ -762,12 +762,19 @@ pub(crate) struct Spans {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Rule {
     /// When it starts where the older one starts: at the same address
-    /// with another length, or within the older one's first [`HEAD`]
-    /// bytes (or the older within its own). No two textures share the
-    /// block of their smallest levels. A view that only reaches into the
-    /// address range of an older texture's larger levels says nothing.
+    /// with another length, or where the two textures' owned head blocks
+    /// (`min(HEAD, end - start)` bytes from each start) actually overlap.
+    /// No two textures share the block of their smallest levels, while
+    /// packed `< 4 KiB` textures (linear `Texture1D` tint palettes and
+    /// `SW_256B` LOD textures, 256-byte aligned) do not own bytes past
+    /// their own `end`. A view that only reaches into the address range
+    /// of an older texture's larger levels says nothing.
     #[default]
     Start,
+    /// The previous fixed-`HEAD` window (`|at - start| < HEAD` regardless
+    /// of texture size), kept as an escape hatch for A/B comparison
+    /// (`VICTORY_STALE_TEXTURES=start_wide`).
+    StartWide,
     /// Whenever their spans at full size overlap (the rule until run
     /// 188, where it made null the slots of textures packed as above:
     /// each view written took its neighbours out of the queue and off the
@@ -826,8 +833,23 @@ impl Spans {
         }
         let rule = self.rule;
         // The spans the view cannot be there with.
+        // Under `Rule::Start`, each texture owns at most its first `HEAD`
+        // bytes (`min(HEAD, end - start)`): two spans clash iff their owned
+        // head ranges `[start, new_head)` and `[at, old_head)` overlap.
+        // Without clamping to `end - start`, disjoint `< 4 KiB` textures
+        // (`Texture1D` tint palettes and `SW_256B` small LOD textures packed
+        // 256-byte-aligned) within ±4095 B falsely killed each other to NULL.
+        let head_end = |s: u64, e: u64| s.saturating_add(HEAD.min(e.saturating_sub(s)));
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
+            Rule::Start => {
+                let new_head = head_end(start, end);
+                self.by_start
+                    .range(start.saturating_sub(HEAD - 1)..new_head)
+                    .filter(|&(&at, &(old_end, _))| start < head_end(at, old_end))
+                    .map(|(&at, _)| at)
+                    .collect()
+            }
+            Rule::StartWide => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
                 .map(|(at, _)| *at)
@@ -1012,8 +1034,9 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// When a view the title writes makes older views of other memory stale
-/// ([`Rule`]): where it starts in the block of their smallest levels, by
-/// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
+/// ([`Rule`]): where their owned head blocks (`min(HEAD, len)`) overlap, by
+/// default; `VICTORY_STALE_TEXTURES=start_wide`: legacy un-clamped ±4095 B
+/// window; `VICTORY_STALE_TEXTURES=0`: never, as before;
 /// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
 /// until run 188.
 fn stale_rule() -> Rule {
@@ -1021,6 +1044,7 @@ fn stale_rule() -> Rule {
     *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
+        Ok("start_wide") => Rule::StartWide,
         _ => Rule::Start,
     })
 }
@@ -2990,8 +3014,16 @@ impl HostHeap {
                 // view's description, after format, dimension, mapping
                 // and a pad.)
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
-                Some((resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held))))
+                // Unplaced/null GPU VA `0x0` is never real title memory:
+                // tracking it in `Spans` made every placeholder descriptor of a
+                // different size evict the previous `0x0` slot and flooded the
+                // stale diagnostic logs.
+                if at == 0 {
+                    None
+                } else {
+                    let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
+                    Some((resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held))))
+                }
             }
             _ => None,
         };
@@ -6734,6 +6766,150 @@ mod tests {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// Disjoint `< 4 KiB` placed textures (linear `Texture1D` tint palettes
+    /// and `SW_256B` small LOD textures, 256-byte aligned) packed inside a
+    /// 4 KiB window must not evict each other under `Rule::Start`; true
+    /// overlaps and in-place replacements still make older slots stale.
+    #[test]
+    fn disjoint_sub_4k_placed_textures_do_not_make_each_other_stale() {
+        // Exact pair observed ping-pong killing each other in RX 580 run.log
+        // (victory_simo_200011 and victory_simo_214333): 768 B each, 0xd00 B apart.
+        let mut spans = Spans::default();
+        assert!(spans.note(11848, 0x5_4945_e300, 0x5_4945_e600, true).is_empty());
+        assert!(spans.note(11916, 0x5_4945_f000, 0x5_4945_f300, true).is_empty());
+        assert!(spans.note(11848, 0x5_4945_e300, 0x5_4945_e600, true).is_empty());
+        assert_eq!(spans.by_slot.len(), 2);
+
+        // Legacy `Rule::StartWide` reproduces the false kill on the same disjoint pair.
+        let mut wide = Spans { rule: Rule::StartWide, ..Default::default() };
+        assert!(wide.note(11848, 0x5_4945_e300, 0x5_4945_e600, true).is_empty());
+        assert_eq!(wide.note(11916, 0x5_4945_f000, 0x5_4945_f300, true), [11848]);
+
+        // Sixteen adjacent 256 B textures filling a single 4 KiB page all survive.
+        let base = 0x6_0000_0000u64;
+        let mut packed = Spans::default();
+        for i in 0..16u32 {
+            let s = base + u64::from(i) * 0x100;
+            assert!(packed.note(100 + i, s, s + 0x100, true).is_empty());
+        }
+        assert_eq!(packed.by_slot.len(), 16);
+        let mut all = packed.slots_in(base, base + 0x1000);
+        all.sort_unstable();
+        assert_eq!(all, (100..116).collect::<Vec<_>>());
+        assert_eq!(packed.slots_holding(base + 0x300, base + 0x400), [103]);
+
+        // True in-place replacement (same start, different length) still evicts.
+        assert_eq!(packed.note(200, base + 0x300, base + 0x500, true), [103, 104]);
+        // True partial overlap still evicts only the overlapped entry.
+        assert_eq!(packed.note(201, base + 0x680, base + 0x780, true), [106, 107]);
+        // Unaffected neighbours within < 4 KiB remain live.
+        assert_eq!(packed.by_slot.get(&100), Some(&base));
+        assert_eq!(packed.by_slot.get(&102), Some(&(base + 0x200)));
+        assert_eq!(packed.by_slot.get(&105), Some(&(base + 0x500)));
+        assert_eq!(packed.by_slot.get(&108), Some(&(base + 0x800)));
+
+        // A small texture placed inside the first 4 KiB of a large texture still
+        // evicts that large texture (true reuse of its head block).
+        let big = 0x7_1000_0000u64;
+        let mut mixed = Spans::default();
+        assert!(mixed.note(1, big, big + 0x20000, true).is_empty());
+        assert_eq!(mixed.note(2, big + 0x300, big + 0x600, true), [1]);
+        // And a new large texture starting before a small one whose head covers it evicts it.
+        assert_eq!(mixed.note(3, big, big + 0x20000, true), [2]);
+    }
+
+    /// Real-GPU smoke test: a linear `Texture1D` tint palette (768 B) and an
+    /// `SW_256B` small `Texture2D` LOD texture (< 4 KiB) placed 0xd00 B apart
+    /// both build host copies, detile into staging buffers, and produce valid
+    /// SRVs on the host device.
+    #[test]
+    fn placed_texture1d_and_sw256b_build_and_stage_on_host() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let Some(host) = host() else { return };
+        // Texture1D: 192x1 R8G8B8A8_UNORM, 1 mip, linear (layout=1) -> 768 B (0x300).
+        let tex1d_desc = [2u32, 0, 0, 0, 192, 0, 1, 0x1_0001, 28, 1, 0, 1, 0, 0];
+        let tex1d_bytes = crate::resource::placed_bytes(&tex1d_desc).unwrap();
+        assert_eq!(tex1d_bytes, 0x300);
+
+        // Texture2D: 32x32 BC1_UNORM (format 71), 1 mip, SW_256B_S (layout=0x102) -> 512 B (0x200).
+        let tex2d_desc = [3u32, 0, 0, 0, 32, 0, 32, 0x1_0001, 71, 1, 0, 0x102, 0, 0];
+        let tex2d_bytes = crate::resource::placed_bytes(&tex2d_desc).unwrap();
+        assert!(tex2d_bytes < HEAD, "SW_256B 32x32 BC1 should be < 4 KiB, got {tex2d_bytes}");
+
+        // SAFETY: private committed page pair for the duration of the test.
+        let base = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        }
+        .cast::<u8>();
+        assert!(!base.is_null());
+        unsafe { std::ptr::write_bytes(base, 0x7f, 0x2000) };
+
+        let addr1 = base as u64 + 0x300;
+        let addr2 = base as u64 + 0x1000;
+        let r1 = crate::resource::texture_at(addr1, &tex1d_desc).expect("Texture1D placed resource");
+        let r2 = crate::resource::texture_at(addr2, &tex2d_desc).expect("SW_256B placed resource");
+        let t1 = crate::resource::host_copy(r1).expect("Texture1D host copy");
+        let t2 = crate::resource::host_copy(r2).expect("SW_256B Texture2D host copy");
+
+        let list = host.new_list().expect("host list");
+        crate::texture::upload(&list, r1, &t1.texture);
+        crate::texture::upload(&list, r2, &t2.texture);
+
+        let mut desc1 = [0u32; 16];
+        desc1[0] = 28;
+        desc1[1] = D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32;
+        desc1[2] = 5768;
+        desc1[5] = 1;
+        desc1[10] = addr1 as u32;
+        desc1[11] = (addr1 >> 32) as u32;
+
+        let mut desc2 = [0u32; 16];
+        desc2[0] = 71;
+        desc2[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+        desc2[2] = 5768;
+        desc2[5] = 1;
+        desc2[10] = addr2 as u32;
+        desc2[11] = (addr2 >> 32) as u32;
+
+        let v1 = View::Placed(false, tex1d_desc, desc1);
+        let v2 = View::Placed(false, tex2d_desc, desc2);
+
+        let heap = HostHeap::new(false, 8).expect("host heap");
+        let mut h1 = [0u32; 4];
+        let mut h2 = [0u32; 4];
+        super::super::record(h1.as_mut_ptr() as u64, v1);
+        super::super::record(h2.as_mut_ptr() as u64, v2);
+        // Title writes slot 1 (queues it and records its span), then draw/texture pass makes it.
+        assert!(heap.mirror(1, h1.as_ptr() as u64, false).is_some());
+        assert!(heap.mirror(1, h1.as_ptr() as u64, true).is_some());
+        assert!(!heap.shows_none(1), "Texture1D slot must be live after draw/pass mirror");
+        // Title writes disjoint < 4 KiB neighbour slot 2 (`for_draw = false` -> `Spans::note(..., true)`):
+        // before the fix, `Rule::Start` flagged slot 1 as stale and `unmake_stale` wiped it to null.
+        assert!(heap.mirror(2, h2.as_ptr() as u64, false).is_some());
+        assert!(!heap.shows_none(1), "Texture1D slot must not be evicted by disjoint SW_256B neighbour");
+        assert!(heap.mirror(2, h2.as_ptr() as u64, true).is_some());
+        assert!(!heap.shows_none(1), "Texture1D slot must stay live");
+        assert!(!heap.shows_none(2), "SW_256B slot must remain live");
+
+        // Unplaced `at == 0` placed texture descriptors must not enter `Spans`
+        // or cause spurious stale evictions against each other.
+        let mut desc0 = desc1;
+        desc0[10] = 0;
+        desc0[11] = 0;
+        let v0a = View::Placed(false, tex1d_desc, desc0);
+        let v0b = View::Placed(false, tex2d_desc, desc0);
+        assert!(heap.note_buffer(3, Some(&v0a), false).is_empty());
+        assert!(heap.note_buffer(4, Some(&v0b), false).is_empty());
+        assert!(heap.placed.lock().unwrap().slots_in(0, 0x1000).is_empty());
+
+        // Release title-side refs before freeing backing pages.
+        crate::texture::forget(r1 as usize);
+        crate::texture::forget(r2 as usize);
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 
     /// A slot written with another texture leaves its old span; the same
