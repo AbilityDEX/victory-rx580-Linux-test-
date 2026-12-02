@@ -269,6 +269,18 @@ unsafe fn patch_sse4a(at: usize, code: &[u8], what: ConsoleOnly) -> bool {
     unsafe { patch::<5>(at, was, jump) }
 }
 
+/// Whether `code` at `at` is a `jmp rel32` into one of our [`STUBS`] regions,
+/// i.e. [`patch_sse4a`] already replaced the instruction that faulted there.
+fn jumps_to_stub(at: usize, code: &[u8]) -> bool {
+    if code.len() < 5 || code[0] != 0xE9 {
+        return false;
+    }
+    let rel = i32::from_le_bytes(code[1..5].try_into().unwrap()) as isize;
+    let target = (at as isize).wrapping_add(5).wrapping_add(rel) as usize;
+    let stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    stubs.iter().any(|&(place, _)| (place..place + STUBS_LEN).contains(&target))
+}
+
 /// Room for stubs near the title's code: every region we reserved, with the
 /// bytes used in it. A region out of `jmp rel32` reach for a later `at` is
 /// kept for code already jumping to it, and a new region is reserved near `at`.
@@ -582,7 +594,14 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        // Two threads faulted on the same SSE4a instruction: the first replaced it
+        // with a `jmp` to its stub before this one read the bytes. Run it again.
+        if jumps_to_stub(rip, code) {
+            return CONTINUE_EXECUTION;
+        }
+        return 0;
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))

@@ -356,8 +356,31 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
+/// Waiting set while the title runs: the line `@pipewait=<ms>` of the skip
+/// file (0 to 20,000; `u64::MAX`: none given, the variable's budget holds).
+/// Longer: fewer draws left out for a pipeline not made yet (missing faces,
+/// hair, objects), a hitch in their place; shorter: the other way round.
+static LIVE_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Takes the line `@pipewait=<ms>` of the skip file.
+pub(crate) fn read_live_wait(text: &str) {
+    let ms = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@pipewait=")?.trim().parse::<f64>().ok())
+        .filter(|ms| ms.is_finite() && (0.0..=20_000.0).contains(ms))
+        .map_or(u64::MAX, |ms| ms.round() as u64);
+    let old = LIVE_WAIT_MS.swap(ms, std::sync::atomic::Ordering::Relaxed);
+    if old != ms && ms != u64::MAX {
+        tracing::info!(millis = ms, "host pipeline wait budget per frame (@pipewait)");
+    }
+}
+
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
+    let live = LIVE_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if live != u64::MAX {
+        return Duration::from_millis(live);
+    }
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")

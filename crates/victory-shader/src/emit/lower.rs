@@ -2397,6 +2397,22 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_TABLE_SLOT_WORDS=1`: a 16-bit typed access (`_d16`) of a buffer view the program
+/// reads through a descriptor table asks the host's table by heap slot for the view's format
+/// kind, as one of a view picked from the heap does ([`Lower::integer_view`]), and the host
+/// enters the words of the dynamic slots it copies tables into
+/// (`victory_gpu::descriptor::host::HostHeap::table_word`).
+///
+/// Without it the face network (the title's matrix programs bound through tables, their
+/// 16-bit tensors in `R16_UINT` / `R16G16B16A16_UINT` views) reads its integers as halves,
+/// which are zero: the blend shapes stay zero and no face moves in cutscenes. Ported from
+/// liam-mcelhaney122/VIctory-Drumroll 9577fe7 + 1a41ae0 (after avatarmanz PRs #114/#129).
+/// Off by default: the translations differ, so the shader cache keys on it only when on.
+pub fn table_slot_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SLOT_WORDS").is_some_and(|v| v == "1"))
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -10032,7 +10048,7 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -10040,10 +10056,12 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the typed buffer view `src` names is one of an integer format,
-    /// and whether a signed one, as [`Self::slot_stride`] (`None`: a view the
-    /// program does not pick from the heap).
+    /// and whether a signed one, as [`Self::slot_stride`], and with
+    /// [`table_slot_words`] of a view in a table too (the host enters the
+    /// words of a table's dynamic slots then). `None`: a view the host's
+    /// table by heap slot does not describe.
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, table_slot_words())? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -10058,7 +10076,7 @@ impl<'a> Lower<'a> {
 
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]).
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    fn slot_word(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
@@ -10066,7 +10084,7 @@ impl<'a> Lower<'a> {
             .scalar
             .get(load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
+            .is_some_and(|p| p.root == RootType::ResourceHeap || tables && p.root == RootType::Table);
         if !heap {
             return Ok(None);
         }

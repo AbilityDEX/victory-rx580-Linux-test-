@@ -564,6 +564,9 @@ fn skips_read() -> u32 {
             crate::resource::read_live_max(text);
             crate::read_live_audio(text);
             crate::igpu_fg::read_live(text);
+            crate::frame::cap::read_live(text);
+            crate::compose::read_live(text);
+            make::read_live_wait(text);
             crate::switch::read_live(text);
             crate::cores::live_updated();
             tracing::info!(shaders = all.len(), "draws and dispatches left out (VICTORY_SKIP_PIPELINES, VICTORY_SKIP_FILE)");
@@ -882,6 +885,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

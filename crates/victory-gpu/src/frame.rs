@@ -201,6 +201,7 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        cap::hold();
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
@@ -221,6 +222,53 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// A frame limit set while the title runs: the line `@fpscap=<fps>` of the
+/// file `VICTORY_SKIP_FILE` names (10 to 120; 0 or none: no limit of ours,
+/// the title's own interval as before). Frames then begin no closer together
+/// than one over that rate, so a card that swings between 25 and 40 shows an
+/// even 30.
+pub(crate) mod cap {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    static FPS: AtomicU32 = AtomicU32::new(0);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// The limit in `text` (`@fpscap=<fps>`), or none.
+    pub(crate) fn parse(text: &str) -> u32 {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix("@fpscap=")?.trim().parse::<f32>().ok())
+            .filter(|f| f.is_finite() && (10.0..=120.0).contains(f))
+            .map_or(0, |f| f.round() as u32)
+    }
+
+    /// Takes the line `@fpscap=<fps>` of the skip file.
+    pub(crate) fn read_live(text: &str) {
+        let fps = parse(text);
+        if FPS.swap(fps, Ordering::Relaxed) != fps {
+            tracing::info!(fps, "frame limit (@fpscap; 0: none)");
+        }
+    }
+
+    /// Called as a frame begins: sleeps what is left of the limit's interval
+    /// since the last frame began.
+    pub(super) fn hold() {
+        let fps = FPS.load(Ordering::Relaxed);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if fps > 0
+            && let Some(at) = *last
+        {
+            let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+            let elapsed = at.elapsed();
+            if elapsed < interval {
+                std::thread::sleep(interval - elapsed);
+            }
+        }
+        *last = Some(Instant::now());
+    }
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame

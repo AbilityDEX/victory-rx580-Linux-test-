@@ -753,6 +753,12 @@ impl HostPipeline {
         }
         .is_ok()
             && options.AnisoFilterWithPointMipSupported.as_bool();
+        // Static samplers in the cache's order (`VICTORY_SAMPLER_ORDER`, cool_fox f867ce7).
+        for (s, _) in &stages {
+            if let Some(t) = s.translated() {
+                super::samplers::know(&host.device, &t.host.static_samplers, aniso_point_mip_supported);
+            }
+        }
 
         if let (Some(ms), Some(emu)) = (mesh, emu) {
             let Some(g) = g else {

@@ -59,6 +59,8 @@ fn refresh_in_runs() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -146,6 +148,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::hdr_clamp() {
             bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=1");
         }
+        // `VICTORY_TABLE_SLOT_WORDS=1` (frozen faces, Drumroll): 16-bit typed
+        // accesses through tables ask for their view's format kind. Only when
+        // on, as above.
+        if victory_shader::emit::table_slot_words() {
+            bytes.extend_from_slice(b"VICTORY_TABLE_SLOT_WORDS=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -184,6 +192,12 @@ fn build() -> [u8; 32] {
             }
             hash.update(&[0]);
         }
+    }
+    // Emulated mesh shaders run in waves of 32 on hosts of at most 32 lanes
+    // (v0.2.8): only their key changes, so AMD caches stay as they are and a
+    // 32-lane host never gets its old refused WaveSize(64) translations back.
+    if host_cfg[0] == 32 && victory_shader::emit::emulate_mesh() {
+        hash.update(b"emulated mesh: waves of 32 on 32-lane hosts");
     }
     *hash.finalize().as_bytes()
 }
