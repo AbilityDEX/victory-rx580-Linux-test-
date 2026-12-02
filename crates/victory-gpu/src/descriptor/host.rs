@@ -1489,14 +1489,48 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
 /// an untyped structured view also needs that copy to be 16-byte aligned.
 /// A typed view of 12-byte elements also needs its own copy when its start
 /// is a multiple of 16 but not a multiple of 12.
+/// Classifies why a buffer view at `offset` bytes into its host copy cannot
+/// use that copy directly:
+/// - `Some(0)`: raw view (`D3D12_BUFFER_*_FLAG_RAW`) off 16 bytes
+/// - `Some(1)`: structured view (`stride > 0`, `stride % 4 == 0`) with
+///   `!has_raw_twins` whose offset IS on a `stride` multiple, yet off 16 bytes
+///   (NVIDIA 1M-view-heap `needs_raw` path)
+/// - `Some(2)`: structured view (`stride > 0`) off 16 bytes and off `stride`
+/// - `Some(3)`: typed view (`stride == 0`, `!raw`) off `element`
+fn off_elements_reason(offset: u64, stride: u32, raw: bool, element: u64, has_raw_twins: bool) -> Option<usize> {
+    if raw {
+        return (!offset.is_multiple_of(16)).then_some(0);
+    }
+    if stride > 0 {
+        let needs_raw = stride.is_multiple_of(4) && !has_raw_twins;
+        if needs_raw {
+            if !offset.is_multiple_of(16) {
+                return Some(if offset.is_multiple_of(u64::from(stride)) { 1 } else { 2 });
+            }
+            return None;
+        }
+        return (!offset.is_multiple_of(16) && !offset.is_multiple_of(u64::from(stride))).then_some(2);
+    }
+    (element > 0 && !offset.is_multiple_of(element)).then_some(3)
+}
+
 fn off_elements(offset: u64, stride: u32, raw: bool, element: u64, has_raw_twins: bool) -> bool {
-    let needs_raw = stride > 0 && stride.is_multiple_of(4) && !has_raw_twins;
-    if raw || needs_raw {
-        !offset.is_multiple_of(16)
-    } else if stride > 0 {
-        !offset.is_multiple_of(16) && !offset.is_multiple_of(u64::from(stride))
-    } else {
-        element > 0 && !offset.is_multiple_of(element)
+    off_elements_reason(offset, stride, raw, element, has_raw_twins).is_some()
+}
+
+/// Whether `HostHeap::make_listed` skips creating raw twin descriptors in its
+/// thread-local scratch heap when the host view heap has no raw-twin region
+/// (`self.raw == 0`, e.g. NVIDIA 1M view heap cap). Default ON on max-wave-32
+/// hosts, default OFF on AMD (`VICTORY_SKIP_UNUSED_TWINS=1|0`).
+pub(crate) fn skip_unused_twins_on() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *OVERRIDE.get_or_init(|| match std::env::var("VICTORY_SKIP_UNUSED_TWINS").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => crate::host::is_wave32_host(),
     }
 }
 
@@ -1534,9 +1568,10 @@ fn view_home(
         probe_view_limit();
     }
     let has_raw_twins = victory_shader::emit::raw_views() != 0;
-    if !off_elements(offset, stride, raw, element, has_raw_twins) {
+    let Some(reason) = off_elements_reason(offset, stride, raw, element, has_raw_twins) else {
         return shadow;
-    }
+    };
+    crate::shadow::note_exact_reason(reason);
     crate::shadow::exact(start, len).unwrap_or(shadow)
 }
 
@@ -3245,7 +3280,12 @@ impl HostHeap {
                         }
                     }
                     let twin = twinned(&view);
-                    let kept = make_twinned(&view, slot_at(at), Some(slot_at(at + 1)))?;
+                    let twin_slot = if twins || !skip_unused_twins_on() {
+                        Some(slot_at(at + 1))
+                    } else {
+                        None
+                    };
+                    let kept = make_twinned(&view, slot_at(at), twin_slot)?;
                     let listed = Listed {
                         kind: crate::draw::view_kind(&view),
                         texture: is_texture_view(&view),
@@ -3301,7 +3341,12 @@ impl HostHeap {
                     }
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let twin_slot = if twins || !skip_unused_twins_on() {
+                    Some(views.slot(at + 1))
+                } else {
+                    None
+                };
+                let kept = make_twinned(&view, views.slot(at), twin_slot)?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -6463,6 +6508,16 @@ mod tests {
         assert!(off_elements(56, 56, false, 0, false));
         assert!(!off_elements(56, 56, false, 0, true));
         assert!(!off_elements(112, 56, false, 0, false));
+        // Reason classification matches all four exact-copy paths.
+        assert_eq!(off_elements_reason(8, 0, true, 4, true), Some(0)); // raw_unaligned16
+        assert_eq!(off_elements_reason(8, 0, true, 4, false), Some(0)); // raw_unaligned16
+        assert_eq!(off_elements_reason(56, 56, false, 0, false), Some(1)); // struct_needs_raw_on_stride (NVIDIA)
+        assert_eq!(off_elements_reason(56, 56, false, 0, true), None); // AMD has raw twins
+        assert_eq!(off_elements_reason(100, 456, false, 0, false), Some(2)); // struct_off_stride
+        assert_eq!(off_elements_reason(100, 456, false, 0, true), Some(2)); // struct_off_stride
+        assert_eq!(off_elements_reason(23_702_896, 0, false, 12, true), Some(3)); // typed_off_element
+        assert_eq!(off_elements_reason(12, 0, false, 8, false), Some(3)); // typed_off_element
+        assert_eq!(off_elements_reason(48, 0, false, 12, false), None);
     }
 
     /// Such a view is made on a copy of its own bytes, and that copy is the one

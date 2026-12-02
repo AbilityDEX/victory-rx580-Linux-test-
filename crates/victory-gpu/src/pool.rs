@@ -120,6 +120,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+    if let Ok(mut pool) = EXACT_BUFFERS.try_lock() {
+        let exact_limit = if crate::residency::critical_commit() {
+            0
+        } else if pressure {
+            1
+        } else {
+            limit.min(EXACT_SPARES)
+        };
+        pool.reclaim(tick, exact_limit, true);
+    }
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -537,6 +547,17 @@ static TEXTURES: std::sync::LazyLock<Mutex<Pool<ID3D12Heap>>> = std::sync::LazyL
 });
 static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> = std::sync::LazyLock::new(|| {
     Mutex::new(Pool::with_block(staging_kept(), block_bytes()))
+});
+
+/// Bytes per resident L0 write-back heap block for per-view exact buffer
+/// copies (`shadow::exact`): 16 MiB holds 256 x 64 KiB placed buffers,
+/// replacing 256 per-buffer `MakeResident` + `mapped()` waits with 1.
+const EXACT_BLOCK: u64 = 16 << 20;
+/// Maximum idle 16 MiB exact-buffer heap blocks retained (128 MiB cap).
+const EXACT_SPARES: usize = 8;
+
+static EXACT_BUFFERS: std::sync::LazyLock<Mutex<Pool<ID3D12Heap>>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Pool::with_block(EXACT_SPARES, EXACT_BLOCK))
 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -964,9 +985,195 @@ pub(crate) unsafe fn texture(
     }
 }
 
+#[repr(C)]
+struct ExactReclaim {
+    methods: &'static [*const (); 3],
+    references: AtomicU32,
+    piece: Piece,
+}
+
+static EXACT_RECLAIM: Methods =
+    Methods([exact_query as *const (), exact_add_ref as *const (), exact_release as *const ()]);
+
+unsafe extern "system" fn exact_query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    const E_NOINTERFACE: HRESULT = HRESULT(0x8000_4002_u32 as i32);
+    // SAFETY: COM's arguments.
+    unsafe {
+        if out.is_null() {
+            return HRESULT(0x8000_4003_u32 as i32);
+        }
+        if iid.as_ref().is_some_and(|iid| *iid == IUnknown::IID) {
+            exact_add_ref(this);
+            *out = this;
+            return HRESULT(0);
+        }
+        *out = std::ptr::null_mut();
+    }
+    E_NOINTERFACE
+}
+
+unsafe extern "system" fn exact_add_ref(this: *mut c_void) -> u32 {
+    // SAFETY: one of ours, alive while a reference to it is.
+    unsafe { (*this.cast::<ExactReclaim>()).references.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn exact_release(this: *mut c_void) -> u32 {
+    // SAFETY: as above; the last reference returns the piece to `EXACT_BUFFERS` with REST cooldown.
+    unsafe {
+        let left = (*this.cast::<ExactReclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            let gone = Box::from_raw(this.cast::<ExactReclaim>());
+            lock(&EXACT_BUFFERS).give(gone.piece, now());
+        }
+        left
+    }
+}
+
+/// Makes placed exact-view `buffer` return `piece` to `EXACT_BUFFERS` when its
+/// final COM reference drops (after every Shadow, descriptor slot, and command list).
+fn give_back_exact(buffer: &ID3D12Resource, piece: Piece) {
+    const KEY: GUID = GUID::from_u128(0x9c4a7b1e_3d82_4f65_a1c9_2e5b8d0f4a71);
+    let made = Box::into_raw(Box::new(ExactReclaim {
+        methods: &EXACT_RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+    }));
+    // SAFETY: COM object with 1 ref dropped at end; `buffer` takes its own ref.
+    unsafe {
+        let object = IUnknown::from_raw(made.cast());
+        if buffer.SetPrivateDataInterface(&KEY, &object).is_err() {
+            std::mem::forget(object);
+        }
+    }
+}
+
+/// Allocates a CPU-mapped write-back L0 UAV-capable buffer of `size` bytes
+/// (matching `Host::shared_buffer`) placed inside a shared already-resident
+/// 16 MiB `ID3D12Heap`, avoiding per-buffer `MakeResident` + `mapped()` waits.
+/// Returns `None` for oversized views (> 8 MiB) or on driver refusal so the
+/// caller can fall back to `Host::shared_buffer`.
+pub(crate) fn exact_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let align = u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    let width = size.max(1);
+    let placed_len = width.next_multiple_of(align);
+    if placed_len > EXACT_BLOCK / 2 {
+        return None;
+    }
+    let (piece, heap, _again) = lock(&EXACT_BUFFERS).take(placed_len, align, now(), || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: EXACT_BLOCK,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            Alignment: align,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation for buffer-only L0 write-back pool.
+        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "no block of exact-view buffer memory");
+            return None;
+        }
+        if let Some(h) = &heap
+            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+        {
+            tracing::warn!(error = %e, "a block of exact-view buffer memory is not resident");
+            return None;
+        }
+        heap
+    })?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: width,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: `piece` is exclusively owned in `heap` which stays alive while any piece is taken.
+    let res = unsafe {
+        device
+            .CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            .and_then(|()| {
+                let b = made.as_ref().ok_or_else(windows::core::Error::empty)?;
+                b.Map(0, None, Some(&mut data))
+            })
+    };
+    match (res, made) {
+        (Ok(()), Some(buffer)) => {
+            give_back_exact(&buffer, piece);
+            Some((buffer, data.cast()))
+        }
+        (Err(e), _) => {
+            static ONCE_FAIL: std::sync::Once = std::sync::Once::new();
+            ONCE_FAIL.call_once(|| {
+                tracing::warn!(
+                    error = %e,
+                    size,
+                    "placed exact-view buffer failed; falling back to committed shared_buffer"
+                );
+            });
+            lock(&EXACT_BUFFERS).give(piece, now());
+            None
+        }
+        _ => {
+            lock(&EXACT_BUFFERS).give(piece, now());
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_buffer_pool_places_maps_and_reclaims_on_drop() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        // Oversized views (> EXACT_BLOCK / 2) cleanly decline so caller falls back.
+        assert!(exact_buffer(&host.device, EXACT_BLOCK / 2 + 256).is_none());
+
+        let resting_before = lock(&EXACT_BUFFERS).resting.len();
+        let mut live = Vec::new();
+        let mut gpus = std::collections::HashSet::new();
+        for i in 0u8..8 {
+            let size = 256u64 * u64::from(i + 1);
+            let (buf, ptr) = exact_buffer(&host.device, size).expect("placed exact buffer");
+            // SAFETY: freshly mapped buffer of `size` bytes.
+            unsafe {
+                let d = buf.GetDesc();
+                assert_eq!(d.Width, size);
+                assert!(d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0);
+                let gpu = buf.GetGPUVirtualAddress();
+                assert_eq!(gpu % 65536, 0, "placed buffer must be 64 KiB aligned");
+                assert!(gpus.insert(gpu), "each live placed buffer must have a distinct GPU VA");
+                std::ptr::write_bytes(ptr, 0xA0u8.wrapping_add(i), size as usize);
+                assert_eq!(*ptr, 0xA0u8.wrapping_add(i));
+                assert_eq!(*ptr.add(size as usize - 1), 0xA0u8.wrapping_add(i));
+            }
+            // Private-data reclaim object must not inflate the buffer's own COM refcount.
+            assert_eq!(crate::host::references(&buf), 1);
+            live.push(buf);
+        }
+        // All 8 buffers fit in a single 16 MiB heap block.
+        assert!(lock(&EXACT_BUFFERS).blocks() >= 1);
+        drop(live);
+        assert!(
+            lock(&EXACT_BUFFERS).resting.len() >= resting_before + 8,
+            "dropping placed exact buffers must return all 8 pieces to the resting queue"
+        );
+    }
 
     #[test]
     fn a_failed_block_is_not_retried_for_each_small_upload() {

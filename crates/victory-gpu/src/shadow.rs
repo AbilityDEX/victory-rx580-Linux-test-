@@ -7393,6 +7393,41 @@ static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::ne
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the last frame line: why a buffer view went to [`exact`]
+/// (`0`: raw view off 16 B, `1`: structured view on-stride needing raw because
+/// host has no raw twins, `2`: structured view off-stride and off 16 B,
+/// `3`: typed view off element size).
+static EXACT_REASONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the last frame line: exact copies served from the resident placed
+/// buffer pool (`[0]`) vs committed `shared_buffer` fallbacks (`[1]`).
+static EXACT_POOL_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Records why a buffer view was sent to [`exact`] (`descriptor/host.rs`).
+#[inline]
+pub(crate) fn note_exact_reason(reason: usize) {
+    if let Some(slot) = EXACT_REASONS.get(reason) {
+        slot.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether per-view [`exact`] buffer copies are sub-allocated from a resident
+/// `ID3D12Heap` pool (`pool::exact_buffer`) with unlocked allocation and
+/// throttled cache eviction (`VICTORY_EXACT_POOL=1|0`; default ON on
+/// max-wave-32 / NVIDIA hosts where 1M view heap caps disable raw twins,
+/// default OFF on AMD so AMD stays byte-identical).
+pub(crate) fn exact_pool_on() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *OVERRIDE.get_or_init(|| match std::env::var("VICTORY_EXACT_POOL").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => crate::host::is_wave32_host(),
+    }
+}
+
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
 /// element of the copy its buffer has (`descriptor/host.rs` `view_home`).
@@ -7414,37 +7449,98 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// idle one stays for.
     const MANY: usize = 256;
     const LATELY: u64 = 512;
+    /// Pooled / wave32 host tuning: keep ring-buffer views across several
+    /// frames (~4-5 frames at 3,600 asks/f) and amortize retention sweeps so
+    /// 500+ misses/frame do not scan 3,000+ entries on every miss.
+    const MANY_POOLED: usize = 4096;
+    const LATELY_POOLED: u64 = 16_384;
+    const SWEEP_STRIDE: u64 = 256;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    if !exact_pool_on() {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+        if map.len() >= MANY {
+            // Held by the map alone (no list), its buffer by the copy alone (no
+            // slot shows it), and not asked for lately.
+            map.retain(|_, (shadow, used)| {
+                Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            });
+        }
+        let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+        crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+        map.insert((address, len), (shadow.clone(), now));
+        EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        OWN_MADE.fetch_add(1, Ordering::Relaxed);
+        return Some(shadow);
+    }
+    // Pooled path (NVIDIA / max-wave-32 default, or VICTORY_EXACT_POOL=1):
+    // 1) Fast cache lookup under `EXACT` lock.
+    {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
+        }
+    }
+    // 2) Allocate outside `EXACT` lock from the resident `ID3D12Heap` pool
+    //    (zero per-buffer MakeResident / mapped() wait), falling back to a
+    //    committed `shared_buffer` only for oversized views or pool refusal.
+    let h = host()?;
+    let alloc_size = len.next_multiple_of(256);
+    let (buffer, data, from_pool) = match crate::pool::exact_buffer(&h.device, alloc_size) {
+        Some((b, d)) => (b, d, true),
+        None => {
+            let (b, d) = h.shared_buffer(alloc_size)?;
+            (b, d, false)
+        }
+    };
+    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let candidate = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    // 3) Re-acquire lock, deduplicate concurrent misses on the same span, and
+    //    amortize idle eviction sweeps.
     let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
     let (tick, map) = &mut *guard;
-    *tick += 1;
     let now = *tick;
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
+    static MISSES: AtomicU64 = AtomicU64::new(0);
+    let miss = MISSES.fetch_add(1, Ordering::Relaxed);
+    if map.len() >= MANY_POOLED && miss.is_multiple_of(SWEEP_STRIDE) {
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            Arc::strong_count(shadow) > 1
+                || crate::host::references(&shadow.buffer) > 1
+                || *used + LATELY_POOLED > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    map.insert((address, len), (shadow.clone(), now));
+    map.insert((address, len), (candidate.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+    EXACT_POOL_STATS[usize::from(!from_pool)].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
-    Some(shadow)
+    Some(candidate)
 }
 
 /// Copies of single views' bytes made since the start.
@@ -7455,6 +7551,8 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
     let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let reasons = [0, 1, 2, 3].map(|i| EXACT_REASONS[i].swap(0, Ordering::Relaxed));
+    let [pool_allocs, committed_fallbacks] = [0, 1].map(|i| EXACT_POOL_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
@@ -7464,6 +7562,19 @@ pub(crate) fn exact_line(frames: f64) {
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
         asked as f64 / frames,
         made as f64 / frames
+    );
+    tracing::info!(
+        "buffer views off their copy's elements, by reason (per frame): \
+         raw_unaligned16={:.1}, struct_needs_raw_on_stride={:.1}, struct_off_stride={:.1}, typed_off_element={:.1} \
+         (exact_pool={}, pool_allocs={:.1}, committed_fallbacks={:.1}, raw_twins={})",
+        reasons[0] as f64 / frames,
+        reasons[1] as f64 / frames,
+        reasons[2] as f64 / frames,
+        reasons[3] as f64 / frames,
+        exact_pool_on(),
+        pool_allocs as f64 / frames,
+        committed_fallbacks as f64 / frames,
+        victory_shader::emit::raw_views() != 0,
     );
 }
 

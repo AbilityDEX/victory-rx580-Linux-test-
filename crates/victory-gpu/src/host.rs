@@ -466,6 +466,16 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Maximum wave lane count reported by the host GPU (`D3D12_OPTIONS1::WaveLaneCountMax`).
+/// 32 on NVIDIA, 64 on AMD.
+static HOST_MAX_WAVE: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the host GPU has a max wave size of 32 (NVIDIA).
+#[inline]
+pub(crate) fn is_wave32_host() -> bool {
+    HOST_MAX_WAVE.load(Ordering::Relaxed) == 32
+}
+
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1273,6 +1283,7 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
+            HOST_MAX_WAVE.store(o1.WaveLaneCountMax, Ordering::Relaxed);
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
@@ -1317,6 +1328,14 @@ fn create() -> windows::core::Result<Host> {
                 wave_retire = std::env::var_os("VICTORY_WAVE_RETIRE").is_none_or(|v| v != "0"),
                 wave_wide = std::env::var("VICTORY_WAVE_WIDE").unwrap_or_else(|_| "last".to_owned()),
                 "wave32 compute lowering active for console wave64 CS (WaveLaneCountMax=32)"
+            );
+        }
+        if crate::shadow::exact_pool_on() || crate::descriptor::host::skip_unused_twins_on() {
+            tracing::info!(
+                exact_pool = crate::shadow::exact_pool_on(),
+                skip_unused_twins = crate::descriptor::host::skip_unused_twins_on(),
+                max_wave = o1.WaveLaneCountMax,
+                "NVIDIA / wave32 exact-view pool switches active (VICTORY_EXACT_POOL, VICTORY_SKIP_UNUSED_TWINS)"
             );
         }
         let messages = debug
