@@ -1231,7 +1231,8 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1` or `VICTORY_PORT_ALL_HEAPS=1|2`;
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`, `VICTORY_PORT_ALL_HEAPS=1|2`,
+/// `VICTORY_PORT_REGIONS=...`, or `VICTORY_PORT_SMALL_MB=...`;
 /// the GPU side's half is `victory_gpu`'s `port`): read here for xmem's part,
 /// [`arrange`] and [`section_pages`].
 fn port_on() -> bool {
@@ -1242,6 +1243,11 @@ fn port_on() -> bool {
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|v| matches!(v, "1" | "2" | "all" | "ALL"))
+            || std::env::var("VICTORY_PORT_REGIONS").is_ok_and(|v| !v.trim().is_empty())
+            || std::env::var("VICTORY_PORT_SMALL_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .is_some_and(|mb| mb > 0.0)
     });
     *ON
 }

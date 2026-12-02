@@ -1271,6 +1271,44 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
     out
 }
 
+/// Drops empty intervals and merges overlapping or touching intervals in-place.
+fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.retain(|&(a, b)| a < b);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (a, b) = ranges[read];
+        if a <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(b);
+        } else {
+            write += 1;
+            ranges[write] = (a, b);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+/// Emits `[from, to)` minus pre-coalesced `skip` intervals, shifted by `-from`, into `out`.
+fn outside_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut at = from;
+    for &(a, b) in &skip[skip.partition_point(|&(_, b)| b <= from)..] {
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at - from, a - from));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        out.push((at - from, to - from));
+    }
+}
+
 #[cfg(test)]
 mod relay_tests {
     use super::{Flights, changed_runs, merge_piece, outside};
@@ -4363,6 +4401,9 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
         }
+        if written > 0 {
+            crate::copy_census::note_back(self.start, self.len, written as u64, self.card.is_some());
+        }
         written
     }
 
@@ -4956,9 +4997,16 @@ impl Shadow {
             if at < to {
                 bytes += self.update_free(at, to);
             }
+            if bytes > 0 {
+                crate::copy_census::note_copy(self.start, self.len, bytes, self.card.is_some(), false);
+            }
             return bytes;
         }
-        self.update_free(from, to)
+        let bytes = self.update_free(from, to);
+        if bytes > 0 {
+            crate::copy_census::note_copy(self.start, self.len, bytes, self.card.is_some(), false);
+        }
+        bytes
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -5453,15 +5501,24 @@ impl Shadow {
 
     /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
     fn note_landing(&self, from: usize, to: usize) {
+        self.note_landings(&[(from, to)]);
+    }
+
+    fn note_landings(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() {
+            return;
+        }
         let first = self.start as usize / KERNEL_PAGE;
-        let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
         let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
         if bits.is_empty() {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
             bits.resize(all.div_ceil(64), 0);
         }
-        for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
+        for &(from, to) in ranges {
+            let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
+            for page in pages {
+                bits[page / 64] |= 1 << (page % 64);
+            }
         }
         self.landing.store(true, Ordering::Release);
     }
@@ -5976,7 +6033,11 @@ impl Shadow {
                 if !mapped || !changed {
                     return 0;
                 }
-                put_changed(start + at, &was, title)
+                let put = put_changed(start + at, &was, title);
+                if put > 0 {
+                    crate::copy_census::note_back(self.start, self.len, put as u64, true);
+                }
+                put
             });
         }
         let was = title.clone();
@@ -5990,7 +6051,11 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
-        put_changed(start + at, &was, title)
+        let put = put_changed(start + at, &was, title);
+        if put > 0 {
+            crate::copy_census::note_back(self.start, self.len, put as u64, true);
+        }
+        put
     }
 }
 
@@ -6040,6 +6105,175 @@ impl Shadow {
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
         std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+    }
+}
+
+/// Prepared read-only landing state for a card-resident [`Shadow`], holding
+/// `merging.read_range` and a coalesced `dirty`/`sent`/`masks` skip list once
+/// for all pieces (`VICTORY_LAND_COALESCE=1`; ported from `cool_fox` PR #195).
+pub(crate) struct CardLanding<'a> {
+    shadow: &'a Shadow,
+    _merging: MergeReadGuard<'a>,
+    skip: Vec<(usize, usize)>,
+}
+
+impl<'a> CardLanding<'a> {
+    pub(crate) fn prepare(shadow: &'a Shadow, from: usize, to: usize, fetched_after: u64) -> Option<Self> {
+        let card = shadow.card.as_ref()?;
+        let waiting = std::time::Instant::now();
+        let merging = shadow.merging.read_range(shadow.start, from, to);
+        crate::land::spent(crate::land::stat::LOCK, waiting);
+        let mut skip = Vec::new();
+        if from < to {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            skip.extend(dirty.iter().copied().filter(|&(a, b)| a < to && b > from));
+            sent.near(fetched_after, from, to, &mut skip);
+            drop(sent);
+            drop(dirty);
+            card.masks.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, from, to, &mut skip);
+            coalesce_ranges(&mut skip);
+        }
+        Some(Self { shadow, _merging: merging, skip })
+    }
+
+    /// # Safety
+    /// Same as [`Shadow::land_card`].
+    pub(crate) unsafe fn land_pieces(&self, pieces: &[(usize, usize, usize)], notes: &mut crate::land::Notes) -> u64 {
+        // SAFETY: caller's.
+        let put = unsafe { self.land_pieces_at(pieces, notes, crate::land::beside_on()) };
+        if put > 0 {
+            crate::copy_census::note_back(self.shadow.start, self.shadow.len, put, true);
+        }
+        put
+    }
+
+    #[cfg_attr(not(test), inline)]
+    unsafe fn land_pieces_at(&self, pieces: &[(usize, usize, usize)], notes: &mut crate::land::Notes, beside: bool) -> u64 {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        struct Clear<'b>(&'b mut (Vec<(usize, usize)>, Vec<(usize, usize)>));
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.0.clear();
+                self.0.1.clear();
+            }
+        }
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let guard = Clear(&mut scratch);
+            let (parts, landed) = (&mut guard.0.0, &mut guard.0.1);
+            let mut put = 0u64;
+            let mut on_merged = |idx: usize, merged: u64| {
+                let (lo, hi, _) = pieces[idx];
+                self.shadow.walls_merged(hi - lo, merged as usize);
+                if merged > 0 {
+                    landed.push((lo, hi));
+                }
+                put += merged;
+            };
+            crate::land::with_batch(|batch| {
+                for (idx, &(lo, hi, now)) in pieces.iter().enumerate() {
+                    if lo >= hi || hi > self.shadow.len as usize {
+                        continue;
+                    }
+                    let slice: &[(usize, usize)] = if self.skip.is_empty() {
+                        &[(0, hi - lo)]
+                    } else {
+                        outside_into(lo, hi, &self.skip, parts);
+                        parts.as_slice()
+                    };
+                    // SAFETY: inside the mapping (checked above), in a range
+                    // declared and not done with, which no refresh writes; the
+                    // title's bytes are kept out by `_merging`; the caller's.
+                    unsafe {
+                        batch.push(
+                            self.shadow.start as usize + lo,
+                            now as *const u8,
+                            self.shadow.data.add(lo),
+                            slice,
+                            true,
+                            notes,
+                            beside,
+                            self.shadow,
+                            idx,
+                            &mut on_merged,
+                        );
+                    }
+                }
+                batch.flush(&mut on_merged);
+            });
+            if !landed.is_empty() {
+                self.shadow.note_landings(landed);
+            }
+            put
+        })
+    }
+}
+
+/// Prepared read-only landing state for a PC-memory [`Shadow`], holding
+/// `merging.read_range` and the snapshot base pointer once for all pieces.
+pub(crate) struct BackLanding<'a> {
+    shadow: &'a Shadow,
+    _merging: MergeReadGuard<'a>,
+    held: *mut u8,
+}
+
+// SAFETY: `held` points into `shadow.before`, whose allocation stays pinned while
+// `_merging` is held (before `copy_back_done` runs); jobs land disjoint 64 KiB blocks.
+unsafe impl Sync for BackLanding<'_> {}
+
+impl<'a> BackLanding<'a> {
+    pub(crate) fn prepare(shadow: &'a Shadow, from: usize, to: usize) -> Option<Self> {
+        if shadow.card.is_some() || from >= to {
+            return None;
+        }
+        let waiting = std::time::Instant::now();
+        let merging = shadow.merging.read_range(shadow.start, from, to);
+        crate::land::spent(crate::land::stat::LOCK, waiting);
+        let held = shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr)?;
+        Some(Self { shadow, _merging: merging, held })
+    }
+
+    pub(crate) fn land_pieces(&self, pieces: &[(usize, usize)], notes: &mut crate::land::Notes) -> u64 {
+        let put = self.land_pieces_at(pieces, notes, crate::land::beside_on());
+        if put > 0 {
+            crate::copy_census::note_back(self.shadow.start, self.shadow.len, put, false);
+        }
+        put
+    }
+
+    #[cfg_attr(not(test), inline)]
+    fn land_pieces_at(&self, pieces: &[(usize, usize)], notes: &mut crate::land::Notes, beside: bool) -> u64 {
+        let mut put = 0u64;
+        let mut on_merged = |_, merged: u64| put += merged;
+        crate::land::with_batch(|batch| {
+            for &(at, n) in pieces {
+                if n == 0 || at + n > self.shadow.len as usize {
+                    continue;
+                }
+                // SAFETY: inside the copy's mapping (checked above) and inside the
+                // snapshot's allocation; `_merging` keeps out what else writes them.
+                unsafe {
+                    batch.push(
+                        self.shadow.start as usize + at,
+                        self.shadow.data.add(at),
+                        self.held.add(at),
+                        &[(0, n)],
+                        false,
+                        notes,
+                        beside,
+                        self.shadow,
+                        0,
+                        &mut on_merged,
+                    );
+                }
+            }
+            batch.flush(&mut on_merged);
+        });
+        put
     }
 }
 
@@ -6095,6 +6329,9 @@ impl Shadow {
             }
             put += merged;
         }
+        if put > 0 {
+            crate::copy_census::note_back(self.start, self.len, put, true);
+        }
         put
     }
 
@@ -6121,7 +6358,11 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        let put = unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        if put > 0 {
+            crate::copy_census::note_back(self.start, self.len, put, false);
+        }
+        put
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -6620,7 +6861,13 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    let found = lookup(address, len, false);
+    if crate::copy_census::on()
+        && let Some(s) = &found
+    {
+        crate::copy_census::note_bind(s.start, s.len, s.card.is_some(), s.place.is_some());
+    }
+    found
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6645,7 +6892,13 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    let found = lookup(address, len, true);
+    if crate::copy_census::on()
+        && let Some(s) = &found
+    {
+        crate::copy_census::note_bind(s.start, s.len, s.card.is_some(), s.place.is_some());
+    }
+    found
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.

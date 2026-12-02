@@ -673,6 +673,127 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether the first filling of a staging buffer that the pass over textures
+/// picked by index made for one upload ([`once`]) is begun by two worker
+/// threads of ours as soon as the upload is recorded, instead of waiting for
+/// the submitting thread (`VICTORY_FILL_AHEAD=1`; default OFF).
+///
+/// Ported from `SandBar-developer/VIctory-SandBar` commit `b9777cbf` (Lyrnc):
+/// pure CPU/host staging overlap that requires no Win11 GPU upload heaps.
+fn fill_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// Staging buffers waiting for [`fill_ahead`]'s threads.
+static FILLS: (Mutex<std::collections::VecDeque<Arc<Staging>>>, std::sync::Condvar) =
+    (Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new());
+
+/// At most this many wait for [`fill_ahead`]'s threads; past it, the
+/// submission fills them, as before.
+const FILLS_MOST: usize = 512;
+
+/// [`fill_ahead`]'s worker thread count.
+const FILL_THREADS: usize = 2;
+
+/// Since the last frame-rate line ([`fill_ahead`]):
+/// `[0]` sent, `[1]` filled by workers, `[2]` already filled / empty,
+/// `[3]` queue full, `[4]` bytes read by workers, `[5]` worker microseconds.
+static FILLED_AHEAD: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`fill_ahead_on`]: `staging`, made for one upload of a texture picked by
+/// index and not uploaded yet, is handed to a background fill worker.
+fn fill_ahead(staging: &Arc<Staging>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !fill_ahead_on()
+        || !fill_ahead_takes(
+            staging.once.load(Relaxed),
+            staging.uploaded.load(Relaxed),
+            staging.on_demand,
+        )
+    {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for n in 0..FILL_THREADS {
+            if let Err(e) = std::thread::Builder::new().name(format!("victory-texture-fills-{n}")).spawn(fill_worker) {
+                tracing::warn!(error = %e, "no thread for texture fills ahead");
+            }
+        }
+    });
+    let mut waiting = FILLS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if waiting.len() >= FILLS_MOST {
+        drop(waiting);
+        FILLED_AHEAD[3].fetch_add(1, Relaxed);
+        return;
+    }
+    waiting.push_back(staging.clone());
+    drop(waiting);
+    FILLED_AHEAD[0].fetch_add(1, Relaxed);
+    FILLS.1.notify_one();
+}
+
+/// Whether [`fill_ahead`] takes a staging buffer: made for one upload of a
+/// texture picked by index ([`once`]), not uploaded yet, not of levels on demand.
+fn fill_ahead_takes(once: bool, uploaded: bool, on_demand: bool) -> bool {
+    once && !uploaded && !on_demand
+}
+
+#[cfg(test)]
+mod fill_ahead_tests {
+    use super::fill_ahead_takes;
+
+    #[test]
+    fn only_a_fresh_one_upload_staging_buffer_is_filled_ahead() {
+        assert!(fill_ahead_takes(true, false, false));
+        for bits in 0..8u32 {
+            let [once, uploaded, on_demand] = [0, 1, 2].map(|i| bits >> i & 1 != 0);
+            let fresh = once && !uploaded && !on_demand;
+            assert_eq!(fill_ahead_takes(once, uploaded, on_demand), fresh, "{bits:03b}");
+        }
+    }
+}
+
+/// A worker thread for [`fill_ahead`].
+fn fill_worker() {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        let staging = {
+            let mut waiting = FILLS.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(staging) = waiting.pop_front() {
+                    break staging;
+                }
+                waiting = FILLS.1.wait(waiting).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let started = std::time::Instant::now();
+        let read = staging.refresh_now();
+        if read > 0 {
+            FILLED_AHEAD[1].fetch_add(1, Relaxed);
+            FILLED_AHEAD[4].fetch_add(read as u64, Relaxed);
+            FILLED_AHEAD[5].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        } else {
+            FILLED_AHEAD[2].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// [`FILLED_AHEAD`]'s periodic line, per frame (silent when nothing was sent).
+pub(crate) fn fill_ahead_line(frames: f64) {
+    let [sent, filled, found, full, bytes, us] =
+        [0, 1, 2, 3, 4, 5].map(|i| FILLED_AHEAD[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if sent + full <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "texture fills ahead per frame (VICTORY_FILL_AHEAD=1): {sent:.1} sent, {filled:.1} filled off-submit ({:.2} MB, {:.2} ms), {found:.1} already done, {full:.1} queue-full (cap {FILLS_MOST})",
+        bytes / (1024.0 * 1024.0),
+        us / 1000.0,
+    );
+}
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
 /// lanes of folded multiplications over 64 bytes at a time. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
@@ -794,6 +915,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             _ => mapped_bytes(staging.memory, staging.read),
         };
         staging.expected.store(there, Relaxed);
+    }
+    if picking.is_some() {
+        fill_ahead(&staging);
     }
     // At submission time, `staging.refresh()` runs first (in parallel via
     // `Batch::refresh_front` or `Batch::refresh_textures`), and only then does

@@ -314,6 +314,73 @@ fn windows() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
 }
 
+/// Whether indirect executions whose arguments or count lie in title memory
+/// the card reads in place (`VICTORY_PORT_CONSTANTS=1` / `VICTORY_PORT_ALL_HEAPS`
+/// / `VICTORY_PORT_REGIONS` / `VICTORY_PORT_SMALL_MB`) are clamped alone, right
+/// before they run (`VICTORY_PORT_CONSTANTS_ORDER=1`, default OFF; ported from
+/// `cool_fox` commits `2652705a` & `76c4a286`).
+///
+/// A batch or a window clamps records ahead, in the pass recorded where it was
+/// opened, before commands between it and the execution that reads the record.
+/// When arguments live in in-place title memory, culling passes writing them
+/// between the two would be read before they run (causing palms/trees pop-in).
+fn in_place_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER").is_some_and(|v| v == "1"))
+}
+
+/// Since the last line: indirect executions with arguments in place, those
+/// clamped alone for it, and the 1 MiB ranges they came from.
+static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// An indirect execution of `kind` with its arguments at `arguments` in place.
+fn in_place_indirect(arguments: u64, kind: u32) {
+    IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
+    IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
+    let slot = match kind {
+        2 => 1,
+        10 => 2,
+        _ => 0,
+    };
+    let mut ranges = IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.entry(arguments >> 20).or_default()[slot] += 1;
+}
+
+/// With the frame line: indirect executions with arguments in place per frame
+/// over `frames`, and the busiest 1 MiB ranges they came from.
+pub(crate) fn in_place_indirect_line(frames: f64) {
+    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
+    if all == 0 {
+        return;
+    }
+    let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut by: Vec<(u64, [u64; 3])> = ranges.into_iter().collect();
+    by.sort_by_key(|(_, n)| std::cmp::Reverse(n.iter().sum::<u64>()));
+    let top: Vec<String> = by
+        .iter()
+        .take(6)
+        .map(|(mb, n)| {
+            format!(
+                "{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh",
+                mb << 20,
+                n[0] as f64 / frames,
+                n[1] as f64 / frames,
+                n[2] as f64 / frames
+            )
+        })
+        .collect();
+    tracing::info!(
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER={}); from {} ranges of 1 MiB, the busiest: {}",
+        all as f64 / frames,
+        alone as f64 / frames,
+        u8::from(in_place_order()),
+        by.len(),
+        top.join("; ")
+    );
+}
+
 /// Byte offset of the matching `DrawArguments` sub-slot inside a 64-byte
 /// `EMU_MESH_KIND` record (`+16` for 192 verts / 64 prims, `+32` for 384 verts
 /// / 128 prims, `+48` for `w_emu_verts`, default 768 / 256 prims).
@@ -6066,11 +6133,24 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // Renderer port 1 (`cool_fox` 2652705a / 76c4a286): arguments (or
+        // their count) in title memory read in place ([`in_place_order`]):
+        // clamped alone, right before their execution, after a wait for every
+        // earlier shader write.
+        let in_place = args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place());
+        if in_place {
+            in_place_indirect(arguments, kind);
+        }
+        let alone = in_place && in_place_order();
+        if alone {
+            self.batch = None;
+            self.window = None;
+        }
         // One record without a count: clamped in a batch (`batches`).
         // Emulated mesh draws too ([`mesh_batches`]): a clamp of their own was
         // a dispatch between two full waits, and ended the CS->GFX ring's
         // batch before it was full.
-        let in_batch = batches() > 0 && max == 1 && count.is_none();
+        let in_batch = !alone && batches() > 0 && max == 1 && count.is_none();
         let stores_early = p.stages.iter().any(|stage| stage.translated().stores)
             || p.mesh_emu.as_ref().is_some_and(|e| e.cs_stage.translated().stores);
         if crate::indirect::batch::mesh_packed_on()
@@ -6318,6 +6398,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|e| e.cs_stage.translated().stores);
         let windowed = windows()
+            && !alone
             && kind != DISPATCH
             && max == 1
             && count.is_none()

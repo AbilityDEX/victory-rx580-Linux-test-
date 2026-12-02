@@ -2004,6 +2004,14 @@ pub(crate) fn port_guard_line(frames: f64) {
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
     );
+    let [named, done, ns] =
+        [0, 1, 2].map(|i| LATER_DONE[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if named > 0.0 {
+        tracing::info!(
+            "written blocks guarded beside the askings (VICTORY_GUARD_LATER=1) per frame: {named:.1} runs named, {done:.1} blocks made read-only by the thread beside ({:.2} ms VirtualProtect offloaded)",
+            ns / 1e6,
+        );
+    }
 }
 
 /// The blocks known to be view memory (renderer port #6): guarded by us
@@ -3308,12 +3316,23 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    // Made read-only here, or by the thread beside ([`guard_later`]): then
+    // the block stays as it is, written, and is told so again at the next
+    // asking that finds it read-only, which notes it clean.
+    let later = guard_later();
+    let protect = |g: &Guards, from: usize, to: usize| {
+        if later {
+            protect_later(from, to);
+        } else {
+            protect_claimed(g, from, to);
+        }
+    };
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
-            protect_claimed(&g, from, to);
+            protect(&g, from, to);
             run = None;
         }
         // Told as written by this, and read by the caller after.
@@ -3322,9 +3341,16 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         }
         if g.protected.contains(block) {
             if let Some((from, to)) = run.take() {
-                protect_claimed(&g, from, to);
+                protect(&g, from, to);
             }
             if g.clean.contains(block) {
+                continue;
+            }
+            // Another view of its page is open (the one the title wrote
+            // through): made read-only by the thread beside too, and the
+            // block noted clean by the asking after that.
+            if later && !covered(&g, block) {
+                protect_later(block, block + 1);
                 continue;
             }
             // (No other claim is held here.)
@@ -3335,16 +3361,132 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            protect_claimed(&g, from, to);
+            protect(&g, from, to);
         }
     }
     if let Some((from, to)) = run {
-        protect_claimed(&g, from, to);
+        protect(&g, from, to);
     }
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     written
+}
+
+/// With renderer port #6: whether the blocks an asking finds written are made
+/// read-only by a thread beside it (`VICTORY_GUARD_LATER=1`, default OFF;
+/// ported from `cool_fox` PR #208), not by the asking itself.
+fn guard_later() -> bool {
+    #[cfg(test)]
+    if LATER_IN_TEST.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_LATER").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_later`], for what this thread asks.
+    pub(crate) static LATER_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The runs of blocks named to the thread beside ([`guard_later`]).
+static LATER: (Mutex<Vec<(usize, usize)>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// Since the last line: runs named to the thread beside, blocks made read-only,
+/// and nanoseconds of `VirtualProtect` offloaded from the submitting/asking threads.
+static LATER_DONE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Names blocks `[from, to)`, found written and open by an asking, to the
+/// thread that makes them read-only ([`guard_later`]).
+fn protect_later(from: usize, to: usize) {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let made = std::thread::Builder::new().name("victory-guard".into()).spawn(|| {
+            loop {
+                let mut runs = {
+                    let mut named = LATER.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while named.is_empty() {
+                        named = LATER.1.wait(named).unwrap_or_else(|e| e.into_inner());
+                    }
+                    std::mem::take(&mut *named)
+                };
+                // Each block once, runs that touch as one.
+                runs.sort_unstable();
+                let mut joined: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+                for (from, to) in runs {
+                    match joined.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => joined.push((from, to)),
+                    }
+                }
+                for (from, to) in joined {
+                    // Shared, and let go every 4 blocks so writers/askings aren't starved.
+                    let mut at = from;
+                    while at < to {
+                        let next = (at + 4).min(to);
+                        let started = std::time::Instant::now();
+                        let g = guards_shared();
+                        let done = protect_named(&g, at, next);
+                        drop(g);
+                        LATER_DONE[1].fetch_add(done as u64, std::sync::atomic::Ordering::Relaxed);
+                        LATER_DONE[2].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        at = next;
+                    }
+                }
+            }
+        });
+        if let Err(e) = made {
+            tracing::warn!(error = %e, "no thread to guard written blocks beside the askings (VICTORY_GUARD_LATER=1)");
+        }
+    });
+    LATER_DONE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LATER.0.lock().unwrap_or_else(|e| e.into_inner()).push((from, to));
+    LATER.1.notify_one();
+}
+
+/// The thread beside ([`guard_later`]): makes read-only (and not clean) those of
+/// blocks `[from, to)` that are still view memory, open, not left alone or resting,
+/// and unclaimed now.
+fn protect_named(g: &Guards, from: usize, to: usize) -> usize {
+    let rest = rest();
+    let mut claims = Claims::none();
+    let mut start = None;
+    let mut done = 0;
+    for block in from..to {
+        if g.protected.contains(block) {
+            if let Some(s) = start.take() {
+                protect_here_as(g, s, block, false);
+                cover(g, s, block, Some(&mut claims));
+            }
+            if !g.clean.contains(block) && VIEWS.any(block, block + 1) && claims.try_one(block) && g.protected.contains(block) {
+                cover(g, block, block + 1, Some(&mut claims));
+                done += 1;
+            }
+            continue;
+        }
+        let due = VIEWS.any(block, block + 1)
+            && !g.protected.contains(block)
+            && !g.absent.contains(block)
+            && !g.foreign.contains(&block)
+            && !g.left_alone(block)
+            && !g.rests(block, rest)
+            && claims.try_one(block)
+            && !g.protected.contains(block);
+        if due {
+            start.get_or_insert(block);
+            done += 1;
+        } else if let Some(s) = start.take() {
+            protect_here_as(g, s, block, false);
+            cover(g, s, block, Some(&mut claims));
+        }
+    }
+    if let Some(s) = start {
+        protect_here_as(g, s, to, false);
+        cover(g, s, to, Some(&mut claims));
+    }
+    done
 }
 
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
@@ -3476,6 +3618,15 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
     all
 }
 
+/// Whether [`cover`] of `block` would change no protection: every other view
+/// of its pages is read-only by our hand already.
+fn covered(g: &Guards, block: usize) -> bool {
+    elsewhere(block * BLOCK, BLOCK)
+        .into_iter()
+        .filter(|(page, _)| g.protected.contains(page / BLOCK))
+        .all(|(_, others)| others.into_iter().all(|other| g.protected.contains(other / BLOCK)))
+}
+
 /// Makes `block` read-only: another view of a page a copy is about to take
 /// through its own, so that a write through this one faults too. It is not
 /// noted clean: the copies of title memory at this view have not taken the
@@ -3528,6 +3679,13 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
+    protect_here_as(g, from, to, true);
+}
+
+/// [`protect_here`]; `clean`: the blocks are noted clean too (the caller
+/// copies them after this; else they are told as written once more, at the
+/// next asking: [`guard_later`]).
+fn protect_here_as(g: &Guards, from: usize, to: usize, clean: bool) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -3559,7 +3717,9 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     };
     let note = |g: &Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
-        g.clean.insert_all(from..to);
+        if clean {
+            g.clean.insert_all(from..to);
+        }
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
