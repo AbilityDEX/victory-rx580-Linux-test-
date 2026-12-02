@@ -318,3 +318,26 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
   - **Credits**: `GabrieelDuart` (`GabeGTA6`), `Lanza17` (`VIctory-GTX1060-ES`), `ChapolinColoradoGTA`, testers `Kevin` (GTX 1080 Ti), `shun` (GTX 1070 Ti), `Ahmed` (GTX 1060).
   - **Verification**: Added `emulated_wave64_mesh_lane_id_uses_wave_independent_fast_path_and_culls_oob_prims` (`PSV0 WaveSize=(0, u32::MAX)`, `dxil.dll=OK` for CS + VS, AMD `WaveSize=(64, 64)` unchanged); `wave64_tests` **33/33 passed** (validated with `10.0.26100.0\x64\dxil.dll`); `shader_cache::tests` **3/3 passed**.
   - Release `victory.exe`: `13,629,952` bytes, SHA256 `045741E519DD8A5B0575AAC891B7737E444EED8279A7B8574A7297BE409674B9`.
+
+
+### Task 30 — Cut `shadow.rs` Root-View Windows RAM (~1.48 GB, Census Item `[2]`)
+- **Audit & Root Cause (from RX 580 census `victory_simo_233633` + `shadow.rs` / `host.rs`)**:
+  - **Where the 1.48 GB sits**: By default (`VICTORY_CARD_WINDOWS_MB=0`, `VICTORY_WINDOWS_BAR_MB=0`), every non-in-place loose window in `LOOSE` is allocated via `host.shared_buffer(len)` (`D3D12_HEAP_TYPE_CUSTOM`, `WRITE_BACK`, **`D3D12_MEMORY_POOL_L0` — committed system RAM**, counted in both `proc_priv` and DXGI `vram_shared`, accounting for nearly half of the 3,001 MB `sh=` on RX 580). Average size ~0.83 MB (`1,478 MB / 1,787` windows; only 45 `>= 4 MiB` = 182 MB) comes from the `512 KiB` default grid (`VICTORY_WINDOW_KB=512`) for sized asks plus `VICTORY_WINDOW_TAILS=1` (`TAIL_STEP = 256 KiB` up to 4 MiB cell end, giving `256 KiB..3.75 MiB` tails where only offset-0 hits 4 MiB).
+  - **Why idle windows stay alive**: `shadow::let_go_idle()` runs per submission (`host.rs:707`), **but**:
+    1. `host::ram_idle_ms()` returns **`300,000 ms` (5 minutes)** whenever `VICTORY_KEEP_FREED` is ON (default) and free physical RAM `>= 12 GiB` (e.g. 32 GB RX 580 test PC), and `10,000 ms` on 16 GB PCs until free RAM drops `< 4 GiB`.
+    2. `VICTORY_WINDOW_IDLE_MS` did not exist.
+    3. `VICTORY_WINDOW_BUDGET_MB` is completely ignored in `RamBand::Calm`, and only filters windows that already passed the 5-minute `idle_ms`.
+    4. Sized `shadow::find()` (`any == false`) never reused existing covering windows (e.g., 256 KiB..4 MiB tails already covering `[addr, end)`), and longer tails left older unheld sub-windows alive in `LOOSE`.
+- **Changes (`crates/victory-gpu/src/shadow.rs`, `crates/victory-gpu/src/ram_census.rs`; zero shader or cache changes)**:
+  1. **Extended RAM Census `[2]`**: Deduplicates aliased `LOOSE` entries by `Arc::as_ptr` and reports `[2]win=..MB(n=..,4m=..MB/..,idle5s=..MB/..,idle30s=..MB/..,elig=..MB/..,upload=..MB,default=..MB,ret=..MB/..,cap_ev=..MB,reuse=..MB)` (showing idle histogram, currently-evictable eligible bytes vs descriptor-pinned bytes, L0 upload vs VRAM default heap split, and live retire/cap/reuse savings).
+  2. **`VICTORY_WINDOW_IDLE_MS=<ms>` (default OFF / `0`)**: Caps `idle_ms` in `let_go_idle()` even in Calm RAM (overriding 5-minute `KEPT_MS`), preserving all safety guards (`Arc::strong_count == key_count`, `references(&s.buffer) == 1`, `IDLE_FRAMES = 4`, `host::retire`).
+  3. **`VICTORY_WINDOW_CAP_MB=<MB>` (default OFF / `0`)**: Hard LRU byte cap on total unique `LOOSE` bytes active in **all** RAM bands (including Calm); retires oldest unheld windows (`>= IDLE_FRAMES` frames old, held by no in-flight list and no descriptor slot) until total unique window bytes `<= cap`.
+  4. **`VICTORY_WINDOW_REUSE=1` (default OFF / `0`)**:
+     - When sized `find()` misses its exact grid key `named` and an existing window in `LOOSE` covers the entire `named` range (`covering_window`), aliases `named -> existing.clone()` (zero new D3D12 allocation, preserving descriptor-slot lookup identity).
+     - Widens `find_any` and `tails` covering scans up to 64 preceding entries across 4 MiB cell boundaries.
+     - Immediately removes and retires strictly-contained older unheld sub-windows (`reap_contained_unheld`) after releasing the `LOOSE` write lock when a superset window is inserted.
+     - Updated `let_go_idle()` to check `Arc::strong_count(s) == key_counts[&id]` and remove all keys of a victim `id` together so multi-key aliased windows still retire cleanly.
+- **Credits**: Wyrchik (13-item RAM audit).
+- **Verification**:
+  - `cargo test -j 5 -p victory-gpu --lib -- shadow:: ram_census::tests`: **43/43 passed** (1 ignored bench, 0 new warnings), including 3 new tests (`window_switch_parsers_default_off_and_cap_victims_lru`, `window_overlap_helpers_cover_and_contain_accurately`, `reap_contained_unheld_retires_unheld_and_preserves_pinned_subwindows`).
+  - Release `victory.exe`: `13,668,352` bytes, SHA256 `BB4CD0F245C1F773AE846712C640D018EBD5A547494A62C59AC7335339FAACD4`.

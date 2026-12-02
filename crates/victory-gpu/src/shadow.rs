@@ -3919,6 +3919,51 @@ fn window_budget() -> Option<u64> {
     })
 }
 
+fn parse_window_idle_ms(v: Option<&str>) -> Option<u64> {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).filter(|&ms| ms > 0)
+}
+
+/// Optional explicit idle timeout for loose title-memory windows, in ms
+/// (`VICTORY_WINDOW_IDLE_MS=<ms>`; default OFF / `0`). Caps `ram_idle_ms()`
+/// even in Calm RAM (overriding the 5-minute `KEPT_MS` default) while keeping
+/// the in-flight list (`Arc::strong_count`), descriptor-slot (`references`),
+/// and 4-frame (`IDLE_FRAMES`) safety guards.
+fn window_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_window_idle_ms(std::env::var("VICTORY_WINDOW_IDLE_MS").ok().as_deref()))
+}
+
+fn parse_window_cap_bytes(v: Option<&str>) -> Option<u64> {
+    v.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1 << 20))
+}
+
+/// Optional hard LRU byte cap on live loose title-memory windows, in MiB
+/// (`VICTORY_WINDOW_CAP_MB=<MB>`; default OFF / `0`). Unlike `VICTORY_WINDOW_BUDGET_MB`,
+/// applies in ALL RAM bands (including Calm) and retires oldest unheld windows
+/// (at least `IDLE_FRAMES` frames idle, held by no list in flight and no descriptor
+/// slot) until total live unique window bytes fit under the cap.
+fn window_cap_bytes() -> Option<u64> {
+    static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| parse_window_cap_bytes(std::env::var("VICTORY_WINDOW_CAP_MB").ok().as_deref()))
+}
+
+/// Whether overlapping loose title-memory windows reuse/alias existing covering
+/// windows and immediately retire unheld strictly-contained sub-windows
+/// (`VICTORY_WINDOW_REUSE=1`; default OFF).
+fn window_reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// `[count, bytes]` of loose windows evicted specifically by `VICTORY_WINDOW_CAP_MB`.
+static WINDOW_CAP_EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `[count, bytes]` of duplicate loose window allocations avoided or superseded
+/// sub-windows retired by `VICTORY_WINDOW_REUSE=1`.
+static WINDOW_REUSE_SAVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Oldest eligible copies to remove until their unique bytes fit `keep`.
 /// Entries are `(last-used moment, bytes, unique copy identity)`, already
 /// sorted oldest first; one copy standing under several keys counts once.
@@ -3943,6 +3988,25 @@ fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
     out
 }
 
+/// Oldest evictable unique copies (`(last-used moment, bytes, id)`, sorted oldest
+/// first) to retire so `total_unique_bytes` drops to `<= cap`.
+fn window_cap_victims(
+    total_unique_bytes: u64,
+    evictable_oldest_first: &[(u64, u64, usize)],
+    cap: u64,
+) -> Vec<usize> {
+    let mut left = total_unique_bytes;
+    let mut out = Vec::new();
+    for (i, &(_, bytes, _)) in evictable_oldest_first.iter().enumerate() {
+        if left <= cap {
+            break;
+        }
+        left = left.saturating_sub(bytes);
+        out.push(i);
+    }
+    out
+}
+
 /// Kept between sweeps so one sample near a watermark does not toggle the
 /// policy on the next submission.
 static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
@@ -3958,14 +4022,19 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// - only the copy holds its host buffer: no descriptor slot views it (a
 ///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
 ///   it through a slot made earlier;
-/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames (or it is
+///   evicted LRU under `VICTORY_WINDOW_CAP_MB` after at least `IDLE_FRAMES`).
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
+    let cap = window_cap_bytes();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    if let Some(over) = window_idle_ms() {
+        idle_ms = idle_ms.min(over);
+    }
     let mut keep = u64::MAX;
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
@@ -3984,36 +4053,103 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
-    let gone: Vec<Arc<Shadow>> = {
+    let (gone, cap_ev_count, cap_ev_bytes): (Vec<Arc<Shadow>>, u64, u64) = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             return;
         }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
-            })
-            .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
-        let victims = if keep == u64::MAX {
-            (0..eligible.len()).collect()
+        // One copy can stand under several keys (e.g. `VICTORY_WINDOW_REUSE=1`).
+        // Only `LOOSE` holds it iff `Arc::strong_count == key_count`.
+        let mut key_counts: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::with_capacity(map.len());
+        let mut keys_by_id: std::collections::HashMap<usize, Vec<(u64, u64)>> =
+            std::collections::HashMap::new();
+        for (&key, s) in map.iter() {
+            let id = Arc::as_ptr(s) as usize;
+            *key_counts.entry(id).or_insert(0) += 1;
+            keys_by_id.entry(id).or_default().push(key);
+        }
+        let mut seen = std::collections::HashSet::with_capacity(key_counts.len());
+        let mut total_unique_bytes = 0u64;
+        // (used, len, id)
+        let mut idle_eligible: Vec<(u64, u64, usize)> = Vec::new();
+        let mut cap_candidates: Vec<(u64, u64, usize)> = Vec::new();
+        for s in map.values() {
+            let id = Arc::as_ptr(s) as usize;
+            if !seen.insert(id) {
+                continue;
+            }
+            total_unique_bytes = total_unique_bytes.saturating_add(s.len);
+            if Arc::strong_count(s) != key_counts[&id] || crate::host::references(&s.buffer) != 1 {
+                continue;
+            }
+            let used = s.used.load(Ordering::Relaxed);
+            if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+                idle_eligible.push((used, s.len, id));
+            } else if cap.is_some() && crate::host::long_ago(used, 0, IDLE_FRAMES) {
+                cap_candidates.push((used, s.len, id));
+            }
+        }
+        idle_eligible.sort_unstable_by_key(|&(used, _, _)| used);
+        let idle_victims = if keep == u64::MAX {
+            (0..idle_eligible.len()).collect()
         } else {
-            let entries: Vec<(u64, u64, usize)> = eligible
-                .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
-                .collect();
-            window_victims(&entries, keep)
+            window_victims(&idle_eligible, keep)
         };
-        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+        let mut victim_ids: Vec<usize> = Vec::with_capacity(idle_victims.len());
+        let mut idle_evicted_bytes = 0u64;
+        let mut idle_victim_set = std::collections::HashSet::with_capacity(idle_victims.len());
+        for i in idle_victims {
+            let (_, len, id) = idle_eligible[i];
+            idle_evicted_bytes = idle_evicted_bytes.saturating_add(len);
+            idle_victim_set.insert(id);
+            victim_ids.push(id);
+        }
+        let mut cap_ev_count = 0u64;
+        let mut cap_ev_bytes = 0u64;
+        if let Some(cap_bytes) = cap {
+            let remaining = total_unique_bytes.saturating_sub(idle_evicted_bytes);
+            if remaining > cap_bytes {
+                // Include any idle-eligible entries spared by `VICTORY_WINDOW_BUDGET_MB`
+                // plus non-idle entries that are at least `IDLE_FRAMES` old.
+                for &(used, len, id) in &idle_eligible {
+                    if !idle_victim_set.contains(&id) {
+                        cap_candidates.push((used, len, id));
+                    }
+                }
+                cap_candidates.sort_unstable_by_key(|&(used, _, _)| used);
+                for i in window_cap_victims(remaining, &cap_candidates, cap_bytes) {
+                    let (_, len, id) = cap_candidates[i];
+                    victim_ids.push(id);
+                    cap_ev_count += 1;
+                    cap_ev_bytes = cap_ev_bytes.saturating_add(len);
+                }
+            }
+        }
+        let mut gone = Vec::with_capacity(victim_ids.len());
+        for id in victim_ids {
+            if let Some(keys) = keys_by_id.remove(&id) {
+                let mut kept_one = None;
+                for key in keys {
+                    if let Some(shadow) = map.remove(&key)
+                        && kept_one.is_none()
+                    {
+                        kept_one = Some(shadow);
+                    }
+                }
+                if let Some(shadow) = kept_one {
+                    gone.push(shadow);
+                }
+            }
+        }
+        (gone, cap_ev_count, cap_ev_bytes)
     };
+    if cap_ev_count > 0 {
+        WINDOW_CAP_EVICTED[0].fetch_add(cap_ev_count, Ordering::Relaxed);
+        WINDOW_CAP_EVICTED[1].fetch_add(cap_ev_bytes, Ordering::Relaxed);
+    }
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -7309,12 +7445,93 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// Of `windows` (start, bytes), the longest existing window that completely
+/// covers `[target_start, target_start + target_len)`.
+fn covering_window(
+    windows: impl Iterator<Item = (u64, u64)>,
+    target_start: u64,
+    target_len: u64,
+) -> Option<(u64, u64)> {
+    let target_end = target_start.checked_add(target_len)?;
+    windows
+        .filter(|&(start, len)| {
+            start <= target_start && start.saturating_add(len) >= target_end
+        })
+        .max_by_key(|&(start, len)| (len, std::cmp::Reverse(start)))
+}
+
+/// Keys `(start, len)` in `windows` that lie strictly inside
+/// `[outer_start, outer_start + outer_len)`.
+fn contained_windows(
+    windows: impl Iterator<Item = (u64, u64)>,
+    outer_start: u64,
+    outer_len: u64,
+) -> Vec<(u64, u64)> {
+    let outer_end = outer_start.saturating_add(outer_len);
+    windows
+        .filter(|&(s, l)| {
+            s >= outer_start && s.saturating_add(l) <= outer_end && (s, l) != (outer_start, outer_len)
+        })
+        .collect()
+}
+
+/// Under `VICTORY_WINDOW_REUSE=1`: removes any strictly-contained older
+/// windows inside `[start, start + len)` that are held by no list in flight
+/// and no descriptor slot, returning each unique `Arc<Shadow>` to retire
+/// after releasing the `LOOSE` lock.
+fn reap_contained_unheld(
+    map: &mut BTreeMap<(u64, u64), Arc<Shadow>>,
+    start: u64,
+    len: u64,
+    new_id: usize,
+) -> Vec<Arc<Shadow>> {
+    let end = start.saturating_add(len);
+    let sub_keys = contained_windows(map.range((start, 0)..(end, 0)).map(|(k, _)| *k), start, len);
+    if sub_keys.is_empty() {
+        return Vec::new();
+    }
+    let mut sub_by_id: std::collections::HashMap<usize, Vec<(u64, u64)>> =
+        std::collections::HashMap::new();
+    for key in sub_keys {
+        if let Some(s) = map.get(&key) {
+            let id = Arc::as_ptr(s) as usize;
+            if id != new_id {
+                sub_by_id.entry(id).or_default().push(key);
+            }
+        }
+    }
+    let mut retired = Vec::new();
+    for (_id, keys) in sub_by_id {
+        let Some(first) = keys.first().and_then(|k| map.get(k)) else {
+            continue;
+        };
+        // Only retire if every `LOOSE` key for `id` is inside `[start, end)`
+        // and nothing outside `LOOSE` (in-flight list or descriptor slot) holds it.
+        if Arc::strong_count(first) != keys.len() || crate::host::references(&first.buffer) != 1 {
+            continue;
+        }
+        let mut kept_one = None;
+        for key in keys {
+            if let Some(s) = map.remove(&key)
+                && kept_one.is_none()
+            {
+                kept_one = Some(s);
+            }
+        }
+        if let Some(s) = kept_one {
+            retired.push(s);
+        }
+    }
+    retired
+}
+
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let reuse = window_reuse_on();
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -7340,82 +7557,163 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true, false).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    // One buffer in the card's memory, filled by the CPU through the bus.
-    if let Some((buffer, data)) = window_mapped_for(len) {
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-        shadow.window = true;
-        shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
-    }
-    let (buffer, data) = host()?.shared_buffer(len)?;
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
-        Some(on_card) => {
-            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
-            let card = Card {
-                staging: buffer,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                sent: Mutex::default(),
-                masks: Mutex::default(),
-                touched: Default::default(),
-                me: Default::default(),
-                size: len,
-            };
-            (on_card, Some(card))
+    let (result, superseded) = {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let (start, len) = if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            if let Some(hit) = longest_tail(there, address, end) {
+                hit
+            } else {
+                let tail = tail_of(address, end);
+                if reuse {
+                    let wide = map
+                        .range(..=(tail.0, u64::MAX))
+                        .rev()
+                        .take(64)
+                        .map(|(key, _)| *key);
+                    if let Some(cover) = covering_window(wide, tail.0, tail.1) {
+                        WINDOW_REUSE_SAVED[0].fetch_add(1, Ordering::Relaxed);
+                        WINDOW_REUSE_SAVED[1].fetch_add(tail.1, Ordering::Relaxed);
+                        cover
+                    } else {
+                        tail
+                    }
+                } else {
+                    tail
+                }
+            }
+        } else if any && fine() && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (or,
+            // under `VICTORY_WINDOW_REUSE=1`, up to 64 preceding windows across
+            // cell boundaries).
+            if reuse {
+                let there = map
+                    .range(..=(address, u64::MAX))
+                    .rev()
+                    .take(64)
+                    .map(|(key, _)| *key);
+                holder(there, address, end).unwrap_or(named)
+            } else {
+                let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+                holder(there, address, end).unwrap_or(named)
+            }
+        } else {
+            named
+        };
+        if let Some(shadow) = map.get(&(start, len)) {
+            note(shadow);
+            return Some(shadow.clone());
         }
-        None => (buffer, None),
+        // Under `VICTORY_WINDOW_REUSE=1`: if a sized `find()` misses its exact
+        // grid key `named` but an existing window already covers the entire
+        // `named` range, alias `named` -> that existing `Arc<Shadow>` so future
+        // descriptor-slot refreshes still resolve the exact same buffer without
+        // allocating a duplicate host copy.
+        if reuse && !unsized_ask && !any {
+            let wide = map
+                .range(..=(named.0, u64::MAX))
+                .rev()
+                .take(64)
+                .map(|(key, _)| *key);
+            if let Some(cover_key) = covering_window(wide, named.0, named.1)
+                && let Some(existing) = map.get(&cover_key).cloned()
+            {
+                note(&existing);
+                map.insert(named, existing.clone());
+                WINDOW_REUSE_SAVED[0].fetch_add(1, Ordering::Relaxed);
+                WINDOW_REUSE_SAVED[1].fetch_add(named.1, Ordering::Relaxed);
+                return Some(existing);
+            }
+        }
+        // In place, if asked for and the window's memory can be opened: the
+        // window is the title's own memory, with nothing to copy.
+        if let Some(placed) = crate::port::place_for(start, len, true, false)
+            .or_else(|| crate::inplace::place_for(start, len, true))
+        {
+            let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            let superseded = if reuse {
+                reap_contained_unheld(&mut map, start, len, Arc::as_ptr(&shadow) as usize)
+            } else {
+                Vec::new()
+            };
+            (shadow, superseded)
+        } else if let Some((buffer, data)) = window_mapped_for(len) {
+            // One buffer in the card's memory, filled by the CPU through the bus.
+            crate::host::name(&buffer, || {
+                format!("title memory {start:#x}+{len:#x} mapped on the card")
+            });
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+            shadow.window = true;
+            shadow.mapped = true;
+            let shadow = Arc::new(shadow);
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            let superseded = if reuse {
+                reap_contained_unheld(&mut map, start, len, Arc::as_ptr(&shadow) as usize)
+            } else {
+                Vec::new()
+            };
+            (shadow, superseded)
+        } else {
+            let (buffer, data) = host()?.shared_buffer(len)?;
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+            // With room for windows on the card (`window_card_most`): shaders get a
+            // buffer there, and the one just made is the CPU's side.
+            let (buffer, card) = match window_card_for(len) {
+                Some(on_card) => {
+                    crate::host::name(&on_card, || {
+                        format!("title memory {start:#x}+{len:#x} on the card")
+                    });
+                    let card = Card {
+                        staging: buffer,
+                        before: Mutex::default(),
+                        dirty: Mutex::default(),
+                        sent: Mutex::default(),
+                        masks: Mutex::default(),
+                        touched: Default::default(),
+                        me: Default::default(),
+                        size: len,
+                    };
+                    (on_card, Some(card))
+                }
+                None => (buffer, None),
+            };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::debug!(
+                start = format_args!("{start:#x}"),
+                len,
+                "loose memory copied to the host"
+            );
+            let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+            shadow.window = true;
+            shadow.card = card;
+            let shadow = Arc::new(shadow);
+            if shadow.card.is_some() {
+                note_carded(&shadow);
+            }
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            let superseded = if reuse {
+                reap_contained_unheld(&mut map, start, len, Arc::as_ptr(&shadow) as usize)
+            } else {
+                Vec::new()
+            };
+            (shadow, superseded)
+        }
     };
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    tracing::debug!(
-        start = format_args!("{start:#x}"),
-        len,
-        "loose memory copied to the host"
-    );
-    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
-    shadow.window = true;
-    shadow.card = card;
-    let shadow = Arc::new(shadow);
-    if shadow.card.is_some() {
-        note_carded(&shadow);
+    for old in superseded {
+        WINDOW_REUSE_SAVED[0].fetch_add(1, Ordering::Relaxed);
+        WINDOW_REUSE_SAVED[1].fetch_add(old.len, Ordering::Relaxed);
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(old.len, Ordering::Relaxed);
+        crate::host::retire(old);
     }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
+    Some(result)
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
@@ -7639,6 +7937,18 @@ pub(crate) struct ShadowRamStats {
     pub(crate) loose_bytes: u64,
     pub(crate) loose_4m_count: usize,
     pub(crate) loose_4m_bytes: u64,
+    pub(crate) loose_idle5s_count: usize,
+    pub(crate) loose_idle5s_bytes: u64,
+    pub(crate) loose_idle30s_count: usize,
+    pub(crate) loose_idle30s_bytes: u64,
+    pub(crate) loose_elig_count: usize,
+    pub(crate) loose_elig_bytes: u64,
+    pub(crate) loose_upload_bytes: u64,
+    pub(crate) loose_default_bytes: u64,
+    pub(crate) loose_retired_count: u64,
+    pub(crate) loose_retired_bytes: u64,
+    pub(crate) loose_cap_evicted_bytes: u64,
+    pub(crate) loose_reuse_saved_bytes: u64,
     pub(crate) exact_count: usize,
     pub(crate) exact_bytes: u64,
     pub(crate) exact_cap_evicted_bytes: u64,
@@ -7647,21 +7957,60 @@ pub(crate) struct ShadowRamStats {
 }
 
 pub(crate) fn ram_census_stats() -> ShadowRamStats {
-    let (loose_count, loose_bytes, loose_4m_count, loose_4m_bytes) = if let Ok(loose) = LOOSE.try_read() {
-        let mut lb = 0u64;
-        let mut c4 = 0usize;
-        let mut b4 = 0u64;
-        for &(_, len) in loose.keys() {
-            lb += len;
+    let mut loose_count = 0usize;
+    let mut loose_bytes = 0u64;
+    let mut loose_4m_count = 0usize;
+    let mut loose_4m_bytes = 0u64;
+    let mut loose_idle5s_count = 0usize;
+    let mut loose_idle5s_bytes = 0u64;
+    let mut loose_idle30s_count = 0usize;
+    let mut loose_idle30s_bytes = 0u64;
+    let mut loose_elig_count = 0usize;
+    let mut loose_elig_bytes = 0u64;
+    let mut loose_upload_bytes = 0u64;
+    let mut loose_default_bytes = 0u64;
+    if let Ok(loose) = LOOSE.try_read() {
+        let mut key_counts: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::with_capacity(loose.len());
+        for s in loose.values() {
+            *key_counts.entry(Arc::as_ptr(s) as usize).or_insert(0) += 1;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(key_counts.len());
+        for s in loose.values() {
+            let id = Arc::as_ptr(s) as usize;
+            if !seen.insert(id) {
+                continue;
+            }
+            let len = s.len;
+            loose_count += 1;
+            loose_bytes += len;
             if len >= WINDOW {
-                c4 += 1;
-                b4 += len;
+                loose_4m_count += 1;
+                loose_4m_bytes += len;
+            }
+            let used = s.used.load(Ordering::Relaxed);
+            if used != 0 && crate::host::long_ago(used, 5_000, 0) {
+                loose_idle5s_count += 1;
+                loose_idle5s_bytes += len;
+                if crate::host::long_ago(used, 30_000, 0) {
+                    loose_idle30s_count += 1;
+                    loose_idle30s_bytes += len;
+                }
+            }
+            if Arc::strong_count(s) == key_counts[&id] && crate::host::references(&s.buffer) == 1 {
+                loose_elig_count += 1;
+                loose_elig_bytes += len;
+            }
+            if s.place.is_none() && !s.mapped {
+                loose_upload_bytes += len;
+            }
+            if let Some(card) = &s.card {
+                loose_default_bytes += card.size;
+            } else if s.mapped {
+                loose_default_bytes += len;
             }
         }
-        (loose.len(), lb, c4, b4)
-    } else {
-        (0, 0, 0, 0)
-    };
+    }
     let (exact_count, exact_bytes) = if let Ok(guard) = EXACT.try_lock() {
         let map = &guard.1;
         (map.len(), map.keys().map(|&(_, len)| len.next_multiple_of(256)).sum())
@@ -7678,6 +8027,18 @@ pub(crate) fn ram_census_stats() -> ShadowRamStats {
         loose_bytes,
         loose_4m_count,
         loose_4m_bytes,
+        loose_idle5s_count,
+        loose_idle5s_bytes,
+        loose_idle30s_count,
+        loose_idle30s_bytes,
+        loose_elig_count,
+        loose_elig_bytes,
+        loose_upload_bytes,
+        loose_default_bytes,
+        loose_retired_count: LET_GO[0].load(Ordering::Relaxed),
+        loose_retired_bytes: LET_GO[1].load(Ordering::Relaxed),
+        loose_cap_evicted_bytes: WINDOW_CAP_EVICTED[1].load(Ordering::Relaxed),
+        loose_reuse_saved_bytes: WINDOW_REUSE_SAVED[1].load(Ordering::Relaxed),
         exact_count,
         exact_bytes,
         exact_cap_evicted_bytes: EXACT_CAP_EVICTED[1].load(Ordering::Relaxed),
@@ -7968,5 +8329,86 @@ mod span_mru_tests {
         assert!(map.contains_key(&(0x1_0000_0000, 1 << 20)), "pinned entry must stay");
         assert!(map.contains_key(&(0x1_0000_0000 + 7 * (1 << 20), 1 << 20)), "newest entry must stay");
         assert!(!map.contains_key(&(0x1_0000_0000 + (1 << 20), 1 << 20)), "oldest unreferenced entry evicted");
+    }
+
+    #[test]
+    fn window_switch_parsers_default_off_and_cap_victims_lru() {
+        use super::{parse_window_cap_bytes, parse_window_idle_ms, window_cap_victims};
+        assert_eq!(parse_window_idle_ms(None), None);
+        assert_eq!(parse_window_idle_ms(Some("0")), None);
+        assert_eq!(parse_window_idle_ms(Some("abc")), None);
+        assert_eq!(parse_window_idle_ms(Some(" 3000 ")), Some(3000));
+
+        assert_eq!(parse_window_cap_bytes(None), None);
+        assert_eq!(parse_window_cap_bytes(Some("0")), None);
+        assert_eq!(parse_window_cap_bytes(Some("512")), Some(512 << 20));
+
+        // Total unique bytes = 10 MiB (4 MiB pinned + 3 evictable of 2 MiB each).
+        // Cap = 7 MiB -> must evict oldest 2 evictable copies (10 -> 8 -> 6 <= 7).
+        let evictable = [(10, 2 << 20, 1), (20, 2 << 20, 2), (30, 2 << 20, 3)];
+        assert_eq!(window_cap_victims(10 << 20, &evictable, 7 << 20), vec![0, 1]);
+        // Already under cap -> evict nothing.
+        assert!(window_cap_victims(6 << 20, &evictable, 7 << 20).is_empty());
+        // Cap below pinned floor -> evicts all evictable and stops cleanly.
+        assert_eq!(window_cap_victims(10 << 20, &evictable, 2 << 20), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn window_overlap_helpers_cover_and_contain_accurately() {
+        use super::{contained_windows, covering_window};
+        let wins = [
+            (0x0010_0000u64, 0x0030_0000u64), // [1M, 4M) (3 MiB tail)
+            (0x0020_0000u64, 0x0008_0000u64), // [2M, 2.5M) (512 KiB sub-window)
+            (0x0028_0000u64, 0x0008_0000u64), // [2.5M, 3M) (512 KiB sub-window)
+            (0x0038_0000u64, 0x0010_0000u64), // [3.5M, 4.5M) (crosses 4M boundary)
+        ];
+        // A 512 KiB range [2M, 2.5M) is covered by the 3 MiB tail [1M, 4M) (longest wins).
+        assert_eq!(
+            covering_window(wins.iter().copied(), 0x0020_0000, 0x0008_0000),
+            Some((0x0010_0000, 0x0030_0000))
+        );
+        // Partial overlap [3.75M, 4.25M) is covered ONLY by [3.5M, 4.5M), not [1M, 4M).
+        assert_eq!(
+            covering_window(wins.iter().copied(), 0x003C_0000, 0x0008_0000),
+            Some((0x0038_0000, 0x0010_0000))
+        );
+        // Uncovered range [0.5M, 1.5M) returns None.
+        assert_eq!(
+            covering_window(wins.iter().copied(), 0x0008_0000, 0x0010_0000),
+            None
+        );
+        // Contained inside [1M, 4M): both 512 KiB sub-windows, excluding self and [3.5M, 4.5M).
+        assert_eq!(
+            contained_windows(wins.iter().copied(), 0x0010_0000, 0x0030_0000),
+            vec![(0x0020_0000, 0x0008_0000), (0x0028_0000, 0x0008_0000)]
+        );
+    }
+
+    #[test]
+    fn reap_contained_unheld_retires_unheld_and_preserves_pinned_subwindows() {
+        use super::{Arc, Shadow, host, reap_contained_unheld};
+        let Some(h) = host() else { return };
+        let make = |start: u64, len: u64| {
+            let (buf, data) = h.shared_buffer(len).expect("shared buffer");
+            let gpu = unsafe { buf.GetGPUVirtualAddress() };
+            Arc::new(Shadow::new(buf, data, gpu, start, len))
+        };
+        let outer = make(0x2_0000_0000, 2 << 20);
+        let sub_free = make(0x2_0008_0000, 512 << 10);
+        let sub_pinned = make(0x2_0010_0000, 512 << 10);
+        let _pin = sub_pinned.clone();
+        let mut map: BTreeMap<(u64, u64), Arc<Shadow>> = BTreeMap::new();
+        map.insert((0x2_0000_0000, 2 << 20), outer.clone());
+        // Insert sub_free under two keys both inside outer to verify multi-key alias cleanup.
+        map.insert((0x2_0008_0000, 512 << 10), sub_free.clone());
+        map.insert((0x2_0008_0000, 256 << 10), sub_free);
+        map.insert((0x2_0010_0000, 512 << 10), sub_pinned);
+
+        let retired = reap_contained_unheld(&mut map, 0x2_0000_0000, 2 << 20, Arc::as_ptr(&outer) as usize);
+        assert_eq!(retired.len(), 1, "exactly one unheld unique sub-window retired");
+        assert!(!map.contains_key(&(0x2_0008_0000, 512 << 10)));
+        assert!(!map.contains_key(&(0x2_0008_0000, 256 << 10)));
+        assert!(map.contains_key(&(0x2_0010_0000, 512 << 10)), "pinned sub-window must stay");
+        assert!(map.contains_key(&(0x2_0000_0000, 2 << 20)), "outer window must stay");
     }
 }
