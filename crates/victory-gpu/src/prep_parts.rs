@@ -64,9 +64,18 @@ pub(crate) enum Part {
     TblCbv = 30,
     TblMakeAt = 31,
     TblCopyFlush = 32,
+
+    // Blocking waits incurred by recording (`victory-list-*`) threads.
+    RecWaitPso = 33,
+    RecWaitShadow = 34,
+    RecWaitTex = 35,
+    RecWaitWatch = 36,
+    RecWaitDesc = 37,
+    RecWaitPool = 38,
+    RecWaitAlloc = 39,
 }
 
-const COUNT: usize = 33;
+const COUNT: usize = 40;
 
 /// Per-frame `State::tables()` activity counts when `VICTORY_PREP_PARTS=1`:
 /// `[fresh_hits, fresh_misses, slots_total, listed_hits, listed_misses]`.
@@ -135,6 +144,38 @@ thread_local! {
     /// Never reset by `flush_local()`, so mid-chunk `list::close()` flushes
     /// can never cause `RecState` to double-count nested draws.
     static SUB_MONOTONIC: Cell<u64> = const { Cell::new(0) };
+    /// True while this thread is executing a `thin::Recording::run()` chunk.
+    static IN_REC: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII guard marking the current thread as inside a thin-list recording chunk
+/// so contended-lock / condvar waits are attributed to `rec waits per frame`.
+pub(crate) struct RecGuard(bool);
+
+#[inline(always)]
+pub(crate) fn enter_rec() -> RecGuard {
+    let prev = IN_REC.with(|c| c.replace(true));
+    RecGuard(prev)
+}
+
+impl Drop for RecGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        IN_REC.with(|c| c.set(self.0));
+    }
+}
+
+/// Measures a blocking wait or contended lock acquisition ONLY when
+/// `VICTORY_PREP_PARTS=1` AND the current thread is inside recording (`IN_REC`).
+#[inline(always)]
+pub(crate) fn rec_wait<T>(part: Part, f: impl FnOnce() -> T) -> T {
+    if !on() || !IN_REC.with(Cell::get) {
+        return f();
+    }
+    let since = qpc();
+    let out = f();
+    add_ticks(part, qpc().saturating_sub(since));
+    out
 }
 
 /// Whether `VICTORY_PREP_PARTS=1` is enabled (env var, default off).
@@ -381,6 +422,19 @@ pub(crate) fn line(frames: f64) {
         "tables parts per frame (VICTORY_PREP_PARTS=1): \
          total {sub_tables:.1} (direct {tbl_direct:.1}, hash {tbl_hash:.1}, alloc {tbl_alloc:.1}, listedHit {tbl_lhit:.1}, listedMiss {tbl_lmiss:.1}, cbv {tbl_cbv:.1}, makeAt {tbl_makeat:.1}, copyFlush {tbl_flush:.1}, other {tbl_other:.1}) | \
          fresh {c_fhit:.0}h/{c_fmiss:.0}m ({c_slots:.0} slots/f), listed {c_lhit:.0}h/{c_lmiss:.0}m"
+    );
+    let rw_pso = ms(Part::RecWaitPso);
+    let rw_shadow = ms(Part::RecWaitShadow);
+    let rw_tex = ms(Part::RecWaitTex);
+    let rw_watch = ms(Part::RecWaitWatch);
+    let rw_desc = ms(Part::RecWaitDesc);
+    let rw_pool = ms(Part::RecWaitPool);
+    let rw_alloc = ms(Part::RecWaitAlloc);
+    let rw_known = st_close_wait + rw_pso + rw_shadow + rw_tex + rw_watch + rw_desc + rw_pool + rw_alloc;
+    let rw_other = (rec_wait - rw_known).max(0.0);
+    tracing::info!(
+        "rec waits per frame (VICTORY_PREP_PARTS=1): \
+         total {rec_wait:.1} ms | aside {st_close_wait:.1}, pso {rw_pso:.1}, shadowLock {rw_shadow:.1}, texLock {rw_tex:.1}, watchLock {rw_watch:.1}, descLock {rw_desc:.1}, poolLock {rw_pool:.1}, allocWait {rw_alloc:.1}, sched/other {rw_other:.1}"
     );
 }
 

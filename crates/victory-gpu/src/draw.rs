@@ -987,16 +987,35 @@ pub(crate) fn take_frame() -> Vec<String> {
     std::mem::take(&mut *FRAME.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// The draws dropped since [`take_dropped`].
+/// The genuine (non-skip) draws dropped since [`take_dropped`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn dropped_now() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
 
-/// Draws, mesh dispatches and dispatches recorded but not run on the host
-/// (no host pipeline) since the last call.
+/// Genuine draws, mesh dispatches and dispatches recorded but not run on the
+/// host (excluding intentional `skip.txt` and RT-builder-off skips) since the
+/// last call.
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
+}
+
+/// Draws/dispatches/indirects intentionally skipped by `skip.txt` /
+/// `VICTORY_SKIP_PIPELINES` since the last call.
+pub(crate) fn take_skipped_by_list() -> u64 {
+    SKIPPED_BY_LIST.swap(0, Ordering::Relaxed)
+}
+
+/// Current counter of draws/dispatches/indirects intentionally skipped by the
+/// skip list since [`take_skipped_by_list`].
+#[allow(dead_code)]
+pub(crate) fn skipped_by_list_now() -> u64 {
+    SKIPPED_BY_LIST.load(Ordering::Relaxed)
+}
+
+/// RT structure-builder dispatches skipped because the builder is off.
+pub(crate) fn take_skipped_builder() -> u64 {
+    SKIPPED_BUILDER.swap(0, Ordering::Relaxed)
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -1398,6 +1417,8 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_BY_LIST: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_BUILDER: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -4142,7 +4163,7 @@ impl State {
         let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecDispatch);
         self.clear_window(list);
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            SKIPPED_BY_LIST.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             if skip_clear::on() {
@@ -4152,7 +4173,7 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            SKIPPED_BUILDER.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4166,6 +4187,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_real_drop(self.pipeline as This, "dispatch no pipeline");
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4179,6 +4201,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_real_drop(self.pipeline as This, "dispatch bind failed");
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4694,6 +4717,10 @@ impl State {
         if crate::draw_map::skip_draw() {
             return;
         }
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            SKIPPED_BY_LIST.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
@@ -4701,6 +4728,7 @@ impl State {
         {
             if !self.dispatch_emulated_mesh(list, p, emu, x) {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::pipeline::note_real_drop(self.pipeline as This, "mesh_emu dropped");
                 #[cfg(feature = "diagnostics")]
                 dropped(self.pipeline);
             }
@@ -4747,6 +4775,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_real_drop(self.pipeline as This, "mesh dropped");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5493,6 +5522,10 @@ impl State {
         if crate::draw_map::skip_draw() {
             return;
         }
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            SKIPPED_BY_LIST.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -5532,6 +5565,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_real_drop(self.pipeline as This, "draw dropped");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5620,6 +5654,10 @@ impl State {
         if crate::draw_map::skip_draw() {
             return;
         }
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            SKIPPED_BY_LIST.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -5655,6 +5693,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_real_drop(self.pipeline as This, "draw_indexed dropped");
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5823,12 +5862,14 @@ impl State {
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            SKIPPED_BY_LIST.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
-            return false;
+            return true;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            return false;
+            SKIPPED_BUILDER.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -5843,6 +5884,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::pipeline::note_real_drop(self.pipeline as This, "indirect no pipeline");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

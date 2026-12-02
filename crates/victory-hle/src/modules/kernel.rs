@@ -447,11 +447,35 @@ fn title_highest() -> Option<i32> {
     })
 }
 
+/// Caps non-time-critical title thread priorities `0..=2` to `most`
+/// (`VICTORY_TITLE_PRIORITY_MAX=<0..2>`, default 2 = uncapped; ported from
+/// `victory-low-end` `738b5f9c` to prevent 5–15 s freezes on 4c/6c CPUs when
+/// high-priority title spin-workers starve `victory-list-*` and `victory-submit`).
+fn cap_title_priority(asked: i32, most: i32) -> i32 {
+    const HIGHEST: i32 = 2;
+    if (0..=HIGHEST).contains(&asked) {
+        asked.min(most)
+    } else {
+        asked
+    }
+}
+
+fn title_priority_max() -> i32 {
+    static MOST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(2, |v| v.clamp(0, 2))
+    })
+}
+
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = cap_title_priority(priority, title_priority_max());
     let priority = title_highest().map_or(priority, |most| highest_at(priority, most));
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
@@ -773,6 +797,16 @@ mod tests {
     fn only_the_highest_title_threads_are_lowered() {
         let given: Vec<i32> = [-15, -1, 0, 1, 2, 15].into_iter().map(|p| highest_at(p, -1)).collect();
         assert_eq!(given, [-15, -1, 0, 1, -1, 15]);
+    }
+
+    #[test]
+    fn title_priority_max_caps_normal_through_highest_only() {
+        let cap0: Vec<i32> = [-15, -1, 0, 1, 2, 15].into_iter().map(|p| cap_title_priority(p, 0)).collect();
+        assert_eq!(cap0, [-15, -1, 0, 0, 0, 15]);
+        let cap1: Vec<i32> = [-15, -1, 0, 1, 2, 15].into_iter().map(|p| cap_title_priority(p, 1)).collect();
+        assert_eq!(cap1, [-15, -1, 0, 1, 1, 15]);
+        let cap2: Vec<i32> = [-15, -1, 0, 1, 2, 15].into_iter().map(|p| cap_title_priority(p, 2)).collect();
+        assert_eq!(cap2, [-15, -1, 0, 1, 2, 15]);
     }
 
     #[test]

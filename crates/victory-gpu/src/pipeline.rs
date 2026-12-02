@@ -482,6 +482,39 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+/// Genuine non-skip drops accumulated for the once-per-minute release log
+/// (excludes intentional `skip.txt` and RT-builder-off skips).
+#[cfg(windows)]
+static REAL_DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+/// Records a genuine (non-skip) draw/dispatch/indirect drop with its exact
+/// cause (`no pipeline set`, `being made`, `translate failed`, `host refused PSO`,
+/// or `fallback` + shader hashes when a host PSO exists).
+#[cfg(windows)]
+pub(crate) fn note_real_drop(this: This, fallback: &'static str) {
+    let why = if this.is_null() {
+        "no pipeline set".to_owned()
+    } else {
+        let p = pipeline(this);
+        make::missing(&p.host)
+            .unwrap_or_else(|| format!("{fallback}: {}", make::hashes(&p.host)))
+    };
+    let mut map = REAL_DROPS.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = map.get_or_insert_with(HashMap::new);
+    if entries.len() < 256 || entries.contains_key(&why) {
+        *entries.entry(why).or_default() += 1;
+    }
+}
+
+/// Drains accumulated genuine drop reasons, sorted most-frequent first.
+#[cfg(windows)]
+pub(crate) fn take_real_drops() -> Vec<(String, u64)> {
+    let drops = REAL_DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
+    drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    drops
+}
+
 /// The 16-digit shader hashes in `value` (the lines that begin with `#`
 /// left out), separated by anything else, and one frame in how many each
 /// runs in: none (0), or what the last line `%<2..15>` above it says (`%0`:

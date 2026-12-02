@@ -540,7 +540,12 @@ static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> = std::sync::LazyLock::
 });
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    match m.try_lock() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitPool, || {
+            m.lock().unwrap_or_else(|e| e.into_inner())
+        }),
+    }
 }
 
 /// Bytes of the pieces textures hold now.

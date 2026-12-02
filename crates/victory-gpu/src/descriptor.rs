@@ -1504,11 +1504,21 @@ fn words_for(view: View) -> [u32; 2] {
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+    match VIEWS.try_read() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+            VIEWS.read().unwrap_or_else(|e| e.into_inner())
+        }),
+    }
 }
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+    match VIEWS.try_write() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+            VIEWS.write().unwrap_or_else(|e| e.into_inner())
+        }),
+    }
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them

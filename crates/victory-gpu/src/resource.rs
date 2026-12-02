@@ -1496,7 +1496,12 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.mip_levels > 1 {
         crate::texlate::viewed(this as usize, first);
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = match r.host.made.try_lock() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitTex, || {
+            r.host.made.lock().unwrap_or_else(|e| e.into_inner())
+        }),
+    };
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
@@ -1674,7 +1679,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = match r.host.made.try_lock() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitTex, || {
+            r.host.made.lock().unwrap_or_else(|e| e.into_inner())
+        }),
+    };
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -2580,7 +2590,12 @@ pub(crate) fn let_go_idle() {
             continue;
         }
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut made = match r.host.made.try_lock() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitTex, || {
+            r.host.made.lock().unwrap_or_else(|e| e.into_inner())
+        }),
+    };
             let idle = if let Some((host, _)) = made.as_ref() {
                 let in_use = std::sync::Arc::strong_count(host) > 1
                     || crate::host::references(&host.texture) > 1;
@@ -2607,6 +2622,9 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                // Not a candidate again until its next use: avoids re-sorting
+                // and re-locking every already-evicted copy on every 1s sweep.
+                r.host.used.store(0, Relaxed);
                 made.take()
             } else {
                 None

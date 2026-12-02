@@ -251,7 +251,9 @@ impl Recording {
             let pp_start = crate::prep_parts::start();
             let pp_cpu = crate::prep_parts::thread_cpu_start();
             let pp_sub_before = crate::prep_parts::rec_sub_ticks();
+            let _in_rec = crate::prep_parts::enter_rec();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            drop(_in_rec);
             if pp_start != 0 {
                 let pp_now = crate::prep_parts::start();
                 let chunk_ticks = pp_now.saturating_sub(pp_start);

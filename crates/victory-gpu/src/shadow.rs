@@ -6348,7 +6348,12 @@ struct Entry {
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    let map = match BUFFERS.try_write() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitShadow, || {
+            BUFFERS.write().unwrap_or_else(|e| e.into_inner())
+        }),
+    };
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     map
@@ -6530,7 +6535,12 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>, large: b
 }
 
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+    match BUFFERS.try_read() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitShadow, || {
+            BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+        }),
+    }
 }
 
 /// A title buffer exists at `start` (`len` bytes).

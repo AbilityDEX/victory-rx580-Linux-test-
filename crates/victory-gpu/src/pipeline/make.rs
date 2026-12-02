@@ -320,13 +320,12 @@ fn lost(slot: usize) {
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
+/// Why a pipeline has no host pipeline: its shaders that failed translation,
+/// else `"host refused PSO: ..."` or `"being made"`; `None` if it has one.
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some("being made".into()),
+        None => Some(format!("being made: {}", hashes(p))),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -335,9 +334,14 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
+                let all: Vec<String> = p
+                    .shaders
+                    .iter()
+                    .map(|s| format!("{} {}", s.stage, s.hash))
+                    .collect();
+                format!("host refused PSO: {}", all.join(" + "))
             } else {
-                failed.join(" + ")
+                format!("translate failed: {}", failed.join(" + "))
             })
         }
     }
@@ -577,7 +581,9 @@ fn wait(p: &Pending, frame: u64) {
         if rest.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitPso, || {
+            done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0
+        });
     }
     drop(held);
     let waited = started.elapsed().min(left);

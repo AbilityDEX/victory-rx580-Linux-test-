@@ -778,7 +778,7 @@ static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sy
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
     let began = std::time::Instant::now();
-    let got = f();
+    let got = crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitWatch, f);
     WAITS[what][0].fetch_add(1, Relaxed);
     WAITS[what][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     got
@@ -786,7 +786,7 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
 
 #[cfg(not(feature = "diagnostics"))]
 fn waited<T>(_: usize, f: impl FnOnce() -> T) -> T {
-    f()
+    crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitWatch, f)
 }
 
 /// [`WAITS`], taken, for the log: per frame.

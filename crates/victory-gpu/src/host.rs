@@ -1985,7 +1985,9 @@ fn begin_recording(
         return Ok(slot.clone());
     }
     *held = None;
-    let slot = take_allocator(device)?;
+    let slot = crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitAlloc, || {
+        take_allocator(device)
+    })?;
     *held = Some(slot.clone());
     Ok(slot)
 }
@@ -12169,6 +12171,8 @@ impl Meter {
                 COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
             });
             let dropped = crate::draw::take_dropped() as f64 / frames;
+            let skipped_list = crate::draw::take_skipped_by_list() as f64 / frames;
+            let skipped_builder = crate::draw::take_skipped_builder() as f64 / frames;
             let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -12352,7 +12356,8 @@ impl Meter {
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                      GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                     dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                     dropped {dropped:.0} without a host pipeline ({making} being made), \
+                     skipped {skipped_list:.0} by skip list ({skipped_builder:.0} builder off), and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                      {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
@@ -12377,6 +12382,28 @@ impl Meter {
                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
                 );
+                {
+                    static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    static FRAMES_60S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    FRAMES_60S.fetch_add(frames.round().max(1.0) as u64, Ordering::Relaxed);
+                    if TICKS.fetch_add(1, Ordering::Relaxed) % 60 == 59 {
+                        let f60 = FRAMES_60S.swap(0, Ordering::Relaxed).max(1) as f64;
+                        let real_drops = crate::pipeline::take_real_drops();
+                        if !real_drops.is_empty() {
+                            let top: Vec<String> = real_drops
+                                .iter()
+                                .take(12)
+                                .map(|(why, n)| format!("{n} ({:.1}/f) {why}", *n as f64 / f60))
+                                .collect();
+                            tracing::info!(
+                                "real dropped / never-built draws (last 60s, top {} of {}): [{}]",
+                                top.len(),
+                                real_drops.len(),
+                                top.join("; ")
+                            );
+                        }
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

@@ -2034,7 +2034,12 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = match self.next.try_lock() {
+            Ok(g) => g,
+            Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+                self.next.lock().unwrap_or_else(|e| e.into_inner())
+            }),
+        };
         let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
@@ -3034,7 +3039,12 @@ impl HostHeap {
         };
         let mut resources = Vec::new();
         {
-            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = match self.next.try_lock() {
+            Ok(g) => g,
+            Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+                self.next.lock().unwrap_or_else(|e| e.into_inner())
+            }),
+        };
             let end = (at + n).min(self.dynamic) as usize;
             if let Some(slots) = guard.1.get_mut(at as usize..end) {
                 let given = slots.iter().filter(|taken| **taken).count() as u32;
@@ -3088,7 +3098,12 @@ impl HostHeap {
                 .load(std::sync::atomic::Ordering::Relaxed);
         let mut resources = Vec::new();
         {
-            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = match self.next.try_lock() {
+            Ok(g) => g,
+            Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+                self.next.lock().unwrap_or_else(|e| e.into_inner())
+            }),
+        };
             let mut given_total = 0u32;
             for &(first, n) in ranges {
                 let Some(at) = first.checked_sub(self.count) else {
