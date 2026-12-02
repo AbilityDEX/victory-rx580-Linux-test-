@@ -395,8 +395,15 @@ struct Lower<'a> {
     pair: Option<V>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
-    halves: Option<u32>,
+    /// `Some(Some(slot))` uses an LDS counter at `slot`; `Some(None)` is a split
+    /// wave64 1D threadgroup already at the 32 KiB DXIL TGSM limit where host waves
+    /// hold consecutive 32-lane runs of `flattenedThreadIdInGroup`.
+    halves: Option<Option<u32>>,
     wave_base: Option<V>,
+    /// For multi-wave (`group > 64`) wave64-on-wave32 compute shaders with
+    /// single-console-wave widened branches/loops: 1 LDS dword used by `group_any`
+    /// to broadcast the active console wave's branch decision to all host waves.
+    group_sync_slot: Option<u32>,
     /// A partial final group (`USER_DISPATCH_THREADS_X`) whose console waves are two host
     /// waves: the threads past the count stay for the exchange's group barriers, so they
     /// cannot leave at entry; this says which threads the console launched, and memory,
@@ -694,6 +701,64 @@ fn lane_uniform(
                         );
                     }
                     continue;
+                }
+                // a buffer load without per-lane offset or index (`!offen && !idxen`)
+                // loads the same scalar address in every active lane.
+                if let Fields::Buffer {
+                    offen: false,
+                    idxen: false,
+                    lds: false,
+                    tfe: false,
+                    ..
+                } = &inst.fields
+                    && name.starts_with("buffer_load")
+                {
+                    next.extend(
+                        inst.writes
+                            .iter()
+                            .filter(|w| matches!(w.0, Reg::V(_)))
+                            .map(|w| w.1),
+                    );
+                    continue;
+                }
+                // Comparing the 1D thread id against a multiple of 64 (e.g. `v0 < 64`,
+                // `v0 < 128`) produces one identical bit for all 64 lanes of each console wave.
+                if let (Some(tid), Fields::Valu(v)) = (wave_tid, &inst.fields)
+                    && v.dpp.is_none()
+                    && v.sdwa.is_none()
+                    && v.src.len() == 2
+                {
+                    let const_u32 = |op: &Operand| match *op {
+                        Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+                        Operand::Literal(x) => Some(x),
+                        _ => None,
+                    };
+                    let is_tid = |op: &Operand| {
+                        matches!(*op, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(tid))
+                    };
+                    let wave_cmp = match name {
+                        "v_cmp_gt_u32" | "v_cmpx_gt_u32" => {
+                            const_u32(&v.src[0]).is_some_and(|k| k > 0 && k % 64 == 0)
+                                && is_tid(&v.src[1])
+                        }
+                        "v_cmp_lt_u32" | "v_cmpx_lt_u32" => {
+                            const_u32(&v.src[1]).is_some_and(|k| k > 0 && k % 64 == 0)
+                                && is_tid(&v.src[0])
+                        }
+                        "v_cmp_le_u32" | "v_cmpx_le_u32" => {
+                            const_u32(&v.src[1]).is_some_and(|k| (k + 1) % 64 == 0)
+                                && is_tid(&v.src[0])
+                        }
+                        "v_cmp_ge_u32" | "v_cmpx_ge_u32" => {
+                            const_u32(&v.src[0]).is_some_and(|k| (k + 1) % 64 == 0)
+                                && is_tid(&v.src[1])
+                        }
+                        _ => false,
+                    };
+                    if wave_cmp {
+                        next.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                        continue;
+                    }
                 }
                 let ops = match &inst.fields {
                     Fields::Valu(v)
@@ -1117,7 +1182,7 @@ fn meeting_mode() -> u32 {
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
-fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option<Vec<(bool, bool)>> {
+fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool], threads: [u32; 3]) -> Result<Vec<(bool, bool)>, Vec<usize>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -1163,15 +1228,37 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
             }
         }
     }
-    // A region that reads and writes LDS is still taken when it only raises flags
-    // (`lds_flag_region`): a read that misses the other host wave's write changes nothing
-    // the region leaves behind.
+    // A region that reads and writes LDS is still taken when:
+    // - it only raises flags (`lds_flag_region`),
+    // - every LDS read and write in it is at statically disjoint byte ranges
+    //   (`lds_disjoint_region`),
+    // - at most one thread in the threadgroup can ever enter it
+    //   (`lds_single_lane_region`, e.g. `if (tid == 0)`), or
+    // - in a multi-wave group (`group > 64`), all writes are lock-free atomics
+    //   with a CAS (`lds_atomic_cas_region`).
+    // In all four cases, group barriers at the region's entry and exit keep exact
+    // Wave64 LDS ordering without any barrier inside a lane branch.
     let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
+    let mut bad_blocks = Vec::new();
     for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
-        if !(flags_on && lds_flag_region(p, st, &blocks)) {
-            return None;
+        let safe = (flags_on && lds_flag_region(p, st, &blocks))
+            || lds_disjoint_region(p, st, &blocks)
+            || lds_single_lane_region(p, st, &blocks, threads)
+            || lds_atomic_cas_region(p, &blocks, threads);
+        if !safe {
+            for &b in &blocks {
+                if p.blocks[b].insts.iter().any(|i| {
+                    matches!(i.fields, Fields::Ds { .. })
+                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                }) {
+                    bad_blocks.push(b);
+                }
+            }
         }
+    }
+    if !bad_blocks.is_empty() {
+        return Err(bad_blocks);
     }
     let mut meet = vec![(false, false); n];
     for b in 0..n {
@@ -1185,7 +1272,583 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
             }
         }
     }
-    Some(meet)
+    Ok(meet)
+}
+
+/// Whether every LDS read in `blocks` accesses byte ranges statically
+/// disjoint from every LDS write/atomic in `blocks`. When true, no write inside
+/// the region can ever be observed by any read inside the same region, so group
+/// barriers at the region's entry and exit preserve exact Wave64 LDS ordering.
+fn lds_disjoint_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def.insert(v, (b, i));
+            }
+        }
+    }
+    let inline = |op: &Operand| -> Option<u32> {
+        match *op {
+            Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 193..=208) => Some((-(i32::from(c) - 192)) as u32),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    };
+    // Inclusive `[lo, hi]` byte bounds of a VGPR base address. Exact constants
+    // yield `(c, c)`; masked/right-shifted dynamic bases (e.g. `v_and_b32(_, 0x1ffffffc)`)
+    // yield `[0, hi]` so an added non-wrapping offset proves a non-overlapping lower bound.
+    let base_bounds = |v: Option<Value>, at: (usize, usize)| -> Option<(u32, u32)> {
+        let (b, i) = *def.get(&v?)?;
+        let inst = &p.blocks[b].insts[i];
+        let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
+        let same = guard.is_none() || (b == at.0 && guard == st.guards[at.0][at.1]);
+        let Fields::Valu(valu) = &inst.fields else { return None };
+        if !same || valu.dpp.is_some() || valu.sdwa.is_some() {
+            return None;
+        }
+        match inst.name() {
+            "v_mov_b32" => {
+                let c = inline(valu.src.first()?)?;
+                Some((c, c))
+            }
+            "v_and_b32" => {
+                let m = valu.src.iter().find_map(inline)?;
+                Some((0, m))
+            }
+            "v_lshrrev_b32" => {
+                let sh = inline(valu.src.first()?)?;
+                (1..=31).contains(&sh).then_some((0, u32::MAX >> sh))
+            }
+            _ => None,
+        }
+    };
+    let push_range = |dst: &mut Vec<(u32, u32)>, (lo, hi): (u32, u32), off: u32, size: u32| -> bool {
+        if lo == hi {
+            let a = lo.wrapping_add(off);
+            dst.push((a, a.saturating_add(size)));
+            true
+        } else if let (Some(a0), Some(a1)) = (
+            lo.checked_add(off),
+            hi.checked_add(off).and_then(|x| x.checked_add(size)),
+        ) {
+            dst.push((a0, a1));
+            true
+        } else {
+            false
+        }
+    };
+    let mut read_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut write_ranges: Vec<(u32, u32)> = Vec::new();
+    for &b in blocks {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let name = inst.name();
+            let Fields::Ds { addr, offset0, offset1, gds, .. } = &inst.fields else {
+                if name.starts_with("ds_") {
+                    return false;
+                }
+                continue;
+            };
+            if name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            if *gds {
+                return false;
+            }
+            let Some(Operand::Vector { reg, .. }) = *addr else { return false };
+            let Some(bounds) = base_bounds(inst.read(Reg::V(reg)), (b, i)) else { return false };
+            let off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+            let is_read = name.starts_with("ds_read");
+            let dst = if is_read { &mut read_ranges } else { &mut write_ranges };
+            let ok = match name {
+                "ds_read2_b32" | "ds_write2_b32" => {
+                    push_range(dst, bounds, u32::from(*offset0) * 4, 4)
+                        && push_range(dst, bounds, u32::from(*offset1) * 4, 4)
+                }
+                "ds_read2st64_b32" | "ds_write2st64_b32" => {
+                    push_range(dst, bounds, u32::from(*offset0) * 256, 4)
+                        && push_range(dst, bounds, u32::from(*offset1) * 256, 4)
+                }
+                "ds_read2_b64" | "ds_write2_b64" => {
+                    push_range(dst, bounds, u32::from(*offset0) * 8, 8)
+                        && push_range(dst, bounds, u32::from(*offset1) * 8, 8)
+                }
+                "ds_read_u8" | "ds_read_i8" | "ds_write_b8" => push_range(dst, bounds, off, 1),
+                "ds_read_u16" | "ds_read_i16" | "ds_write_b16" => push_range(dst, bounds, off, 2),
+                "ds_read_b64" | "ds_write_b64" => push_range(dst, bounds, off, 8),
+                "ds_read_b96" | "ds_write_b96" => push_range(dst, bounds, off, 12),
+                "ds_read_b128" | "ds_write_b128" => push_range(dst, bounds, off, 16),
+                n if n == "ds_read_b32"
+                    || n == "ds_write_b32"
+                    || n.ends_with("_b32")
+                    || n.ends_with("_u32")
+                    || n.ends_with("_i32")
+                    || n.ends_with("_f32") =>
+                {
+                    push_range(dst, bounds, off, 4)
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    !read_ranges
+        .iter()
+        .any(|&(rl, rh)| write_ranges.iter().any(|&(wl, wh)| rl < wh && wl < rh))
+}
+
+/// Whether `root` (a BDD in `bools`) forces `target` to be true on every
+/// satisfying assignment.
+/// Whether `root` implies `target == expected` (every satisfying assignment of `root`
+/// assigns `target` to `expected`).
+fn bool_implies_atom_val(
+    bools: &crate::structure::Bools,
+    root: crate::structure::Bool,
+    target: Atom,
+    expected: bool,
+) -> bool {
+    fn can_satisfy_other(
+        bools: &crate::structure::Bools,
+        b: crate::structure::Bool,
+        target: Atom,
+        expected: bool,
+        memo: &mut HashMap<crate::structure::Bool, bool>,
+    ) -> bool {
+        if b == crate::structure::Bool::FALSE {
+            return false;
+        }
+        if b == crate::structure::Bool::TRUE {
+            return true;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let Some((atom, lo, hi)) = bools.node(b) else {
+            return true;
+        };
+        let res = if atom == target {
+            if expected {
+                can_satisfy_other(bools, lo, target, expected, memo)
+            } else {
+                can_satisfy_other(bools, hi, target, expected, memo)
+            }
+        } else {
+            can_satisfy_other(bools, lo, target, expected, memo)
+                || can_satisfy_other(bools, hi, target, expected, memo)
+        };
+        memo.insert(b, res);
+        res
+    }
+    let mut memo = HashMap::new();
+    !can_satisfy_other(bools, root, target, expected, &mut memo)
+}
+
+fn bool_implies_atom(
+    bools: &crate::structure::Bools,
+    root: crate::structure::Bool,
+    target: Atom,
+) -> bool {
+    bool_implies_atom_val(bools, root, target, true)
+}
+
+/// Whether at most ONE thread in the entire threadgroup can execute any block
+/// in `blocks` that accesses LDS (e.g. `if (tid == 0)` or `if (global_tid == 0)`).
+/// A single thread always observes its own LDS writes in program order, so
+/// barriers at the region's entry and exit keep exact Wave64 LDS ordering.
+fn lds_single_lane_region(
+    p: &Program,
+    st: &Structured,
+    blocks: &[usize],
+    threads: [u32; 3],
+) -> bool {
+    let entry_v0 = p.inputs.iter().find(|(r, _)| *r == Reg::V(0)).map(|(_, v)| *v);
+    let entry_v1 = p.inputs.iter().find(|(r, _)| *r == Reg::V(1)).map(|(_, v)| *v);
+    let Some(v0) = entry_v0 else {
+        return false;
+    };
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def.insert(v, (b, i));
+            }
+        }
+    }
+    let is_const_op = |op: &Operand| -> Option<u32> {
+        match *op {
+            Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 193..=208) => Some((-(i32::from(c) - 192)) as u32),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    };
+    let is_uniform_op = |op: &Operand| -> bool {
+        matches!(op, Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_))
+    };
+    // Whether VGPR value `val` is a bijection on the 1D thread ID in a `[X, 1, 1]` group:
+    // either `entry_v0` itself, or `uniform_offset + entry_v0` (e.g. `v_lshl_add_u32 v0, s7, 6, v0`).
+    let is_unique_1d_tid = |val: Value| -> bool {
+        if threads[1] != 1 || threads[2] != 1 {
+            return false;
+        }
+        if val == v0 {
+            return true;
+        }
+        let Some(&(b, i)) = def.get(&val) else {
+            return false;
+        };
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(valu) = &inst.fields else {
+            return false;
+        };
+        if valu.dpp.is_some() || valu.sdwa.is_some() {
+            return false;
+        }
+        match inst.name() {
+            "v_lshl_add_u32" => {
+                // `v_lshl_add_u32 dst, src0, shift, src2` -> `(src0 << shift) + src2`
+                valu.src.len() == 3
+                    && is_uniform_op(&valu.src[0])
+                    && is_uniform_op(&valu.src[1])
+                    && matches!(valu.src[2], Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(v0))
+            }
+            "v_add_nc_u32" | "v_add_u32" | "v_sub_nc_u32" | "v_sub_u32"
+            | "v_subrev_nc_u32" | "v_subrev_u32" => {
+                valu.src.len() == 2
+                    && ((is_uniform_op(&valu.src[0])
+                        && matches!(valu.src[1], Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(v0)))
+                        || (is_uniform_op(&valu.src[1])
+                            && matches!(valu.src[0], Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(v0))))
+            }
+            _ => false,
+        }
+    };
+    // Whether VGPR value `val` is `v0 | v1` in a `[X, Y, 1]` group (zero iff `tid_x == 0 && tid_y == 0`).
+    let is_2d_zero_key = |val: Value| -> bool {
+        let Some(v1) = entry_v1 else {
+            return false;
+        };
+        if threads[2] != 1 {
+            return false;
+        }
+        let Some(&(b, i)) = def.get(&val) else {
+            return false;
+        };
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(valu) = &inst.fields else {
+            return false;
+        };
+        if inst.name() != "v_or_b32" || valu.dpp.is_some() || valu.sdwa.is_some() || valu.src.len() != 2 {
+            return false;
+        }
+        let r0 = match valu.src[0] {
+            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+            _ => None,
+        };
+        let r1 = match valu.src[1] {
+            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+            _ => None,
+        };
+        (r0 == Some(v0) && r1 == Some(v1)) || (r0 == Some(v1) && r1 == Some(v0))
+    };
+    let is_single_lane_atom = |atom: Atom| -> bool {
+        let Atom::Lane(cmp_val) = atom else {
+            return false;
+        };
+        let Some(&(b, i)) = def.get(&cmp_val) else {
+            return false;
+        };
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(valu) = &inst.fields else {
+            return false;
+        };
+        if !matches!(inst.name(), "v_cmp_eq_u32" | "v_cmpx_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_i32")
+            || valu.dpp.is_some()
+            || valu.sdwa.is_some()
+            || valu.src.len() != 2
+        {
+            return false;
+        }
+        let check_pair = |c_op: &Operand, v_op: &Operand| -> bool {
+            let Some(k) = is_const_op(c_op) else {
+                return false;
+            };
+            let Operand::Vector { reg, .. } = *v_op else {
+                return false;
+            };
+            let Some(val) = inst.read(Reg::V(reg)) else {
+                return false;
+            };
+            is_unique_1d_tid(val) || (k == 0 && is_2d_zero_key(val))
+        };
+        check_pair(&valu.src[0], &valu.src[1]) || check_pair(&valu.src[1], &valu.src[0])
+    };
+    // Every block in `blocks` that accesses LDS must be reached only when a single-lane atom holds.
+    let mut saw_lds = false;
+    for &b in blocks {
+        let has_lds = p.blocks[b].insts.iter().any(|inst| {
+            let name = inst.name();
+            matches!(inst.fields, Fields::Ds { .. })
+                && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+        });
+        if !has_lds {
+            continue;
+        }
+        saw_lds = true;
+        let reach = st.reach[b];
+        let single = st
+            .bools
+            .support(reach)
+            .into_iter()
+            .any(|atom| is_single_lane_atom(atom) && bool_implies_atom(&st.bools, reach, atom));
+        if !single {
+            return false;
+        }
+    }
+    saw_lds
+}
+
+/// Whether a lane-branch region (`blocks`) in a multi-wave (`group > 64`) compute
+/// shader performs only lock-free atomic LDS writes (at least one `ds_cmpst*` CAS
+/// and zero plain `ds_write*`, with any non-CAS atomic at a constant offset not
+/// read by a constant-address `ds_read*` in the region). Multiple console waves
+/// already execute such regions concurrently without barriers on Xbox.
+fn lds_atomic_cas_region(p: &Program, blocks: &[usize], threads: [u32; 3]) -> bool {
+    if threads.iter().product::<u32>() <= 64 {
+        return false;
+    }
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def.insert(v, (b, i));
+            }
+        }
+    }
+    let inline = |op: &Operand| -> Option<u32> {
+        match *op {
+            Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 193..=208) => Some((-(i32::from(c) - 192)) as u32),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    };
+    let const_base = |v: Option<Value>| -> Option<u32> {
+        let (b, i) = *def.get(&v?)?;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(valu) = &inst.fields else { return None };
+        if inst.name() != "v_mov_b32" || valu.dpp.is_some() || valu.sdwa.is_some() {
+            return None;
+        }
+        inline(valu.src.first()?)
+    };
+    let mut has_cas = false;
+    let mut non_cas_writes: Vec<u32> = Vec::new();
+    let mut const_reads: Vec<u32> = Vec::new();
+    for &b in blocks {
+        for inst in &p.blocks[b].insts {
+            let name = inst.name();
+            let Fields::Ds { addr, offset0, offset1, gds, .. } = &inst.fields else {
+                if name.starts_with("ds_") {
+                    return false;
+                }
+                continue;
+            };
+            if name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            if *gds {
+                return false;
+            }
+            let off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+            if name.starts_with("ds_read") {
+                if let Some(Operand::Vector { reg, .. }) = *addr
+                    && let Some(base) = const_base(inst.read(Reg::V(reg)))
+                {
+                    if name == "ds_read2_b32" {
+                        const_reads.push(base.wrapping_add(u32::from(*offset0) * 4));
+                        const_reads.push(base.wrapping_add(u32::from(*offset1) * 4));
+                    } else {
+                        const_reads.push(base.wrapping_add(off));
+                    }
+                }
+            } else if name.starts_with("ds_write") {
+                return false;
+            } else if name.starts_with("ds_cmpst") {
+                has_cas = true;
+            } else {
+                let Some(Operand::Vector { reg, .. }) = *addr else { return false };
+                let Some(base) = const_base(inst.read(Reg::V(reg))) else { return false };
+                non_cas_writes.push(base.wrapping_add(off));
+            }
+        }
+    }
+    has_cas && !non_cas_writes.iter().any(|w| const_reads.contains(w))
+}
+
+/// If the active `EXEC` mask at the end of IR block `b` in a multi-wave (`group > 64`)
+/// 1D compute shader provably restricts execution to AT MOST ONE 64-lane console wave
+/// (e.g. `v0 < 64`, `v0 >= 64` in a 128-thread group, or `(v0 >> 6) == K`), returns
+/// that `EXEC` boolean. All other console waves are inactive (`EXEC == 0`) there, so
+/// broadcasting the active console wave's branch decision via `group_any` keeps all
+/// host waves in lockstep without divergence or deadlock.
+pub(super) fn single_console_wave_block(
+    p: &Program,
+    st: &Structured,
+    b: usize,
+    threads: [u32; 3],
+) -> Option<Bool> {
+    if threads[1] != 1 || threads[2] != 1 || threads[0] <= 64 {
+        return None;
+    }
+    let entry_v0 = p.inputs.iter().find(|(r, _)| *r == Reg::V(0)).map(|(_, v)| *v)?;
+    let block = &p.blocks[b];
+    let exec_val = block
+        .insts
+        .iter()
+        .rev()
+        .find_map(|i| i.write(Reg::S(EXEC)).or_else(|| i.read(Reg::S(EXEC))))
+        .or_else(|| block.phis.iter().find(|phi| phi.reg == Reg::S(EXEC)).map(|phi| phi.value));
+    let exec_bool = exec_val.and_then(|v| st.masks.get(&v).copied())?;
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (bi, blk) in p.blocks.iter().enumerate() {
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def.insert(v, (bi, ii));
+            }
+        }
+    }
+    let is_const = |op: &Operand| -> Option<u32> {
+        match *op {
+            Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 193..=208) => Some((-(i32::from(c) - 192)) as u32),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    };
+    let is_wave_idx = |v: Value| -> bool {
+        let Some(&(bi, ii)) = def.get(&v) else { return false };
+        let inst = &p.blocks[bi].insts[ii];
+        let Fields::Valu(valu) = &inst.fields else { return false };
+        inst.name() == "v_lshrrev_b32"
+            && valu.dpp.is_none()
+            && valu.sdwa.is_none()
+            && valu.src.len() == 2
+            && is_const(&valu.src[0]) == Some(6)
+            && matches!(valu.src[1], Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(entry_v0))
+    };
+    let is_lt_64_cmp = |cmp_val: Value| -> bool {
+        let Some(&(bi, ii)) = def.get(&cmp_val) else { return false };
+        let inst = &p.blocks[bi].insts[ii];
+        let Fields::Valu(valu) = &inst.fields else { return false };
+        if valu.dpp.is_some() || valu.sdwa.is_some() || valu.src.len() != 2 {
+            return false;
+        }
+        match inst.name() {
+            "v_cmp_gt_u32" | "v_cmpx_gt_u32" => {
+                is_const(&valu.src[0]) == Some(64)
+                    && matches!(valu.src[1], Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(entry_v0))
+            }
+            "v_cmp_lt_u32" | "v_cmpx_lt_u32" => {
+                is_const(&valu.src[1]) == Some(64)
+                    && matches!(valu.src[0], Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(entry_v0))
+            }
+            "v_cmp_le_u32" | "v_cmpx_le_u32" => {
+                is_const(&valu.src[1]) == Some(63)
+                    && matches!(valu.src[0], Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(entry_v0))
+            }
+            "v_cmp_ge_u32" | "v_cmpx_ge_u32" => {
+                is_const(&valu.src[0]) == Some(63)
+                    && matches!(valu.src[1], Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(entry_v0))
+            }
+            _ => false,
+        }
+    };
+    let is_eq_wave_cmp = |cmp_val: Value| -> bool {
+        let Some(&(bi, ii)) = def.get(&cmp_val) else { return false };
+        let inst = &p.blocks[bi].insts[ii];
+        let Fields::Valu(valu) = &inst.fields else { return false };
+        if valu.dpp.is_some() || valu.sdwa.is_some() || valu.src.len() != 2 {
+            return false;
+        }
+        if !matches!(inst.name(), "v_cmp_eq_u32" | "v_cmpx_eq_u32" | "v_cmp_eq_i32" | "v_cmpx_eq_i32") {
+            return false;
+        }
+        let eq_wave = |c_op: &Operand, v_op: &Operand| {
+            is_const(c_op).is_some()
+                && matches!(*v_op, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)).is_some_and(is_wave_idx))
+        };
+        eq_wave(&valu.src[0], &valu.src[1]) || eq_wave(&valu.src[1], &valu.src[0])
+    };
+    let mut phi_args: HashMap<Value, Vec<Value>> = HashMap::new();
+    for blk in &p.blocks {
+        for phi in &blk.phis {
+            phi_args.insert(phi.value, phi.args.clone());
+        }
+    }
+    // Whether `atom` is equivalent to a `v0 < 64` predicate, looking through loop/join
+    // `Atom::Phi` nodes via the IR phi arguments (unsimplified by `given`) so an early-exit
+    // edge inside `v0 < 64` still preserves exact equivalence to `v0 < 64`.
+    fn phi_equiv_lt_64(
+        st: &Structured,
+        phi_args: &HashMap<Value, Vec<Value>>,
+        atom: Atom,
+        is_lt_64: &dyn Fn(Value) -> bool,
+        visiting: &mut HashSet<Value>,
+    ) -> bool {
+        match atom {
+            Atom::Lane(v) => is_lt_64(v),
+            Atom::Phi(id) => {
+                if !visiting.insert(id) {
+                    return true;
+                }
+                let ok = if let Some(args) = phi_args.get(&id) {
+                    let mut any_base = false;
+                    let all_ok = args.iter().all(|arg| {
+                        let Some(&m) = st.masks.get(arg) else { return false };
+                        let Some((a, lo, hi)) = st.bools.node(m) else { return false };
+                        if lo != Bool::FALSE || hi != Bool::TRUE {
+                            return false;
+                        }
+                        if a == Atom::Phi(id) {
+                            true
+                        } else if phi_equiv_lt_64(st, phi_args, a, is_lt_64, visiting) {
+                            any_base = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    all_ok && any_base
+                } else {
+                    false
+                };
+                visiting.remove(&id);
+                ok
+            }
+            _ => false,
+        }
+    }
+    for atom in st.bools.support(exec_bool) {
+        if phi_equiv_lt_64(st, &phi_args, atom, &is_lt_64_cmp, &mut HashSet::new()) {
+            if bool_implies_atom_val(&st.bools, exec_bool, atom, true) {
+                return Some(exec_bool);
+            }
+            if threads[0] <= 128 && bool_implies_atom_val(&st.bools, exec_bool, atom, false) {
+                return Some(exec_bool);
+            }
+        }
+        if let Atom::Lane(cmp_val) = atom
+            && is_eq_wave_cmp(cmp_val)
+            && bool_implies_atom_val(&st.bools, exec_bool, atom, true)
+        {
+            return Some(exec_bool);
+        }
+    }
+    None
 }
 
 /// Whether a lane-branch region (`blocks`, see [`lds_meetings`]) that both reads and writes
@@ -1956,7 +2619,8 @@ impl<'a> Lower<'a> {
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
-        let mut halves: Option<u32> = None;
+        let mut halves: Option<Option<u32>> = None;
+        let mut group_sync_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -2005,16 +2669,19 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
-                            lds_meet = Some((all.clone(), meet));
-                            lds_ok = true;
-                        }
                         if !lds_ok {
-                            // (the blocks whose LDS accesses not every lane runs: with the
-                            // branches around them taken wave-wide they get their barriers)
-                            for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
-                                    need(b);
+                            match lds_meetings(p, x.st, &all, cs.threads) {
+                                Ok(meet) => {
+                                    lds_meet = Some((all.clone(), meet));
+                                    lds_ok = true;
+                                }
+                                Err(bad) => {
+                                    // Only report blocks in unsafe LDS read+write regions so
+                                    // widening does not touch already-safe regions (e.g.
+                                    // single-lane, disjoint, flag, or lock-free CAS).
+                                    for b in bad {
+                                        need(b);
+                                    }
                                 }
                             }
                         }
@@ -2024,8 +2691,20 @@ impl<'a> Lower<'a> {
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
-                                exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                // (local waves never touch exchange LDS, so they need 0 extra dwords).
+                                let extra = if LOCAL_WAVES.get() {
+                                    0
+                                } else {
+                                    2 * group.div_ceil(64)
+                                };
+                                if s.lds_dwords + extra <= 8192 {
+                                    exchange = Some((s.lds_dwords, group <= 32, all));
+                                    s.lds_dwords += extra;
+                                } else {
+                                    wave = 64;
+                                    split_lds = false;
+                                    lds_meet = None;
+                                }
                             }
                         }
                     }
@@ -2059,7 +2738,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, &all, cs.threads).is_err() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -2074,9 +2753,40 @@ impl<'a> Lower<'a> {
                 emulate_wave32_on_64 = true;
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                if s.lds_dwords < 8192 {
+                    // console threads go to host waves in the order the waves take them (`wave_base`)
+                    halves = Some(Some(s.lds_dwords));
+                    s.lds_dwords += 1;
+                } else if cs.threads[1] == 1 && cs.threads[2] == 1 {
+                    // 1D threadgroup already at the 32 KiB DXIL TGSM limit: host waves hold
+                    // consecutive 32-lane runs of `flattenedThreadIdInGroup`, needing 0 extra LDS.
+                    halves = Some(None);
+                } else {
+                    wave = 64;
+                    split_lds = false;
+                    lds_meet = None;
+                    exchange = None;
+                }
+            }
+            if wave == 32 && x.native.wave64 && group > 64 && !LOCAL_WAVES.get() {
+                let needs_group_vote = !x.st.wide.is_empty()
+                    || (exchange.as_ref().is_some_and(|e| !e.1)
+                        && (0..p.blocks.len()).any(|b| {
+                            matches!(x.st.exits[b], LaneExit::Branch { .. })
+                                && single_console_wave_block(p, x.st, b, cs.threads).is_some()
+                        }));
+                if needs_group_vote {
+                    if s.lds_dwords < 8192 {
+                        group_sync_slot = Some(s.lds_dwords);
+                        s.lds_dwords += 1;
+                    } else {
+                        wave = 64;
+                        split_lds = false;
+                        lds_meet = None;
+                        exchange = None;
+                        halves = None;
+                    }
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -2326,6 +3036,7 @@ impl<'a> Lower<'a> {
             halves,
             partial_active: None,
             wave_base: None,
+            group_sync_slot,
             flat: None,
             no_barrier,
             fence_only,
@@ -2859,7 +3570,7 @@ impl<'a> Lower<'a> {
                 .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
         let mut r_lo = self.s.m.extract(c, split, 0);
         let mut r_hi = self.s.m.extract(c, split, 1);
-        if self.exchange.is_some() {
+        if !self.local && self.exchange.as_ref().is_some_and(|e| !e.1) {
             if !self.all_lanes(self.cur_ir) {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
@@ -4965,7 +5676,7 @@ impl<'a> Lower<'a> {
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. Branch-free, in the entry block, which every thread runs.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
+        let slot = self.halves.flatten()?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
@@ -5134,6 +5845,146 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
 
+    /// Reduces a per-host-wave `i1` (`wave_any`, identical across all lanes of a host wave)
+    /// across the entire threadgroup via 1 LDS dword `slot`, returning `i1` true iff any
+    /// host wave voted true. Branch-free; every thread in the group must reach `at`.
+    fn group_any(&mut self, at: usize, slot: u32, wave_any: V) -> V {
+        let i32t = self.s.t.i32;
+        let lds = self.s.lds();
+        let k = self.s.m.i32(slot);
+        let z = self.s.m.i32(0);
+        let ptr = self.s.m.element(at, lds, k);
+        self.s.m.store(at, ptr, z);
+        self.group_sync(at);
+        let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first = self.s.m.cmp(at, pred::EQ, lane, z);
+        let val = self.s.m.cast(at, Cast::ZExt, wave_any, i32t);
+        let vote = self.s.m.select(at, first, val, z);
+        let ptr2 = self.s.m.element(at, lds, k);
+        self.s.m.atomic(at, Rmw::Or, ptr2, vote);
+        self.group_sync(at);
+        let ptr3 = self.s.m.element(at, lds, k);
+        let res = self.s.m.load(at, ptr3);
+        self.group_sync(at);
+        self.s.flags |= flags::WAVE_OPS;
+        self.s.m.cmp(at, pred::NE, res, z)
+    }
+
+    /// Whether VGPR value `x` is guaranteed identical across every lane active at
+    /// `use_inst` (`v_readfirstlane_b32`): either `x` is globally wave-uniform, or `x`
+    /// is computed by a chain of lane-independent instructions whose active-lane
+    /// condition (`reach & guard`) is implied by `use_inst`'s active-lane condition.
+    fn same_guard_uniform(&self, x: Value, use_inst: &Inst) -> bool {
+        let block = &self.x.p.blocks[self.cur_ir];
+        let Some(use_i) = block
+            .insts
+            .iter()
+            .position(|inst| std::ptr::eq(inst, use_inst))
+        else {
+            return false;
+        };
+        let use_reach = self.x.st.reach[self.cur_ir];
+        let use_guard = self.x.st.guards[self.cur_ir][use_i].unwrap_or(Bool::TRUE);
+        self.active_uniform(x, use_reach, use_guard, 0)
+    }
+
+    fn active_uniform(&self, x: Value, use_reach: Bool, use_guard: Bool, depth: u8) -> bool {
+        if self.uniform.contains(&x) {
+            return true;
+        }
+        if depth >= 6 {
+            return false;
+        }
+        let Some(&def_b) = self.def_block.get(&x) else {
+            return false;
+        };
+        let block = &self.x.p.blocks[def_b];
+        let Some((i, inst)) = block
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, inst)| inst.writes.iter().any(|&(_, w)| w == x))
+        else {
+            return false;
+        };
+        let def_reach = self.x.st.reach[def_b];
+        let def_guard = self.x.st.guards[def_b][i].unwrap_or(Bool::TRUE);
+        if self
+            .x
+            .st
+            .bools
+            .meet(&[(use_reach, true), (use_guard, true), (def_reach, false)])
+            || self
+                .x
+                .st
+                .bools
+                .meet(&[(use_reach, true), (use_guard, true), (def_guard, false)])
+        {
+            return false;
+        }
+        let name = inst.name();
+        if let Fields::Buffer {
+            offen: false,
+            idxen: false,
+            lds: false,
+            tfe: false,
+            ..
+        } = &inst.fields
+            && name.starts_with("buffer_load")
+        {
+            return true;
+        }
+        if let Fields::Ds {
+            addr: Some(Operand::Vector { reg, .. }),
+            dst: Some(_),
+            data,
+            gds: false,
+            ..
+        } = &inst.fields
+            && name.starts_with("ds_read")
+            && !name.contains("_d16")
+            && data.is_empty()
+        {
+            return inst
+                .read(Reg::V(*reg))
+                .is_some_and(|a| self.active_uniform(a, use_reach, use_guard, depth + 1));
+        }
+        let Fields::Valu(v) = &inst.fields else {
+            return false;
+        };
+        if v.dpp.is_some()
+            || v.sdwa.is_some()
+            || name.starts_with("v_mbcnt")
+            || name.starts_with("v_cmpx")
+            || name.starts_with("v_movrel")
+            || name.starts_with("v_swaprel")
+            || name.starts_with("v_div_fmas")
+            || name.contains("lane")
+            || name == "v_cndmask_b32"
+            || name == "v_swap_b32"
+            || name.contains("mac_")
+        {
+            return false;
+        }
+        let is_mask = |val: Value| {
+            self.x.st.masks.contains_key(&val) || self.x.st.highs.contains_key(&val)
+        };
+        v.src.iter().all(|op| match *op {
+            Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
+                reg.checked_add(k)
+                    .and_then(|r| inst.read(Reg::V(r)))
+                    .is_some_and(|val| self.active_uniform(val, use_reach, use_guard, depth + 1))
+            }),
+            Operand::Scalar { code, dwords } if code != NULL => (0..dwords).all(|k| {
+                code.checked_add(k)
+                    .and_then(|r| inst.read(Reg::S(r)))
+                    .is_some_and(|val| !is_mask(val) || self.uniform.contains(&val))
+            }),
+            Operand::Const(251..=254) | Operand::Attr { .. } => false,
+            _ => true,
+        })
+    }
+
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
@@ -5173,6 +6024,15 @@ impl<'a> Lower<'a> {
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
         self.s.flags |= flags::WAVE_OPS;
+        if let Some(slot) = self.group_sync_slot {
+            let any_group = self.group_any(c, slot, some);
+            return Ok(if any {
+                any_group
+            } else {
+                let t = self.s.m.bool(true);
+                self.s.m.bin(self.cur, Bin::Xor, any_group, t)
+            });
+        }
         let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
         let (lo, hi) = self.exchange_halves(c, some);
         let c = self.cur;
@@ -5454,7 +6314,7 @@ impl<'a> Lower<'a> {
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if self.halves.is_some() {
+        if self.halves.flatten().is_some() {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
@@ -9984,14 +10844,16 @@ impl<'a> Lower<'a> {
                     self.first_lane(a, guard)
                 };
                 // two host waves that exchange: the console's first lane may be in the other
-                // one, unless every lane holds the same value
-                let alike = match v.src.first() {
-                    Some(&Operand::Vector { reg, .. }) => {
-                        inst.read(Reg::V(reg)).is_some_and(|x| self.uniform.contains(&x))
-                    }
-                    _ => true,
-                };
+                // one, unless every active lane holds the same value (either globally wave-uniform,
+                // or written under an EXEC guard implied by this read's guard).
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                let alike = !halves
+                    || match v.src.first() {
+                        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| {
+                            self.uniform.contains(&x) || self.same_guard_uniform(x, inst)
+                        }),
+                        _ => true,
+                    };
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: `VICTORY_FIRSTLANE_OWN=1` takes the host wave's own
@@ -13945,6 +14807,39 @@ impl<'a> Lower<'a> {
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
                     _ if self.x.st.wide.contains(&b) => {
                         let c = self.wave_wide(b, when).map_err(|w| unsupported(offset, w))?;
+                        (c, taken, not_taken)
+                    }
+                    _ if self.group_sync_slot.is_some()
+                        && self.all_lanes(b)
+                        && self.x.st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
+                        && self
+                            .s
+                            .threads
+                            .and_then(|t| single_console_wave_block(self.x.p, self.x.st, b, t))
+                            .is_some() =>
+                    {
+                        let slot = self.group_sync_slot.unwrap();
+                        let exec_bool = single_console_wave_block(
+                            self.x.p,
+                            self.x.st,
+                            b,
+                            self.s.threads.unwrap(),
+                        )
+                        .unwrap();
+                        let c_blk = self.cur;
+                        let go = self.boolean(when, c_blk).map_err(|w| unsupported(offset, w))?;
+                        let mut active = self
+                            .boolean(exec_bool, c_blk)
+                            .map_err(|w| unsupported(offset, w))?;
+                        if let Some(a) = self.partial_active {
+                            active = self.s.m.bin(c_blk, Bin::And, active, a);
+                        }
+                        let vote = self.s.m.bin(c_blk, Bin::And, active, go);
+                        let i1t = self.s.t.i1;
+                        let wave_any =
+                            self.s.op(c_blk, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[vote]);
+                        self.s.flags |= flags::WAVE_OPS;
+                        let c = self.group_any(c_blk, slot, wave_any);
                         (c, taken, not_taken)
                     }
                     Some((atom, Bool::TRUE, Bool::FALSE)) => {

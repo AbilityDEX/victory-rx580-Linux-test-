@@ -1308,6 +1308,12 @@ fn create() -> windows::core::Result<Host> {
             conservative_raster_tier = conservative_raster_tier(&device),
             "host GPU feature targets"
         );
+        if o1.WaveLaneCountMax == 32 {
+            tracing::info!(
+                cache_tag = "WAVE32_CS_V2",
+                "wave32 compute lowering active for console wave64 CS (WaveLaneCountMax=32)"
+            );
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

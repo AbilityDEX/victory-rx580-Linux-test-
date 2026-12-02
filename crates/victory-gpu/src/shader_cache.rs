@@ -150,8 +150,14 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
+    let host_cfg = victory_shader::emit::host_settings();
+    for value in host_cfg {
         hash.update(&value.to_le_bytes());
+    }
+    // Invalidate pre-fix wave32 compute translations on WaveLaneCountMax=32 hosts
+    // (NVIDIA) without touching AMD (`host_cfg[0] == 64`) cache keys or versions.
+    if host_cfg[0] == 32 {
+        hash.update(b"WAVE32_CS_V2");
     }
     *hash.finalize().as_bytes()
 }

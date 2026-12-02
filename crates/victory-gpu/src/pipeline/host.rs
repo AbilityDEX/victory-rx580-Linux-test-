@@ -1049,6 +1049,21 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host pipeline");
+            if victory_shader::emit::host_settings()[0] == 32 {
+                use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static CS_OK: AtomicU64 = AtomicU64::new(0);
+                let cs_ok = CS_OK.fetch_add(1, Relaxed) + 1;
+                if matches!(cs_ok, 1 | 5 | 10 | 25 | 50 | 100) || cs_ok % 100 == 0 {
+                    let (lowered_wave32, still_wave64) =
+                        victory_shader::emit::wave32_compute_stats();
+                    tracing::info!(
+                        compute_pipelines_ok = cs_ok,
+                        lowered_wave32,
+                        still_wave64,
+                        "wave32 compute lowering summary"
+                    );
+                }
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,

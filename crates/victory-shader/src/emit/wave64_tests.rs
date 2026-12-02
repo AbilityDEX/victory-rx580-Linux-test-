@@ -1381,3 +1381,103 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
     }
     eprintln!("all 14 flag dispatches passed on a 32-lane hardware adapter");
 }
+
+#[test]
+fn single_lane_and_disjoint_masked_lds_lower_to_wave32_and_leave_wave64_untouched() {
+    let lower_wave = |native: &NativeProgram, host_wave: u32| -> Option<u32> {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        let out = lower::lower(&lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lower::TEST_HOST_WAVE.set(was);
+        out.wave_size
+    };
+
+    // 1. Single-lane (`v0 == 0`) read-modify-write of LDS dword 0 inside a 64-thread wave64 CS.
+    let single_lane = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+        0xBF88_0007, // s_cbranch_execz DONE
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xBEFE_0402, // DONE: s_mov_b64 exec, s[2:3]
+    ];
+    let mut native = native_of(&single_lane, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    assert_eq!(lower_wave(&native, 32), Some(32));
+    // On AMD (`host_max_wave == 64`), wave64 stays untouched at 64.
+    assert_eq!(lower_wave(&native, 64), Some(64));
+
+    // 2. Masked dynamic LDS read at `offset:16` (`(v0 & 0x1ffffffc) + 16 >= 16`)
+    //    paired with constant LDS write at `offset:4` (`[4, 8)`) in one lane branch.
+    let disjoint_masked = [
+        0x7D8A_0080, // v_cmp_ne_u32 vcc, 0, v0
+        0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+        0xBF88_0009, // s_cbranch_execz DONE
+        0x3604_00FF,
+        0x1FFF_FFFC, // v_and_b32 v2, lit(0x1ffffffc), v0
+        0xD8D8_0010,
+        0x0200_0002, // ds_read_b32 v2, v2 offset:16
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xD834_0004,
+        0x0000_0203, // ds_write_b32 v3, v2 offset:4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_0402, // DONE: s_mov_b64 exec, s[2:3]
+    ];
+    let mut native2 = native_of(&disjoint_masked, true, 64);
+    if let StageIo::Cs(cs) = &mut native2.io {
+        cs.rsrc2 |= 2 << 15;
+    }
+    assert_eq!(lower_wave(&native2, 32), Some(32));
+    assert_eq!(lower_wave(&native2, 64), Some(64));
+}
+
+#[test]
+fn dead_wqm_live_mask_skip_is_elided_by_deep_without_skips() {
+    // Entry saves EXEC into s[40:41], enters an outer `s_cbranch_execz`, then
+    // checks `s_and_saveexec_b64 s[20:21], s[40:41]; s_cbranch_execz` around
+    // a scalar change (`s_mov_b32 s0, 7`) read after the join.
+    let words: [u32; 12] = [
+        0xBEA8_047E, // 0: s_mov_b64 s[40:41], exec
+        0xBEFE_0A7E, // 1: s_wqm_b64 exec, exec
+        0x7D88_0080, // 2: v_cmp_gt_u32 vcc, 0, v0
+        0xBE80_246A, // 3: s_and_saveexec_b64 s[0:1], vcc
+        0xBF88_0006, // 4: s_cbranch_execz EXIT (word 11 = 4 + 1 + 6)
+        0xBE94_2428, // 5: s_and_saveexec_b64 s[20:21], s[40:41]
+        0xBF88_0001, // 6: s_cbranch_execz JOIN (word 8 = 6 + 1 + 1)
+        0xBE80_0387, // 7: s_mov_b32 s0, 7
+        0xBEFE_0414, // 8: JOIN: s_mov_b64 exec, s[20:21]
+        0x7E02_0200, // 9: v_mov_b32 v1, s0
+        0xBEFE_0400, // 10: s_mov_b64 exec, s[0:1]
+        0xBF81_0000, // 11: EXIT: s_endpgm
+    ];
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&bytes, true, 4).expect("ir::build");
+    let deep = ir::without_skips(&p, true).expect("deep without_skips elides dead WQM skip");
+    let remaining_execz = deep
+        .blocks
+        .iter()
+        .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .count();
+    assert_eq!(remaining_execz, 0);
+}
