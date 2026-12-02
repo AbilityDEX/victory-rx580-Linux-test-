@@ -352,14 +352,26 @@ fn mesh_multi_ei_on() -> bool {
     crate::live_off!(crate::switch::LiveFlag::MeshMultiEi, "VICTORY_MESH_MULTI_EI")
 }
 
-/// Task 18 live diagnostic counters:
+/// Task 18/19 live diagnostic counters:
 /// - `CBV_DEDUP_STATS`: `[hits, misses, saved_bytes]`
 /// - `MESH_MULTI_EI_STATS`: `[draws, cs_eis, gfx_eis, pso_runs]`
+/// - `TABLE_DEDUP_STATS`: `[hits, misses]`
 static CBV_DEDUP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static MESH_MULTI_EI_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static TABLE_DEDUP_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Emits 1-line/sec diagnostic summaries for `@cbv_dedup=1` and `@mesh_multi_ei=1`
-/// when active.
+/// Whether content-addressed per-list descriptor table deduplication
+/// (`@table_content_dedup=1` / `VICTORY_TABLE_CONTENT_DEDUP=1`) is enabled.
+/// Default OFF.
+fn table_content_dedup_on() -> bool {
+    crate::live_off!(
+        crate::switch::LiveFlag::TableContentDedup,
+        "VICTORY_TABLE_CONTENT_DEDUP"
+    )
+}
+
+/// Emits 1-line/sec diagnostic summaries for `@cbv_dedup=1`,
+/// `@table_content_dedup=1`, and `@mesh_multi_ei=1` when active.
 pub(crate) fn task18_line(frames: f64) {
     if frames <= 0.0 {
         return;
@@ -375,6 +387,17 @@ pub(crate) fn task18_line(frames: f64) {
             total / frames,
             (ch as f64) * 100.0 / total,
             (cb as f64) / (1024.0 * frames),
+        );
+    }
+    let th = TABLE_DEDUP_STATS[0].swap(0, Ordering::Relaxed);
+    let tm = TABLE_DEDUP_STATS[1].swap(0, Ordering::Relaxed);
+    if th + tm > 0 {
+        let total = (th + tm) as f64;
+        tracing::info!(
+            "table_content_dedup per frame (@table_content_dedup=1): {:.0} hits / {:.0} total ({:.1}% hit)",
+            th as f64 / frames,
+            total / frames,
+            (th as f64) * 100.0 / total,
         );
     }
     let md = MESH_MULTI_EI_STATS[0].swap(0, Ordering::Relaxed);
@@ -786,6 +809,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Content-addressed tables made afresh in this list (`@table_content_dedup=1`):
+    /// `(heap_ptr, slot_count, h0, h1, cbv_epoch) -> (last_table_va, FreshTable)`.
+    fresh_tables_content: std::collections::HashMap<(usize, u32, u64, u64, u64), (u64, FreshTable), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -863,6 +889,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n, false);
         }
         self.fresh_tables.clear();
+        self.fresh_tables_content.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -881,6 +908,7 @@ impl State {
         }
         out.extend(self.dynamic.drain(..));
         self.fresh_tables.clear();
+        self.fresh_tables_content.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1679,6 +1707,7 @@ impl State {
             self.host_heaps = [0; 2];
             self.host_heaps_set = false;
             self.fresh_tables.clear();
+            self.fresh_tables_content.clear();
             self.root_srv_slots.clear();
             self.root_uav_slots.clear();
             self.emu_batch.clear();
@@ -5021,12 +5050,16 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        let pp_direct = crate::prep_parts::start();
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        crate::prep_parts::stop(crate::prep_parts::Part::TblDirect, pp_direct);
+        let content_dedup = table_content_dedup_on();
+        let in_place_cbv = crate::port_cbv::in_place_on();
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -5070,19 +5103,46 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let cbv_epoch = if group.has_cbv {
+                if in_place_cbv { list.epoch() } else { list.title_epoch() }
+            } else {
+                0
+            };
             // The table and what its entries hold (record words).
-            let key = {
+            let pp_hash = crate::prep_parts::start();
+            let (h0, h1) = {
                 let mut h = RecordHash::default();
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                (table, n, h.0)
+                h.pair()
             };
+            let key = (table, n, h0);
+            let ckey = (heap_ptr, n, h0, h1, cbv_epoch);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
-            if let Some(known) = self.fresh_tables.get_mut(&key) {
+            let known_hit = if content_dedup {
+                if let Some((last_table_va, known)) = self.fresh_tables_content.get_mut(&ckey) {
+                    TABLE_DEDUP_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    if *last_table_va != table {
+                        *last_table_va = table;
+                        if let Some(title) = heap.index(table).filter(|f| f + n <= host.count()) {
+                            for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
+                                host.slot_tabled(title + k);
+                            }
+                        }
+                    }
+                    Some(known)
+                } else {
+                    None
+                }
+            } else {
+                self.fresh_tables.get_mut(&key)
+            };
+            if let Some(known) = known_hit {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -5094,6 +5154,8 @@ impl State {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
                     }
+                    crate::prep_parts::add_tbl_count(crate::prep_parts::TBL_FRESH_HIT, 1);
+                    crate::prep_parts::stop(crate::prep_parts::Part::TblHash, pp_hash);
                     made.push((slot, first * 32));
                     continue;
                 }
@@ -5118,30 +5180,50 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
-                    // (The epoch as it is now: what this changed itself it
-                    // need not do again.)
-                    let epoch = list.epoch();
-                    if known.epoch != epoch {
-                        known.epoch = epoch;
-                        known.ready.clear();
-                    }
-                    if known.ready.len() < 16 {
-                        known.ready.push((reader, depth));
+                if once {
+                    let known = if content_dedup {
+                        self.fresh_tables_content.get_mut(&ckey).map(|(_, k)| k)
+                    } else {
+                        self.fresh_tables.get_mut(&key)
+                    };
+                    if let Some(known) = known {
+                        // (The epoch as it is now: what this changed itself it
+                        // need not do again.)
+                        let epoch = list.epoch();
+                        if known.epoch != epoch {
+                            known.epoch = epoch;
+                            known.ready.clear();
+                        }
+                        if known.ready.len() < 16 {
+                            known.ready.push((reader, depth));
+                        }
                     }
                 }
+                crate::prep_parts::add_tbl_count(crate::prep_parts::TBL_FRESH_HIT, 1);
+                crate::prep_parts::stop(crate::prep_parts::Part::TblHash, pp_hash);
                 made.push((slot, first * 32));
                 continue;
             }
+            if content_dedup {
+                TABLE_DEDUP_STATS[1].fetch_add(1, Ordering::Relaxed);
+            }
+            crate::prep_parts::add_tbl_count(crate::prep_parts::TBL_FRESH_MISS, 1);
+            crate::prep_parts::stop(crate::prep_parts::Part::TblHash, pp_hash);
+            let pp_alloc = crate::prep_parts::start();
             let Some(first) = host.dynamic(n) else {
+                crate::prep_parts::stop(crate::prep_parts::Part::TblAlloc, pp_alloc);
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            if content_dedup {
+                self.fresh_tables_content
+                    .insert(ckey, (table, FreshTable { first, epoch: 0, ready: Vec::new() }));
+            } else {
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            }
+            self.dynamic.push((heap_ptr, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5153,6 +5235,8 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
+            crate::prep_parts::stop(crate::prep_parts::Part::TblAlloc, pp_alloc);
+            crate::prep_parts::add_tbl_count(crate::prep_parts::TBL_SLOTS, u64::from(n));
             let list_views = crate::descriptor::host::list_views();
             let cbv_dedup = crate::descriptor::host::cbv_dedup_on();
             if self.recording == 0 {
@@ -5166,11 +5250,12 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let pp_slot = crate::prep_parts::start();
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(
+                    && let Some((mut listed, cache_hit)) = host.make_listed(
                         recording,
                         words,
                         index,
@@ -5184,8 +5269,12 @@ impl State {
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
-                            if listed.ready.2 {
+                        if kind == ResourceType::Srv
+                            && listed.ready.0 == recording
+                            && listed.ready.1 == list.epoch()
+                            && listed.ready.2 == tested.0
+                        {
+                            if listed.ready.3 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
@@ -5194,15 +5283,15 @@ impl State {
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
-                                listed.ready = (list.epoch(), tested.0, depth);
+                                listed.ready = (recording, list.epoch(), tested.0, depth);
                             }
                         }
                     }
                     if let Some(title) = title_first
                         && listed.texture
-                        && listed.tabled != Some((title + k, kind.is_some()))
+                        && listed.tabled != Some((recording, title + k, kind.is_some()))
                     {
-                        listed.tabled = Some((title + k, kind.is_some()));
+                        listed.tabled = Some((recording, title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
@@ -5211,29 +5300,37 @@ impl State {
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
+                    if cache_hit {
+                        crate::prep_parts::add_tbl_count(crate::prep_parts::TBL_LISTED_HIT, 1);
+                        crate::prep_parts::stop(crate::prep_parts::Part::TblListedHit, pp_slot);
+                    } else {
+                        crate::prep_parts::add_tbl_count(crate::prep_parts::TBL_LISTED_MISS, 1);
+                        crate::prep_parts::stop(crate::prep_parts::Part::TblListedMiss, pp_slot);
+                    }
                     continue;
                 }
                 let used = group.entry(k);
                 let _making = crate::descriptor::enter_view_make();
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        let mut handled = false;
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
-                        if crate::port_cbv::in_place_on() {
+                        if in_place_cbv {
                             match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
                                 Some(shadow) => {
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
                                         crate::port_cbv::in_place(size);
-                                        continue;
+                                        handled = true;
+                                    } else {
+                                        crate::port_cbv::copied(false);
                                     }
-                                    crate::port_cbv::copied(false);
                                 }
                                 None => crate::port_cbv::copied(true),
                             }
                         }
-                        if cbv_dedup {
-                            let heap_ptr = std::ptr::from_ref(heap) as usize;
-                            let epoch = list.epoch();
+                        if !handled && cbv_dedup {
+                            let epoch = if in_place_cbv { list.epoch() } else { list.title_epoch() };
                             if let Some(primary) = host.try_listed_constant(
                                 recording,
                                 epoch,
@@ -5246,35 +5343,36 @@ impl State {
                                 list.defer_constant_alias((heap_ptr, primary), (heap_ptr, index));
                                 CBV_DEDUP_STATS[0].fetch_add(1, Ordering::Relaxed);
                                 CBV_DEDUP_STATS[2].fetch_add(u64::from(size), Ordering::Relaxed);
-                                continue;
-                            }
-                            let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                            } else if let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) {
+                                let slot = (heap_ptr, index);
+                                list.defer_constants(to, address as *const u8, size as usize, slot);
+                                host.constant_at_listed(
+                                    recording,
+                                    epoch,
+                                    heap_ptr,
+                                    address,
+                                    size,
+                                    index,
+                                    &buffer,
+                                    gpu,
+                                    Some(&mut copy_batch),
+                                );
+                                CBV_DEDUP_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            } else {
                                 host.make_null(index);
-                                continue;
-                            };
-                            let slot = (heap_ptr, index);
-                            list.defer_constants(to, address as *const u8, size as usize, slot);
-                            host.constant_at_listed(
-                                recording,
-                                epoch,
-                                heap_ptr,
-                                address,
-                                size,
-                                index,
-                                &buffer,
-                                gpu,
-                                Some(&mut copy_batch),
-                            );
-                            CBV_DEDUP_STATS[1].fetch_add(1, Ordering::Relaxed);
-                            continue;
+                            }
+                            handled = true;
                         }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
-                            continue;
-                        };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        if !handled {
+                            if let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) {
+                                let slot = (heap_ptr, index);
+                                list.defer_constants(to, address as *const u8, size as usize, slot);
+                                host.constant_at(index, &buffer, gpu, size);
+                            } else {
+                                host.make_null(index);
+                            }
+                        }
+                        crate::prep_parts::stop(crate::prep_parts::Part::TblCbv, pp_slot);
                     }
                     Some(view) => {
                         host.make_at(index, &view);
@@ -5297,16 +5395,20 @@ impl State {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
                         }
+                        crate::prep_parts::stop(crate::prep_parts::Part::TblMakeAt, pp_slot);
                     }
                     None => {
                         host.make_null(index);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
+                        crate::prep_parts::stop(crate::prep_parts::Part::TblMakeAt, pp_slot);
                     }
                 }
             }
+            let pp_flush = crate::prep_parts::start();
             copy_batch.flush();
+            crate::prep_parts::stop(crate::prep_parts::Part::TblCopyFlush, pp_flush);
             made.push((slot, first * 32));
         }
         made
@@ -7084,12 +7186,15 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
-/// A hash of records' words: 64 bits, two multiplications a record. (The
-/// standard library's took 3 % of the recording threads' time.)
+/// A hash of records' words: 128 bits (`(self.0, self.1)`), keeping `self.0`
+/// for the legacy `(table, n, h64)` key and exposing both lanes via
+/// [`RecordHash::pair`] for collision-free content-addressed table dedup
+/// (`@table_content_dedup=1`).
 #[derive(Default)]
-struct RecordHash(u64);
+struct RecordHash(u64, u64);
 
 impl RecordHash {
+    #[inline]
     fn add(&mut self, [a, b, c]: [u32; 3]) {
         let fold = |x: u64, y: u64| {
             let p = u128::from(x) * u128::from(y);
@@ -7098,6 +7203,16 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+        let second = fold(
+            self.1 ^ words.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15,
+            0xbf58_476d_1ce4_e5b9 ^ (u64::from(c) << 32) ^ first,
+        );
+        self.1 = fold(second ^ 0x94d0_49bb_1331_11eb, 0xd6e8_feb8_6659_fd93 ^ self.1.rotate_left(31)) ^ second;
+    }
+
+    #[inline]
+    fn pair(&self) -> (u64, u64) {
+        (self.0, self.1)
     }
 }
 
@@ -7508,5 +7623,27 @@ mod record_hash_tests {
         assert!(flat_binds_eq(&a, &consts, &b, &consts));
         assert!(!flat_binds_eq(&a, &consts, &c, &consts));
         assert!(!flat_binds_eq(&a, &consts, &d, &consts));
+    }
+
+    #[test]
+    fn record_hash_pair_and_view_cache_epoch() {
+        let mut h1 = RecordHash::default();
+        h1.add([1, 2, 3]);
+        h1.add([4, 5, 6]);
+        let mut h2 = RecordHash::default();
+        h2.add([1, 2, 3]);
+        h2.add([4, 5, 7]);
+        let mut h3 = RecordHash::default();
+        h3.add([4, 5, 6]);
+        h3.add([1, 2, 3]);
+        assert_ne!(h1.pair().0, h1.pair().1);
+        assert_ne!(h1.pair(), h2.pair());
+        assert_ne!(h1.pair(), h3.pair());
+        #[cfg(windows)]
+        {
+            let before = crate::descriptor::host::view_cache_epoch();
+            crate::descriptor::host::bump_view_cache_epoch();
+            assert!(crate::descriptor::host::view_cache_epoch() > before);
+        }
     }
 }

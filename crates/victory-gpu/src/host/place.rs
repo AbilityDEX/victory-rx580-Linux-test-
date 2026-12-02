@@ -410,6 +410,7 @@ impl HostList {
             from: scratch.map(|s| s.2 as usize),
         }));
         deferred.title_written();
+        self.title_written_epoch();
         self.changed_something();
         true
     }

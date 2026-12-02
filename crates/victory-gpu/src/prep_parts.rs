@@ -54,9 +54,36 @@ pub(crate) enum Part {
     SubEmuFlush = 22,
     SubEmuClamp = 23,
     SubEarlyTex = 24,
+
+    // Sub-parts inside `State::tables()` (orthogonal breakdown of `SubTables`).
+    TblDirect = 25,
+    TblHash = 26,
+    TblAlloc = 27,
+    TblListedHit = 28,
+    TblListedMiss = 29,
+    TblCbv = 30,
+    TblMakeAt = 31,
+    TblCopyFlush = 32,
 }
 
-const COUNT: usize = 25;
+const COUNT: usize = 33;
+
+/// Per-frame `State::tables()` activity counts when `VICTORY_PREP_PARTS=1`:
+/// `[fresh_hits, fresh_misses, slots_total, listed_hits, listed_misses]`.
+static TBL_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[inline(always)]
+pub(crate) fn add_tbl_count(idx: usize, n: u64) {
+    if on() && n != 0 {
+        TBL_COUNTS[idx].fetch_add(n, Relaxed);
+    }
+}
+
+pub(crate) const TBL_FRESH_HIT: usize = 0;
+pub(crate) const TBL_FRESH_MISS: usize = 1;
+pub(crate) const TBL_SLOTS: usize = 2;
+pub(crate) const TBL_LISTED_HIT: usize = 3;
+pub(crate) const TBL_LISTED_MISS: usize = 4;
 
 static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 /// Recording chunk wall-time QPC ticks and OS CPU 100-ns ticks (to split `rec` into `cpu` vs `wait`).
@@ -335,6 +362,25 @@ pub(crate) fn line(frames: f64) {
         "rec parts per frame (VICTORY_PREP_PARTS=1): \
          state {rec_state:.1} (reset {st_reset:.1}, closeWait {st_close_wait:.1}, close {st_close:.1}, targets {st_targets:.1}, barriers {st_barriers:.1}, copies {st_copies:.1}, other {st_other:.1}) | \
          draws/bind: tables {sub_tables:.1}, bindOther {sub_bind_other:.1}, emuFlush {sub_emu_flush:.1}, emuClamp {sub_emu_clamp:.1}, earlyTex {sub_early_tex:.1}"
+    );
+    let tbl_direct = ms(Part::TblDirect);
+    let tbl_hash = ms(Part::TblHash);
+    let tbl_alloc = ms(Part::TblAlloc);
+    let tbl_lhit = ms(Part::TblListedHit);
+    let tbl_lmiss = ms(Part::TblListedMiss);
+    let tbl_cbv = ms(Part::TblCbv);
+    let tbl_makeat = ms(Part::TblMakeAt);
+    let tbl_flush = ms(Part::TblCopyFlush);
+    let tbl_other = (sub_tables - (tbl_direct + tbl_hash + tbl_alloc + tbl_lhit + tbl_lmiss + tbl_cbv + tbl_makeat + tbl_flush)).max(0.0);
+    let c_fhit = TBL_COUNTS[TBL_FRESH_HIT].swap(0, Relaxed) as f64 / frames;
+    let c_fmiss = TBL_COUNTS[TBL_FRESH_MISS].swap(0, Relaxed) as f64 / frames;
+    let c_slots = TBL_COUNTS[TBL_SLOTS].swap(0, Relaxed) as f64 / frames;
+    let c_lhit = TBL_COUNTS[TBL_LISTED_HIT].swap(0, Relaxed) as f64 / frames;
+    let c_lmiss = TBL_COUNTS[TBL_LISTED_MISS].swap(0, Relaxed) as f64 / frames;
+    tracing::info!(
+        "tables parts per frame (VICTORY_PREP_PARTS=1): \
+         total {sub_tables:.1} (direct {tbl_direct:.1}, hash {tbl_hash:.1}, alloc {tbl_alloc:.1}, listedHit {tbl_lhit:.1}, listedMiss {tbl_lmiss:.1}, cbv {tbl_cbv:.1}, makeAt {tbl_makeat:.1}, copyFlush {tbl_flush:.1}, other {tbl_other:.1}) | \
+         fresh {c_fhit:.0}h/{c_fmiss:.0}m ({c_slots:.0} slots/f), listed {c_lhit:.0}h/{c_lmiss:.0}m"
     );
 }
 

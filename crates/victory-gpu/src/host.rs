@@ -697,6 +697,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::descriptor::host::bump_view_cache_epoch();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1659,6 +1660,11 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Another number each time this list records a write to title memory
+    /// (`defer_copy`, `defer`, `place_copy`, or `forget`), excluding texture
+    /// state transitions/twins so `@cbv_dedup=1` and `@table_content_dedup=1`
+    /// do not falsely invalidate on texture transitions.
+    title_epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -5671,6 +5677,7 @@ impl Host {
                 work_dirty: std::sync::atomic::AtomicBool::new(true),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                title_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -8609,6 +8616,7 @@ impl HostList {
 
     /// What a reset lets go of the list's recording, not its D3D12 objects.
     fn forget(&self) {
+        self.title_written_epoch();
         self.changed_something();
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -8692,6 +8700,18 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// This list recorded a step that writes title memory (`defer_copy`,
+    /// `defer`, `place_copy`, or `forget`), invalidating cached CBV snapshots
+    /// and content-addressed CBV tables.
+    pub(crate) fn title_written_epoch(&self) {
+        self.title_epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// See [`HostList::title_written_epoch`].
+    pub(crate) fn title_epoch(&self) -> u64 {
+        self.title_epoch.load(Ordering::Relaxed)
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -9308,6 +9328,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
+        self.title_written_epoch();
         self.changed_something();
     }
 
@@ -9808,6 +9829,7 @@ impl HostList {
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
         drop(deferred);
+        self.title_written_epoch();
         self.changed_something();
     }
 

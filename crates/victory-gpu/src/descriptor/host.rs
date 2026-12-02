@@ -3153,6 +3153,9 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
+    /// Returns `(listed, cache_hit)` where `cache_hit` is `true` when the
+    /// thread-local `ListViews` staging heap already held the descriptor and
+    /// skipped `make_twinned` (`Create*View`).
     ///
     /// When `batch` is `Some` (`@desc_copy_batch=1`), queues the descriptor
     /// copies into `batch` instead of calling `CopyDescriptorsSimple(1)` per
@@ -3163,19 +3166,38 @@ impl HostHeap {
         words: [u32; 3],
         index: u32,
         mut batch: Option<&mut DescCopyBatch>,
-    ) -> Option<Listed> {
+    ) -> Option<(Listed, bool)> {
         if self.sampler {
             return None;
         }
         let fast = views_fast_key_on();
+        let frame_cache = frame_view_cache_on();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            if frame_cache {
+                let cur_frame = crate::frame::current();
+                let cur_epoch = view_cache_epoch();
+                if !views.frame_cached || views.frame != cur_frame || views.cache_epoch != cur_epoch {
+                    if let Some(b) = batch.as_deref_mut() {
+                        b.flush();
+                    }
+                    views.made.clear();
+                    views.made_fast.clear();
+                    views.frame = cur_frame;
+                    views.cache_epoch = cur_epoch;
+                    views.frame_cached = true;
+                }
                 views.recording = recording;
+            } else if views.frame_cached || views.recording != recording {
+                if let Some(b) = batch.as_deref_mut() {
+                    b.flush();
+                }
+                views.recording = recording;
+                views.frame_cached = false;
                 views.made.clear();
                 views.made_fast.clear();
             }
@@ -3187,24 +3209,39 @@ impl HostHeap {
                     debug_assert!(i < ListViews::SLOTS);
                     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slot_start + i as usize * slot_step }
                 };
-                let made: &ListView = if let Some(existing) = views.made_fast.get(&key) {
-                    existing
+                let (made, hit): (&ListView, bool) = if let Some(existing) = views.made_fast.get(&key) {
+                    (existing, true)
                 } else {
                     let view = super::view_at(words[1], words[2])?;
-                    let at = 2 * views.made_fast.len() as u32;
                     // (A constant buffer's bytes are copied for each draw.)
-                    if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                    if matches!(view, View::Constant(..)) {
                         return None;
+                    }
+                    let mut at = 2 * views.made_fast.len() as u32;
+                    if at >= ListViews::SLOTS {
+                        if frame_cache {
+                            if let Some(b) = batch.as_deref_mut() {
+                                b.flush();
+                            }
+                            views.made_fast.clear();
+                            at = 0;
+                        } else {
+                            return None;
+                        }
                     }
                     let twin = twinned(&view);
                     let kept = make_twinned(&view, slot_at(at), Some(slot_at(at + 1)))?;
                     let listed = Listed {
                         kind: crate::draw::view_kind(&view),
                         texture: is_texture_view(&view),
-                        ready: (0, 0, false),
+                        ready: (0, 0, 0, false),
                         tabled: None,
                     };
-                    views.made_fast.entry(key).or_insert(ListView { view, at, twin, kept, listed })
+                    let entry = views
+                        .made_fast
+                        .entry(key)
+                        .or_insert(ListView { view, at, twin, kept, listed });
+                    (entry, false)
                 };
                 if let Some(b) = batch.as_deref_mut() {
                     self.note_written(index);
@@ -3227,21 +3264,33 @@ impl HostHeap {
                     }
                 }
                 self.keep_ref(index, made.kept.as_ref());
-                return Some(made.listed);
+                return Some((made.listed, hit));
             }
-            if !views.made.contains_key(&words) {
+            let hit = views.made.contains_key(&words);
+            if !hit {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                if matches!(view, View::Constant(..)) {
                     return None;
+                }
+                let mut at = 2 * views.made.len() as u32;
+                if at >= ListViews::SLOTS {
+                    if frame_cache {
+                        if let Some(b) = batch.as_deref_mut() {
+                            b.flush();
+                        }
+                        views.made.clear();
+                        at = 0;
+                    } else {
+                        return None;
+                    }
                 }
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
-                    ready: (0, 0, false),
+                    ready: (0, 0, 0, false),
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, kept, listed });
@@ -3268,7 +3317,7 @@ impl HostHeap {
                 }
             }
             self.keep(index, made.kept.clone());
-            Some(made.listed)
+            Some((made.listed, hit))
         })
     }
 
@@ -6943,11 +6992,17 @@ mod tests {
 pub(crate) struct Listed {
     pub(crate) kind: Option<victory_shader::native::ResourceType>,
     pub(crate) texture: bool,
-    /// Read at this epoch of the list ([`crate::host::HostList::epoch`]) with
-    /// this depth target tested: up to date; and whether it is that target's.
-    pub(crate) ready: (u64, usize, bool),
-    /// The title's slot last noted for it, and whether the draw read it.
-    pub(crate) tabled: Option<(u32, bool)>,
+    /// `(recording, list_epoch, tested_depth, depth_read)`: read in this
+    /// recording at this epoch of the list ([`crate::host::HostList::epoch`])
+    /// with this depth target tested: up to date; and whether it is that
+    /// target's. Tagging with `recording` guarantees that when
+    /// `@frame_view_cache=1` reuses a `ListView` across lists in the same
+    /// frame, every new list still runs `readable()` for its own state
+    /// transitions and uploads.
+    pub(crate) ready: (u64, u64, usize, bool),
+    /// `(recording, title_slot, read)`: the title's slot last noted for it in
+    /// this recording, and whether the draw read it.
+    pub(crate) tabled: Option<(u64, u32, bool)>,
 }
 
 struct ListView {
@@ -6957,6 +7012,31 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+}
+
+/// Global invalidation epoch for cross-list per-frame `ListViews` caching
+/// (`@frame_view_cache=1`). Bumped whenever a resource's host copy, tiled
+/// `first_shown`, prefill level, or in-place shadow buffer changes or is
+/// released mid-frame.
+static VIEW_CACHE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Invalidates all threads' per-frame `ListViews` descriptor caches.
+#[inline]
+pub(crate) fn bump_view_cache_epoch() {
+    VIEW_CACHE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn view_cache_epoch() -> u64 {
+    VIEW_CACHE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether per-thread `ListViews` non-shader-visible descriptor staging caches
+/// persist across command lists within the same frame (cleared on frame flip
+/// and on any resource/shadow/tile invalidation via `VIEW_CACHE_EPOCH`).
+/// Default OFF (`@frame_view_cache=1` or `VICTORY_FRAME_VIEW_CACHE=1`).
+pub(crate) fn frame_view_cache_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::FrameViewCache, "VICTORY_FRAME_VIEW_CACHE")
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -6985,6 +7065,9 @@ fn listed_key(words: [u32; 3]) -> u64 {
 
 struct ListViews {
     recording: u64,
+    frame: u64,
+    cache_epoch: u64,
+    frame_cached: bool,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6993,7 +7076,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    const SLOTS: u32 = 16384;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7011,6 +7094,9 @@ impl ListViews {
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             Some(ListViews {
                 recording: 0,
+                frame: u64::MAX,
+                cache_epoch: 0,
+                frame_cached: false,
                 heap,
                 step,
                 start,

@@ -103,12 +103,18 @@ fn is_driver_or_system_dll(module_lc: &str) -> bool {
         || module_lc.starts_with("amdxx")
         || module_lc.starts_with("amdxn")
         || module_lc.starts_with("amdvlk")
+        || module_lc.starts_with("amdihk")
         || module_lc.starts_with("atidxx")
         || module_lc.starts_with("aticfx")
         || module_lc.starts_with("atiumd")
+        || module_lc.starts_with("atiu9p")
+        || module_lc.starts_with("atig6")
         || module_lc.starts_with("d3d12")
         || module_lc.starts_with("d3d11")
         || module_lc.starts_with("dxgi")
+        || module_lc.starts_with("dxcore")
+        || module_lc.starts_with("dcomp")
+        || module_lc.starts_with("dwmapi")
         || module_lc.starts_with("nvwgf")
         || module_lc.starts_with("nvd3d")
         || module_lc.starts_with("nvldd")
@@ -116,6 +122,8 @@ fn is_driver_or_system_dll(module_lc: &str) -> bool {
         || module_lc.starts_with("kernel32")
         || module_lc.starts_with("kernelbase")
         || module_lc.starts_with("ucrtbase")
+        || module_lc.starts_with("msvcrt")
+        || module_lc.starts_with("msvcp")
         || module_lc.starts_with("combase")
         || module_lc.starts_with("ole32")
         || module_lc.starts_with("rpcrt4")
@@ -243,6 +251,7 @@ fn classify_thread(name: &str, module_lc: &str) -> Group {
 
 struct PrevState {
     at: Instant,
+    ticks: u32,
     /// `tid -> (user_100ns, kernel_100ns)`
     times: HashMap<u32, (u64, u64)>,
     modules: HashMap<usize, String>,
@@ -263,9 +272,12 @@ pub(crate) fn line(frames: f64) {
     let first = guard.is_none();
     let state = guard.get_or_insert_with(|| PrevState {
         at: now,
+        ticks: 0,
         times: HashMap::new(),
         modules: HashMap::new(),
     });
+    state.ticks = state.ticks.saturating_add(1);
+    let log_inventory = state.ticks == 60;
 
     let wall_ms = now.duration_since(state.at).as_secs_f64() * 1000.0;
     state.at = now;
@@ -278,6 +290,7 @@ pub(crate) fn line(frames: f64) {
     let mut top: Vec<(u64, String, Group)> = Vec::new();
     let mut helper_roles: HashMap<String, u64> = HashMap::new();
     let mut drv_modules: HashMap<String, u64> = HashMap::new();
+    let mut inv_modules: HashMap<(u8, String), u32> = HashMap::new();
 
     // SAFETY: standard Win32 toolhelp snapshot + per-thread query on current process.
     unsafe {
@@ -314,10 +327,7 @@ pub(crate) fn line(frames: f64) {
                             let du = user.saturating_sub(pu);
                             let dk = kern.saturating_sub(pk);
                             let dt = du + dk;
-                            if dt > 0 {
-                                active_threads += 1;
-                                total_user_100ns += du;
-                                total_kern_100ns += dk;
+                            if dt > 0 || log_inventory {
                                 let mut name_ptr = std::ptr::null_mut();
                                 let mut name = String::new();
                                 if GetThreadDescription(h, &mut name_ptr) >= 0 && !name_ptr.is_null() {
@@ -339,20 +349,29 @@ pub(crate) fn line(frames: f64) {
                                     String::new()
                                 };
                                 let grp = classify_thread(&name, &module);
-                                group_100ns[grp as usize] += dt;
-                                if grp == Group::Helpers {
-                                    *helper_roles.entry(helper_role(&name).to_owned()).or_insert(0) += dt;
-                                } else if grp == Group::Driver && !module.is_empty() {
-                                    *drv_modules.entry(module.clone()).or_insert(0) += dt;
+                                if log_inventory {
+                                    let m = if module.is_empty() { "<none>".to_owned() } else { module.clone() };
+                                    *inv_modules.entry((grp as u8, m)).or_insert(0) += 1;
                                 }
-                                let label = if !name.is_empty() {
-                                    name
-                                } else if !module.is_empty() {
-                                    format!("tid{tid}@{module}")
-                                } else {
-                                    format!("tid{tid}")
-                                };
-                                top.push((dt, label, grp));
+                                if dt > 0 {
+                                    active_threads += 1;
+                                    total_user_100ns += du;
+                                    total_kern_100ns += dk;
+                                    group_100ns[grp as usize] += dt;
+                                    if grp == Group::Helpers {
+                                        *helper_roles.entry(helper_role(&name).to_owned()).or_insert(0) += dt;
+                                    } else if grp == Group::Driver && !module.is_empty() {
+                                        *drv_modules.entry(module.clone()).or_insert(0) += dt;
+                                    }
+                                    let label = if !name.is_empty() {
+                                        name
+                                    } else if !module.is_empty() {
+                                        format!("tid{tid}@{module}")
+                                    } else {
+                                        format!("tid{tid}")
+                                    };
+                                    top.push((dt, label, grp));
+                                }
                             }
                         }
                     }
@@ -429,6 +448,20 @@ pub(crate) fn line(frames: f64) {
         to_ms_per_frame(total_user_100ns),
         to_ms_per_frame(total_kern_100ns),
     );
+    if log_inventory && !inv_modules.is_empty() {
+        const NAMES: [&str; GROUP_COUNT] = ["title", "list", "submit", "helpers", "heapSync", "pipe", "drv", "other"];
+        let mut items: Vec<(u32, &str, String)> = inv_modules
+            .into_iter()
+            .map(|((g, m), c)| (c, NAMES.get(g as usize).copied().unwrap_or("?"), m))
+            .collect();
+        items.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let summary: String = items
+            .iter()
+            .map(|(c, g, m)| format!("{g}:{m}x{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!("thread cpu inventory (all {} process threads): [{summary}]", state.times.len());
+    }
 }
 
 #[cfg(test)]

@@ -985,6 +985,7 @@ fn prefill_levels(
         unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     copy.prefilled.store(levels, Relaxed);
+    crate::descriptor::host::bump_view_cache_epoch();
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }
