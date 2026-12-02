@@ -512,6 +512,12 @@ impl Table {
         self.extended
     }
 
+    /// Exclusive byte end of this table's scratch region in `dst_args`.
+    #[inline]
+    pub(crate) fn limit(&self) -> u64 {
+        u64::from(self.base + JOBS * SLOT)
+    }
+
     /// Configures the shared mesh expansion scratch buffer GPU VA and capacity
     /// (in bytes; converted to 256-byte blocks in the table header).
     #[allow(dead_code)]

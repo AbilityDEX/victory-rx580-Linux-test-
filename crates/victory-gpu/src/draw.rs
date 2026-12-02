@@ -343,6 +343,58 @@ fn emu_arena_on() -> bool {
     crate::live_off!(crate::switch::LiveFlag::EmuArena, "VICTORY_EMU_ARENA")
 }
 
+/// Whether emulated indirect mesh draws coalesce consecutive identical-binding
+/// packed draws into multi-draw `ExecuteIndirect(N)` (both CS and GFX) and skip
+/// redundant per-draw pipeline/keep/ctrl/meta bindings (`VICTORY_MESH_MULTI_EI=1`
+/// or live `@mesh_multi_ei=1`; default OFF).
+#[inline]
+fn mesh_multi_ei_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::MeshMultiEi, "VICTORY_MESH_MULTI_EI")
+}
+
+/// Task 18 live diagnostic counters:
+/// - `CBV_DEDUP_STATS`: `[hits, misses, saved_bytes]`
+/// - `MESH_MULTI_EI_STATS`: `[draws, cs_eis, gfx_eis, pso_runs]`
+static CBV_DEDUP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MESH_MULTI_EI_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Emits 1-line/sec diagnostic summaries for `@cbv_dedup=1` and `@mesh_multi_ei=1`
+/// when active.
+pub(crate) fn task18_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let ch = CBV_DEDUP_STATS[0].swap(0, Ordering::Relaxed);
+    let cm = CBV_DEDUP_STATS[1].swap(0, Ordering::Relaxed);
+    let cb = CBV_DEDUP_STATS[2].swap(0, Ordering::Relaxed);
+    if ch + cm > 0 {
+        let total = (ch + cm) as f64;
+        tracing::info!(
+            "cbv_dedup per frame (@cbv_dedup=1): {:.0} hits / {:.0} total ({:.1}% hit), {:.1} KB scratch+fill saved",
+            ch as f64 / frames,
+            total / frames,
+            (ch as f64) * 100.0 / total,
+            (cb as f64) / (1024.0 * frames),
+        );
+    }
+    let md = MESH_MULTI_EI_STATS[0].swap(0, Ordering::Relaxed);
+    let mcs = MESH_MULTI_EI_STATS[1].swap(0, Ordering::Relaxed);
+    let mgfx = MESH_MULTI_EI_STATS[2].swap(0, Ordering::Relaxed);
+    let mpso = MESH_MULTI_EI_STATS[3].swap(0, Ordering::Relaxed);
+    if md > 0 {
+        tracing::info!(
+            "mesh_multi_ei per frame (@mesh_multi_ei=1): {:.0} draws -> {:.0} CS EIs ({:.2} draws/EI), {:.0} GFX EIs ({:.2} draws/EI), same-PSO runs {:.0} ({:.2} draws/run)",
+            md as f64 / frames,
+            mcs as f64 / frames,
+            md as f64 / (mcs.max(1) as f64),
+            mgfx as f64 / frames,
+            md as f64 / (mgfx.max(1) as f64),
+            mpso as f64 / frames,
+            md as f64 / (mpso.max(1) as f64),
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FlatGfxBind {
     Constants { param: u32, start: u32, len: u16 },
@@ -350,6 +402,51 @@ enum FlatGfxBind {
     Srv { param: u32, gpu: u64 },
     Uav { param: u32, gpu: u64 },
     Table { param: u32, handle: D3D12_GPU_DESCRIPTOR_HANDLE },
+}
+
+fn flat_binds_eq(
+    a_binds: &[FlatGfxBind],
+    a_consts: &[u32],
+    b_binds: &[FlatGfxBind],
+    b_consts: &[u32],
+) -> bool {
+    if a_binds.len() != b_binds.len() {
+        return false;
+    }
+    for (&x, &y) in a_binds.iter().zip(b_binds) {
+        match (x, y) {
+            (
+                FlatGfxBind::Constants { param: p1, start: s1, len: l1 },
+                FlatGfxBind::Constants { param: p2, start: s2, len: l2 },
+            ) => {
+                if p1 != p2 || l1 != l2 {
+                    return false;
+                }
+                let c1 = &a_consts[s1 as usize..s1 as usize + usize::from(l1)];
+                let c2 = &b_consts[s2 as usize..s2 as usize + usize::from(l2)];
+                if c1 != c2 {
+                    return false;
+                }
+            }
+            (FlatGfxBind::Cbv { param: p1, gpu: g1 }, FlatGfxBind::Cbv { param: p2, gpu: g2 })
+            | (FlatGfxBind::Srv { param: p1, gpu: g1 }, FlatGfxBind::Srv { param: p2, gpu: g2 })
+            | (FlatGfxBind::Uav { param: p1, gpu: g1 }, FlatGfxBind::Uav { param: p2, gpu: g2 }) => {
+                if p1 != p2 || g1 != g2 {
+                    return false;
+                }
+            }
+            (
+                FlatGfxBind::Table { param: p1, handle: h1 },
+                FlatGfxBind::Table { param: p2, handle: h2 },
+            ) => {
+                if p1 != p2 || h1.ptr != h2.ptr {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 enum GfxBind {
@@ -361,17 +458,34 @@ enum GfxBind {
 }
 
 /// Where [`State::bind_stage`] emits root parameter bindings: straight onto
-/// `HostList::list` or captured for deferred graphics replay in
+/// `HostList::list` or captured for deferred CS/GFX replay in
 /// [`State::flush_emu_batch`].
 enum BindTarget<'a> {
     Immediate { dst_compute: bool },
     Capture(&'a mut Vec<GfxBind>),
     CaptureArena,
+    CaptureCsArena,
+}
+
+/// Deferred compute dispatch half of a packed emulated-mesh draw when
+/// `@mesh_multi_ei=1` coalesces consecutive identical-binding dispatches.
+struct PendingCsDispatch {
+    cs_root: ID3D12RootSignature,
+    cs_pso: ID3D12PipelineState,
+    cs_ctrl_param: u32,
+    cs_out_uav_param: u32,
+    cs_meta_uav_param: u32,
+    capacity: u32,
+    disp_sig: ID3D12CommandSignature,
+    disp_sig_64: Option<ID3D12CommandSignature>,
+    cs_offset: u64,
+    cs_flat_binds: (u32, u16),
 }
 
 /// One emulated indirect mesh draw whose compute stage has already been
-/// recorded into `MeshEmuBuffers::slots[slot]` and whose graphics draw is
-/// deferred until the batch flushes.
+/// recorded into `MeshEmuBuffers::slots[slot]` (or deferred in `cs` when
+/// `@mesh_multi_ei=1`) and whose graphics draw is deferred until the batch
+/// flushes.
 struct PendingEmuDraw {
     /// Pixel count slot of the captured frame (`crate::draw_map`).
     query: Option<u32>,
@@ -379,14 +493,21 @@ struct PendingEmuDraw {
     /// True when this draw was GPU-bump-allocated via `Record::MeshPacked`:
     /// `draw_sig` sets `vs_srv_param` inline from the clamped argument buffer.
     packed: bool,
+    /// Optional deferred CS dispatch for `@mesh_multi_ei=1` packed waves.
+    cs: Option<PendingCsDispatch>,
     gfx_root: ID3D12RootSignature,
     gfx_pso: ID3D12PipelineState,
     vs_srv_param: u32,
     draw_sig: ID3D12CommandSignature,
+    /// Stride-64 `[RootSRV, Draw]` signature for multi-draw `ExecuteIndirect(N)`.
+    draw_sig_64: Option<ID3D12CommandSignature>,
     bounded: ID3D12Resource,
+    /// Exclusive byte end of `bounded`'s batch region (bounds-check for stride-64 EI).
+    bounded_limit: u64,
     draw_offset: u64,
     binds: Vec<GfxBind>,
-    /// `(start, len)` into `State::emu_flat_binds` when captured via `@emu_arena=1`.
+    /// `(start, len)` into `State::emu_flat_binds` when captured via `@emu_arena=1`
+    /// or `@mesh_multi_ei=1`.
     flat_binds: (u32, u16),
     depth_read: bool,
     #[cfg(feature = "diagnostics")]
@@ -681,9 +802,16 @@ pub(crate) struct State {
     emu_batch: Vec<PendingEmuDraw>,
     /// Reusable swap buffer for `emu_batch` when `@emu_arena=1` is active.
     emu_batch_scratch: Vec<PendingEmuDraw>,
-    /// Reusable flat binding & root-constant arenas for `@emu_arena=1`.
+    /// Reusable flat binding & root-constant arenas for `@emu_arena=1` / `@mesh_multi_ei=1`.
     emu_flat_binds: Vec<FlatGfxBind>,
     emu_flat_consts: Vec<u32>,
+    /// Reusable flat compute binding & constant arenas for `@mesh_multi_ei=1`.
+    emu_cs_flat_binds: Vec<FlatGfxBind>,
+    emu_cs_flat_consts: Vec<u32>,
+    /// Per-list local dedup for emulated-mesh `bind_pipeline` & `keep_emu_mesh`
+    /// (avoids unconditional `list.deferred` mutex acquisitions on repeated draws).
+    emu_last_bound_pso: usize,
+    emu_last_kept: [usize; 5],
     /// True while `emu_batch` holds `VICTORY_MESH_PACKED` GPU-bump-allocated draws.
     emu_packed: bool,
     /// Conservative CPU-side byte estimate of the current packed mesh wave.
@@ -1557,6 +1685,10 @@ impl State {
             self.emu_batch_scratch.clear();
             self.emu_flat_binds.clear();
             self.emu_flat_consts.clear();
+            self.emu_cs_flat_binds.clear();
+            self.emu_cs_flat_consts.clear();
+            self.emu_last_bound_pso = 0;
+            self.emu_last_kept = [0; 5];
             self.emu_packed = false;
             self.emu_packed_est = 0;
             self.tables_gone = false;
@@ -1607,7 +1739,9 @@ impl State {
             return;
         }
         let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecMeshFallback);
-        let reuse = emu_arena_on();
+        let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubEmuFlush);
+        let reuse = emu_arena_on() || mesh_multi_ei_on();
+        let multi_ei = mesh_multi_ei_on();
         let mut batch = if reuse {
             let mut b = std::mem::take(&mut self.emu_batch_scratch);
             b.clear();
@@ -1625,13 +1759,141 @@ impl State {
             }
             self.emu_flat_binds.clear();
             self.emu_flat_consts.clear();
+            self.emu_cs_flat_binds.clear();
+            self.emu_cs_flat_consts.clear();
             return;
         };
+        let l = &list.list;
+        // Phase 1 (`@mesh_multi_ei=1` packed waves): emit deferred CS dispatches,
+        // coalescing consecutive identical-binding draws into one stride-64 ExecuteIndirect(N).
+        let recording_map = crate::draw_map::is_recording();
+        let mut cs_ei_count = 0u64;
+        let mut cs_draw_count = 0u64;
+        let mut pso_runs = 0u64;
+        let mut prev_pso_for_stat = 0usize;
+        if batch.iter().any(|d| d.cs.is_some()) {
+            let mut i = 0;
+            while i < batch.len() {
+                let Some(cs_i) = batch[i].cs.as_ref() else {
+                    i += 1;
+                    continue;
+                };
+                let cs_root_raw = cs_i.cs_root.as_raw() as usize;
+                let cs_pso_raw = cs_i.cs_pso.as_raw() as usize;
+                let bounded_raw = batch[i].bounded.as_raw() as usize;
+                let (b_start, b_len) = cs_i.cs_flat_binds;
+                let binds_i = &self.emu_cs_flat_binds[b_start as usize..b_start as usize + usize::from(b_len)];
+                let mut j = i + 1;
+                if multi_ei && !recording_map && cs_i.disp_sig_64.is_some() {
+                    while j < batch.len() {
+                        let Some(cs_k) = batch[j].cs.as_ref() else { break };
+                        let expected_off = cs_i.cs_offset + ((j - i) as u64) * u64::from(crate::indirect::batch::SLOT);
+                        if cs_k.cs_pso.as_raw() as usize != cs_pso_raw
+                            || cs_k.cs_root.as_raw() as usize != cs_root_raw
+                            || cs_k.cs_ctrl_param != cs_i.cs_ctrl_param
+                            || cs_k.cs_out_uav_param != cs_i.cs_out_uav_param
+                            || cs_k.cs_meta_uav_param != cs_i.cs_meta_uav_param
+                            || cs_k.capacity != cs_i.capacity
+                            || batch[j].bounded.as_raw() as usize != bounded_raw
+                            || cs_k.cs_offset != expected_off
+                            || expected_off + u64::from(crate::indirect::batch::SLOT) > batch[j].bounded_limit
+                        {
+                            break;
+                        }
+                        let (ks, kl) = cs_k.cs_flat_binds;
+                        let binds_k = &self.emu_cs_flat_binds[ks as usize..ks as usize + usize::from(kl)];
+                        if !flat_binds_eq(binds_i, &self.emu_cs_flat_consts, binds_k, &self.emu_cs_flat_consts) {
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                let run_len = (j - i) as u32;
+                let ctrl = [0u32, cs_i.capacity, 0, 0];
+                // SAFETY: open list with live CS root signature, PSO, captured bindings,
+                // and slots[0] already in UNORDERED_ACCESS state.
+                unsafe {
+                    if self.host_roots[1] != cs_root_raw {
+                        l.SetComputeRootSignature(&cs_i.cs_root);
+                        self.host_roots[1] = cs_root_raw;
+                        self.state_cache.invalidate_roots(true);
+                    }
+                    if self.host_pipeline != cs_pso_raw {
+                        l.SetPipelineState(&cs_i.cs_pso);
+                        self.host_pipeline = cs_pso_raw;
+                    }
+                    for &bind in binds_i {
+                        match bind {
+                            FlatGfxBind::Constants { param, start, len } => {
+                                let c_start = start as usize;
+                                let values = &self.emu_cs_flat_consts[c_start..c_start + usize::from(len)];
+                                let hit = if values.len() <= 16 {
+                                    let mut buf = [0u32; 16];
+                                    buf[..values.len()].copy_from_slice(values);
+                                    self.state_cache.hit_or_set_root(true, param, CachedRoot::Constants(buf, values.len() as u8))
+                                } else {
+                                    self.state_cache.clear_root_slot(true, param);
+                                    false
+                                };
+                                if !hit {
+                                    l.SetComputeRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), 0);
+                                }
+                            }
+                            FlatGfxBind::Cbv { param, gpu } => {
+                                if !self.state_cache.hit_or_set_root(true, param, CachedRoot::Cbv(gpu)) {
+                                    l.SetComputeRootConstantBufferView(param, gpu);
+                                }
+                            }
+                            FlatGfxBind::Srv { param, gpu } => {
+                                if !self.state_cache.hit_or_set_root(true, param, CachedRoot::Srv(gpu)) {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                }
+                            }
+                            FlatGfxBind::Uav { param, gpu } => {
+                                if !self.state_cache.hit_or_set_root(true, param, CachedRoot::Uav(gpu)) {
+                                    l.SetComputeRootUnorderedAccessView(param, gpu);
+                                }
+                            }
+                            FlatGfxBind::Table { param, handle } => {
+                                if !self.state_cache.hit_or_set_root(true, param, CachedRoot::Table(handle.ptr)) {
+                                    l.SetComputeRootDescriptorTable(param, handle);
+                                }
+                            }
+                        }
+                    }
+                    let mut ctrl_buf = [0u32; 16];
+                    ctrl_buf[..4].copy_from_slice(&ctrl);
+                    if !self.state_cache.hit_or_set_root(true, cs_i.cs_ctrl_param, CachedRoot::Constants(ctrl_buf, 4)) {
+                        l.SetComputeRoot32BitConstants(cs_i.cs_ctrl_param, 4, ctrl.as_ptr().cast(), 0);
+                    }
+                    if !self.state_cache.hit_or_set_root(true, cs_i.cs_meta_uav_param, CachedRoot::Uav(bufs.meta_gpu)) {
+                        l.SetComputeRootUnorderedAccessView(cs_i.cs_meta_uav_param, bufs.meta_gpu);
+                    }
+                    self.state_cache.clear_root_slot(true, cs_i.cs_out_uav_param);
+                    if run_len > 1 {
+                        let sig = cs_i.disp_sig_64.as_ref().expect("checked above");
+                        l.ExecuteIndirect(sig, run_len, &batch[i].bounded, cs_i.cs_offset, None, 0);
+                    } else {
+                        l.ExecuteIndirect(&cs_i.disp_sig, 1, &batch[i].bounded, cs_i.cs_offset, None, 0);
+                    }
+                }
+                cs_ei_count += 1;
+                cs_draw_count += u64::from(run_len);
+                i = j;
+            }
+        }
         let mut mask: u16 = 0;
         let mut any_depth_read = false;
         for d in &batch {
             mask |= 1u16 << d.slot;
             any_depth_read |= d.depth_read;
+            if multi_ei {
+                let pso_raw = d.gfx_pso.as_raw() as usize;
+                if pso_raw != prev_pso_for_stat {
+                    pso_runs += 1;
+                    prev_pso_for_stat = pso_raw;
+                }
+            }
         }
         list.emu_slots_to_srv_batch(mask, bufs);
         let tested = if self.depth_state == DEPTH_READ {
@@ -1643,14 +1905,50 @@ impl State {
         self.set_target_states(list);
         self.mesh_scissor(list, true);
         let needs_topo = !(self.topology_set && host_topology(self.topology) == 4);
-        let l = &list.list;
         if needs_topo {
             // SAFETY: open list setting triangle list topology for batched emulated mesh draws.
             unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
         }
-        for d in batch.drain(..) {
+        let mut gfx_ei_count = 0u64;
+        let mut i = 0;
+        while i < batch.len() {
+            let d = &batch[i];
             let gfx_root_raw = d.gfx_root.as_raw() as usize;
             let gfx_pso_raw = d.gfx_pso.as_raw() as usize;
+            let mut j = i + 1;
+            if multi_ei
+                && d.packed
+                && !recording_map
+                && d.binds.is_empty()
+                && d.draw_sig_64.is_some()
+                && d.draw_offset + u64::from(crate::indirect::batch::SLOT) <= d.bounded_limit
+            {
+                let bounded_raw = d.bounded.as_raw() as usize;
+                let (b_start, b_len) = d.flat_binds;
+                let binds_i = &self.emu_flat_binds[b_start as usize..b_start as usize + usize::from(b_len)];
+                while j < batch.len() {
+                    let dk = &batch[j];
+                    let expected_off = d.draw_offset + ((j - i) as u64) * u64::from(crate::indirect::batch::SLOT);
+                    if !dk.packed
+                        || !dk.binds.is_empty()
+                        || dk.gfx_pso.as_raw() as usize != gfx_pso_raw
+                        || dk.gfx_root.as_raw() as usize != gfx_root_raw
+                        || dk.vs_srv_param != d.vs_srv_param
+                        || dk.bounded.as_raw() as usize != bounded_raw
+                        || dk.draw_offset != expected_off
+                        || expected_off + u64::from(crate::indirect::batch::SLOT) > dk.bounded_limit
+                    {
+                        break;
+                    }
+                    let (ks, kl) = dk.flat_binds;
+                    let binds_k = &self.emu_flat_binds[ks as usize..ks as usize + usize::from(kl)];
+                    if !flat_binds_eq(binds_i, &self.emu_flat_consts, binds_k, &self.emu_flat_consts) {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            let run_len = (j - i) as u32;
             // SAFETY: open list with live graphics root signature, PSO, captured bindings,
             // pre-clamped DrawArguments, and slot buffer transitioned to NON_PIXEL_SRV.
             unsafe {
@@ -1764,19 +2062,37 @@ impl State {
                     self.state_cache.clear_root_slot(false, d.vs_srv_param);
                 }
             }
-            crate::draw_map::query_begin_at(l, d.query);
-            // SAFETY: as above.
-            unsafe { l.ExecuteIndirect(&d.draw_sig, 1, &d.bounded, d.draw_offset, None, 0) };
-            crate::draw_map::query_end_only(l, d.query);
+            if run_len > 1 {
+                let sig = d.draw_sig_64.as_ref().expect("checked above");
+                // SAFETY: contiguous stride-64 packed draw records verified within `bounded_limit`.
+                unsafe { l.ExecuteIndirect(sig, run_len, &d.bounded, d.draw_offset, None, 0) };
+            } else {
+                crate::draw_map::query_begin_at(l, d.query);
+                // SAFETY: as above.
+                unsafe { l.ExecuteIndirect(&d.draw_sig, 1, &d.bounded, d.draw_offset, None, 0) };
+                crate::draw_map::query_end_only(l, d.query);
+            }
             #[cfg(feature = "diagnostics")]
             let _ = d.pipeline_raw;
+            gfx_ei_count += 1;
+            i = j;
         }
+        if multi_ei {
+            let total_draws = batch.len() as u64;
+            MESH_MULTI_EI_STATS[0].fetch_add(total_draws, Ordering::Relaxed);
+            MESH_MULTI_EI_STATS[1].fetch_add(if cs_draw_count > 0 { cs_ei_count } else { total_draws }, Ordering::Relaxed);
+            MESH_MULTI_EI_STATS[2].fetch_add(gfx_ei_count, Ordering::Relaxed);
+            MESH_MULTI_EI_STATS[3].fetch_add(pso_runs, Ordering::Relaxed);
+        }
+        batch.clear();
         self.mesh_scissor(list, false);
         if needs_topo {
             self.restore_topology(list);
         }
         self.emu_flat_binds.clear();
         self.emu_flat_consts.clear();
+        self.emu_cs_flat_binds.clear();
+        self.emu_cs_flat_consts.clear();
         if reuse {
             self.emu_batch_scratch = batch;
         }
@@ -2453,6 +2769,7 @@ impl State {
         src_compute: bool,
         target: &mut BindTarget<'_>,
     ) -> bool {
+        let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubBindStage);
         let l = &list.list;
         let t = stage.translated();
         STORES.set(t.stores);
@@ -2556,6 +2873,15 @@ impl State {
                         len: values.len() as u16,
                     });
                 }
+                BindTarget::CaptureCsArena => {
+                    let start = self.emu_cs_flat_consts.len() as u32;
+                    self.emu_cs_flat_consts.extend_from_slice(values);
+                    self.emu_cs_flat_binds.push(FlatGfxBind::Constants {
+                        param,
+                        start,
+                        len: values.len() as u16,
+                    });
+                }
             }
         }
         for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -2589,6 +2915,12 @@ impl State {
                                     gpu: m.directory,
                                 });
                             }
+                            BindTarget::CaptureCsArena => {
+                                self.emu_cs_flat_binds.push(FlatGfxBind::Srv {
+                                    param,
+                                    gpu: m.directory,
+                                });
+                            }
                         }
                     }
                     continue;
@@ -2616,6 +2948,9 @@ impl State {
                             }
                             BindTarget::CaptureArena => {
                                 self.emu_flat_binds.push(FlatGfxBind::Srv { param, gpu });
+                            }
+                            BindTarget::CaptureCsArena => {
+                                self.emu_cs_flat_binds.push(FlatGfxBind::Srv { param, gpu });
                             }
                         },
                         None => once!("a shader picks buffers from a view heap that is not set"),
@@ -2685,6 +3020,13 @@ impl State {
                             self.emu_flat_binds.push(FlatGfxBind::Cbv { param, gpu });
                         }
                     }
+                    BindTarget::CaptureCsArena => {
+                        if srv {
+                            self.emu_cs_flat_binds.push(FlatGfxBind::Srv { param, gpu });
+                        } else {
+                            self.emu_cs_flat_binds.push(FlatGfxBind::Cbv { param, gpu });
+                        }
+                    }
                 }
             }
         }
@@ -2714,6 +3056,12 @@ impl State {
                         }
                         BindTarget::CaptureArena => {
                             self.emu_flat_binds.push(FlatGfxBind::Uav {
+                                param,
+                                gpu: m.faults,
+                            });
+                        }
+                        BindTarget::CaptureCsArena => {
+                            self.emu_cs_flat_binds.push(FlatGfxBind::Uav {
                                 param,
                                 gpu: m.faults,
                             });
@@ -2803,6 +3151,7 @@ impl State {
                 },
                 BindTarget::Capture(out) => out.push(GfxBind::Uav { param, gpu }),
                 BindTarget::CaptureArena => self.emu_flat_binds.push(FlatGfxBind::Uav { param, gpu }),
+                BindTarget::CaptureCsArena => self.emu_cs_flat_binds.push(FlatGfxBind::Uav { param, gpu }),
             }
             return true;
         }
@@ -2862,6 +3211,7 @@ impl State {
             }
             BindTarget::Capture(out) => out.push(GfxBind::Table { param, handle }),
             BindTarget::CaptureArena => self.emu_flat_binds.push(FlatGfxBind::Table { param, handle }),
+            BindTarget::CaptureCsArena => self.emu_cs_flat_binds.push(FlatGfxBind::Table { param, handle }),
         }
         true
     }
@@ -2953,6 +3303,7 @@ impl State {
             }
             BindTarget::Capture(out) => out.push(GfxBind::Table { param, handle }),
             BindTarget::CaptureArena => self.emu_flat_binds.push(FlatGfxBind::Table { param, handle }),
+            BindTarget::CaptureCsArena => self.emu_cs_flat_binds.push(FlatGfxBind::Table { param, handle }),
         }
         true
     }
@@ -2969,6 +3320,7 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+        let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubEarlyTex);
         let heap = self
             .heaps
             .iter()
@@ -3046,6 +3398,7 @@ impl State {
     /// title's bake programs. The uploads are recorded into `list` ahead
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+        let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubEarlyTex);
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
@@ -4651,6 +5004,7 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubTables);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4800,12 +5154,13 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
+            let cbv_dedup = crate::descriptor::host::cbv_dedup_on();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
-            let batch_copies = list_views && crate::descriptor::host::desc_copy_batch_on();
+            let batch_copies = (list_views && crate::descriptor::host::desc_copy_batch_on()) || cbv_dedup;
             let mut copy_batch = crate::descriptor::host::DescCopyBatch::default();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
@@ -4875,6 +5230,43 @@ impl State {
                                 }
                                 None => crate::port_cbv::copied(true),
                             }
+                        }
+                        if cbv_dedup {
+                            let heap_ptr = std::ptr::from_ref(heap) as usize;
+                            let epoch = list.epoch();
+                            if let Some(primary) = host.try_listed_constant(
+                                recording,
+                                epoch,
+                                heap_ptr,
+                                address,
+                                size,
+                                index,
+                                Some(&mut copy_batch),
+                            ) {
+                                list.defer_constant_alias((heap_ptr, primary), (heap_ptr, index));
+                                CBV_DEDUP_STATS[0].fetch_add(1, Ordering::Relaxed);
+                                CBV_DEDUP_STATS[2].fetch_add(u64::from(size), Ordering::Relaxed);
+                                continue;
+                            }
+                            let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                                host.make_null(index);
+                                continue;
+                            };
+                            let slot = (heap_ptr, index);
+                            list.defer_constants(to, address as *const u8, size as usize, slot);
+                            host.constant_at_listed(
+                                recording,
+                                epoch,
+                                heap_ptr,
+                                address,
+                                size,
+                                index,
+                                &buffer,
+                                gpu,
+                                Some(&mut copy_batch),
+                            );
+                            CBV_DEDUP_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            continue;
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
@@ -5243,6 +5635,7 @@ impl State {
         arguments: u64,
         (kind, last): (u32, u32),
     ) -> Option<(ID3D12Resource, u64)> {
+        let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubEmuClamp);
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
@@ -5279,7 +5672,8 @@ impl State {
         scratch_bytes: u64,
         vertices: u16,
         group_blocks: u16,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Option<(ID3D12Resource, u64, u64)> {
+        let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubEmuClamp);
         const BATCH_USE: usize = usize::MAX - 0x78;
         if list.first_use(BATCH_USE) {
             self.batch = None;
@@ -5292,7 +5686,7 @@ impl State {
         {
             b.table.set_mesh_scratch(scratch_gpu, scratch_bytes);
             if let Some(at) = b.table.place_mesh_packed(id, offset, vertices, group_blocks, wave_reset) {
-                return Some((b.scratch.clone(), at));
+                return Some((b.scratch.clone(), at, b.table.limit()));
             }
         }
         self.batch = None;
@@ -5307,8 +5701,9 @@ impl State {
         }
         table.set_mesh_scratch(scratch_gpu, scratch_bytes);
         let at = table.place_mesh_packed(id, offset, vertices, group_blocks, true)?;
+        let limit = table.limit();
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
-        Some((scratch, at))
+        Some((scratch, at, limit))
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -5486,7 +5881,7 @@ impl State {
             }
             self.window = None;
             args.refresh(list, arguments, len);
-            if let Some((bounded, at)) = self.batched_mesh_packed(
+            if let Some((bounded, at, bounded_limit)) = self.batched_mesh_packed(
                 list,
                 &args,
                 arguments,
@@ -5495,6 +5890,7 @@ impl State {
                 vertices,
                 group_blocks,
             ) {
+                let multi_ei = mesh_multi_ei_on();
                 if self.emu_batch.is_empty() {
                     list.emu_slot_to_uav(0, bufs);
                     self.emu_packed = true;
@@ -5511,33 +5907,61 @@ impl State {
                 let l = &list.list;
                 let cs_root_raw = emu.cs_root.as_raw() as usize;
                 let cs_pso_raw = emu.cs_pso.as_raw() as usize;
-                // SAFETY: open list with live emulated-mesh compute pipeline and root signature.
-                unsafe {
-                    if self.host_roots[1] != cs_root_raw {
-                        l.SetComputeRootSignature(&emu.cs_root);
-                        self.host_roots[1] = cs_root_raw;
-                        self.state_cache.invalidate_roots(true);
+                let deferred_cs = if multi_ei {
+                    let cs_b_start = self.emu_cs_flat_binds.len() as u32;
+                    let cs_c_start = self.emu_cs_flat_consts.len();
+                    if !self.bind_stage(list, &emu.cs_stage, false, &mut BindTarget::CaptureCsArena) {
+                        self.emu_cs_flat_binds.truncate(cs_b_start as usize);
+                        self.emu_cs_flat_consts.truncate(cs_c_start);
+                        return false;
                     }
-                    if self.host_pipeline != cs_pso_raw {
-                        l.SetPipelineState(&emu.cs_pso);
-                        self.host_pipeline = cs_pso_raw;
+                    let cs_b_len = (self.emu_cs_flat_binds.len() as u32 - cs_b_start) as u16;
+                    let disp_sig_64 = packed_dispatch_signature_64(&emu.cs_root, emu.cs_out_uav_param);
+                    Some(PendingCsDispatch {
+                        cs_root: emu.cs_root.clone(),
+                        cs_pso: emu.cs_pso.clone(),
+                        cs_ctrl_param: emu.cs_ctrl_param,
+                        cs_out_uav_param: emu.cs_out_uav_param,
+                        cs_meta_uav_param: emu.cs_meta_uav_param,
+                        capacity,
+                        disp_sig: p_disp_sig.clone(),
+                        disp_sig_64,
+                        cs_offset: at,
+                        cs_flat_binds: (cs_b_start, cs_b_len),
+                    })
+                } else {
+                    // SAFETY: open list with live emulated-mesh compute pipeline and root signature.
+                    unsafe {
+                        if self.host_roots[1] != cs_root_raw {
+                            l.SetComputeRootSignature(&emu.cs_root);
+                            self.host_roots[1] = cs_root_raw;
+                            self.state_cache.invalidate_roots(true);
+                        }
+                        if self.host_pipeline != cs_pso_raw {
+                            l.SetPipelineState(&emu.cs_pso);
+                            self.host_pipeline = cs_pso_raw;
+                        }
                     }
-                }
-                if !self.bind_stage(list, &emu.cs_stage, false, &mut BindTarget::Immediate { dst_compute: true }) {
-                    return false;
-                }
+                    if !self.bind_stage(list, &emu.cs_stage, false, &mut BindTarget::Immediate { dst_compute: true }) {
+                        return false;
+                    }
+                    None
+                };
                 if crate::toggled!("VICTORY_MESH_BATCH_SYNC") {
                     list.twins_written();
                 }
                 let tested = if self.depth_state == DEPTH_READ { self.depth } else { 0 };
                 TESTED_DEPTH.set((tested, false));
-                let (gfx_binds, flat_binds) = if emu_arena_on() {
+                let (gfx_binds, flat_binds) = if emu_arena_on() || multi_ei {
                     let b_start = self.emu_flat_binds.len() as u32;
                     let c_start = self.emu_flat_consts.len();
                     for stage in &p.stages {
                         if !self.bind_stage(list, stage, false, &mut BindTarget::CaptureArena) {
                             self.emu_flat_binds.truncate(b_start as usize);
                             self.emu_flat_consts.truncate(c_start);
+                            if let Some(cs) = deferred_cs {
+                                self.emu_cs_flat_binds.truncate(cs.cs_flat_binds.0 as usize);
+                            }
                             return false;
                         }
                     }
@@ -5556,28 +5980,57 @@ impl State {
                     list.twins_written();
                 }
                 let depth_read = TESTED_DEPTH.get().1;
-                let ctrl = [0u32, capacity, 0, 0];
-                // SAFETY: `p_disp_sig` binds `emu.cs_out_uav_param` from the bump-allocated
-                // GPU VA at `at + 0` and dispatches `(gx, gy, gz)` from `at + 8`.
-                unsafe {
-                    l.SetComputeRoot32BitConstants(emu.cs_ctrl_param, 4, ctrl.as_ptr().cast(), 0);
-                    l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, bufs.meta_gpu);
-                    self.state_cache.clear_root_slot(true, emu.cs_out_uav_param);
-                    self.state_cache.clear_root_slot(true, emu.cs_meta_uav_param);
-                    l.ExecuteIndirect(&p_disp_sig, 1, &bounded, at, None, 0);
+                if deferred_cs.is_none() {
+                    let ctrl = [0u32, capacity, 0, 0];
+                    // SAFETY: `p_disp_sig` binds `emu.cs_out_uav_param` from the bump-allocated
+                    // GPU VA at `at + 0` and dispatches `(gx, gy, gz)` from `at + 8`.
+                    unsafe {
+                        l.SetComputeRoot32BitConstants(emu.cs_ctrl_param, 4, ctrl.as_ptr().cast(), 0);
+                        l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, bufs.meta_gpu);
+                        self.state_cache.clear_root_slot(true, emu.cs_out_uav_param);
+                        self.state_cache.clear_root_slot(true, emu.cs_meta_uav_param);
+                        l.ExecuteIndirect(&p_disp_sig, 1, &bounded, at, None, 0);
+                    }
                 }
+                let draw_sig_64 = if multi_ei {
+                    packed_draw_signature_64(&p.root, emu.vs_srv_param)
+                } else {
+                    None
+                };
                 #[cfg(feature = "diagnostics")]
                 let note = self.op_text(format!("emulated packed mesh max {max} at {arguments:#x}"), false);
-                list.bind_pipeline(&p.name, &p.pso, &p.root);
-                list.keep_emu_mesh(
-                    &bounded,
-                    &bufs.out_buf,
-                    &bufs.meta_buf,
-                    &emu.cs_pso,
-                    &emu.cs_root,
-                    &p_disp_sig,
-                    &p_draw_sig,
-                );
+                let pso_raw = p.pso.as_raw() as usize;
+                if !multi_ei || self.emu_last_bound_pso != pso_raw {
+                    list.bind_pipeline(&p.name, &p.pso, &p.root);
+                    self.emu_last_bound_pso = pso_raw;
+                }
+                let keep_key = [
+                    bounded.as_raw() as usize,
+                    bufs.out_buf.as_raw() as usize,
+                    cs_pso_raw,
+                    p_disp_sig.as_raw() as usize,
+                    p_draw_sig.as_raw() as usize,
+                ];
+                if !multi_ei || self.emu_last_kept != keep_key {
+                    list.keep_emu_mesh(
+                        &bounded,
+                        &bufs.out_buf,
+                        &bufs.meta_buf,
+                        &emu.cs_pso,
+                        &emu.cs_root,
+                        &p_disp_sig,
+                        &p_draw_sig,
+                    );
+                    if let Some(ref cs) = deferred_cs
+                        && let Some(ref s64) = cs.disp_sig_64
+                    {
+                        list.keep(s64);
+                    }
+                    if let Some(ref s64) = draw_sig_64 {
+                        list.keep(s64);
+                    }
+                    self.emu_last_kept = keep_key;
+                }
                 let query = crate::draw_map::alloc_query();
                 crate::draw_map::set_last_query(query);
                 self.emu_packed_est = self.emu_packed_est.saturating_add(est);
@@ -5585,11 +6038,14 @@ impl State {
                     query,
                     slot: 0,
                     packed: true,
+                    cs: deferred_cs,
                     gfx_root: p.root.clone(),
                     gfx_pso: p.pso.clone(),
                     vs_srv_param: emu.vs_srv_param,
                     draw_sig: p_draw_sig,
+                    draw_sig_64,
                     bounded,
+                    bounded_limit,
                     draw_offset: at + crate::indirect::batch::MESH_PACKED_DRAW_OFFSET,
                     binds: gfx_binds,
                     flat_binds,
@@ -5731,20 +6187,23 @@ impl State {
                 };
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let bounded = if emu_single {
-                    crate::indirect::bound_emu_mesh(
-                        list,
-                        (&args.buffer, offset),
-                        step,
-                        records,
-                        emu_verts,
-                        emu_cap,
-                        windowed && records > 1,
-                    )
-                } else if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
-                } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                let bounded = {
+                    let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubEmuClamp);
+                    if emu_single {
+                        crate::indirect::bound_emu_mesh(
+                            list,
+                            (&args.buffer, offset),
+                            step,
+                            records,
+                            emu_verts,
+                            emu_cap,
+                            windowed && records > 1,
+                        )
+                    } else if windowed && records > 1 {
+                        crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    } else {
+                        crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    }
                 };
                 let Some(bounded) = bounded else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -5855,19 +6314,34 @@ impl State {
                         list.twins_written();
                     }
                     let depth_read = TESTED_DEPTH.get().1;
+                    let multi_ei = mesh_multi_ei_on();
                     let ctrl = [0u32, capacity, 0, 0];
                     // SAFETY: open list with bounded dispatch args and slot UAV (`flags = 0`).
                     unsafe {
-                        l.SetComputeRoot32BitConstants(
-                            emu.cs_ctrl_param,
-                            4,
-                            ctrl.as_ptr().cast(),
-                            0,
-                        );
-                        l.SetComputeRootUnorderedAccessView(emu.cs_out_uav_param, slot_gpu);
-                        l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, bufs.meta_gpu);
-                        self.state_cache.clear_root_slot(true, emu.cs_out_uav_param);
-                        self.state_cache.clear_root_slot(true, emu.cs_meta_uav_param);
+                        if multi_ei {
+                            let mut ctrl_buf = [0u32; 16];
+                            ctrl_buf[..4].copy_from_slice(&ctrl);
+                            if !self.state_cache.hit_or_set_root(true, emu.cs_ctrl_param, CachedRoot::Constants(ctrl_buf, 4)) {
+                                l.SetComputeRoot32BitConstants(emu.cs_ctrl_param, 4, ctrl.as_ptr().cast(), 0);
+                            }
+                            if !self.state_cache.hit_or_set_root(true, emu.cs_out_uav_param, CachedRoot::Uav(slot_gpu)) {
+                                l.SetComputeRootUnorderedAccessView(emu.cs_out_uav_param, slot_gpu);
+                            }
+                            if !self.state_cache.hit_or_set_root(true, emu.cs_meta_uav_param, CachedRoot::Uav(bufs.meta_gpu)) {
+                                l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, bufs.meta_gpu);
+                            }
+                        } else {
+                            l.SetComputeRoot32BitConstants(
+                                emu.cs_ctrl_param,
+                                4,
+                                ctrl.as_ptr().cast(),
+                                0,
+                            );
+                            l.SetComputeRootUnorderedAccessView(emu.cs_out_uav_param, slot_gpu);
+                            l.SetComputeRootUnorderedAccessView(emu.cs_meta_uav_param, bufs.meta_gpu);
+                            self.state_cache.clear_root_slot(true, emu.cs_out_uav_param);
+                            self.state_cache.clear_root_slot(true, emu.cs_meta_uav_param);
+                        }
                         l.ExecuteIndirect(&dispatch_sig, 1, &bounded, at, None, 0);
                     }
                     #[cfg(feature = "diagnostics")]
@@ -5875,27 +6349,44 @@ impl State {
                         format!("emulated indirect mesh batch[{slot}] max {max} at {arguments:#x}"),
                         false,
                     );
-                    list.bind_pipeline(&p.name, &p.pso, &p.root);
-                    list.keep_emu_mesh(
-                        &bounded,
-                        slot_buf,
-                        &bufs.meta_buf,
-                        &emu.cs_pso,
-                        &emu.cs_root,
-                        &dispatch_sig,
-                        &draw_sig,
-                    );
+                    let pso_raw = p.pso.as_raw() as usize;
+                    if !multi_ei || self.emu_last_bound_pso != pso_raw {
+                        list.bind_pipeline(&p.name, &p.pso, &p.root);
+                        self.emu_last_bound_pso = pso_raw;
+                    }
+                    let keep_key = [
+                        bounded.as_raw() as usize,
+                        slot_buf.as_raw() as usize,
+                        cs_pso_raw,
+                        dispatch_sig.as_raw() as usize,
+                        draw_sig.as_raw() as usize,
+                    ];
+                    if !multi_ei || self.emu_last_kept != keep_key {
+                        list.keep_emu_mesh(
+                            &bounded,
+                            slot_buf,
+                            &bufs.meta_buf,
+                            &emu.cs_pso,
+                            &emu.cs_root,
+                            &dispatch_sig,
+                            &draw_sig,
+                        );
+                        self.emu_last_kept = keep_key;
+                    }
                     let query = crate::draw_map::alloc_query();
                     crate::draw_map::set_last_query(query);
                     self.emu_batch.push(PendingEmuDraw {
                         query,
                         slot,
                         packed: false,
+                        cs: None,
                         gfx_root: p.root.clone(),
                         gfx_pso: p.pso.clone(),
                         vs_srv_param: emu.vs_srv_param,
                         draw_sig,
+                        draw_sig_64: None,
                         bounded,
+                        bounded_limit: 0,
                         draw_offset: at + draw_sub,
                         binds: gfx_binds,
                         flat_binds,
@@ -6394,11 +6885,15 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
 }
 
 /// Command signature for `VICTORY_MESH_PACKED` compute dispatch:
-/// `[RootUAV(uav_param), Dispatch]` (20-byte stride).
-fn packed_dispatch_signature(root: &ID3D12RootSignature, uav_param: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, u32), ID3D12CommandSignature>>> =
+/// `[RootUAV(uav_param), Dispatch]` (`stride` = 20 for single, 64 for multi-draw EI).
+fn packed_dispatch_signature_stride(
+    root: &ID3D12RootSignature,
+    uav_param: u32,
+    stride: u32,
+) -> Option<ID3D12CommandSignature> {
+    static MADE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, u32, u32), ID3D12CommandSignature>>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let key = (root.as_raw() as usize, uav_param);
+    let key = (root.as_raw() as usize, uav_param, stride);
     if let Some(s) = MADE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Some(s.clone());
     }
@@ -6415,7 +6910,7 @@ fn packed_dispatch_signature(root: &ID3D12RootSignature, uav_param: u32) -> Opti
         },
     ];
     let desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: 20,
+        ByteStride: stride,
         NumArgumentDescs: args.len() as u32,
         pArgumentDescs: args.as_ptr(),
         NodeMask: 0,
@@ -6424,7 +6919,7 @@ fn packed_dispatch_signature(root: &ID3D12RootSignature, uav_param: u32) -> Opti
     // SAFETY: valid two-argument descriptor paired with the matching root signature.
     let res = unsafe { crate::host::host()?.device.CreateCommandSignature(&desc, root, &mut sig) };
     if let Err(e) = res {
-        once!(error = %e, uav_param, "packed mesh dispatch command signature refused");
+        once!(error = %e, uav_param, stride, "packed mesh dispatch command signature refused");
         return None;
     }
     let sig = sig?;
@@ -6432,12 +6927,24 @@ fn packed_dispatch_signature(root: &ID3D12RootSignature, uav_param: u32) -> Opti
     Some(sig)
 }
 
+fn packed_dispatch_signature(root: &ID3D12RootSignature, uav_param: u32) -> Option<ID3D12CommandSignature> {
+    packed_dispatch_signature_stride(root, uav_param, 20)
+}
+
+fn packed_dispatch_signature_64(root: &ID3D12RootSignature, uav_param: u32) -> Option<ID3D12CommandSignature> {
+    packed_dispatch_signature_stride(root, uav_param, crate::indirect::batch::SLOT)
+}
+
 /// Command signature for `VICTORY_MESH_PACKED` graphics draw:
-/// `[RootSRV(srv_param), Draw]` (24-byte stride).
-fn packed_draw_signature(root: &ID3D12RootSignature, srv_param: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, u32), ID3D12CommandSignature>>> =
+/// `[RootSRV(srv_param), Draw]` (`stride` = 24 for single, 64 for multi-draw EI).
+fn packed_draw_signature_stride(
+    root: &ID3D12RootSignature,
+    srv_param: u32,
+    stride: u32,
+) -> Option<ID3D12CommandSignature> {
+    static MADE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, u32, u32), ID3D12CommandSignature>>> =
         std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let key = (root.as_raw() as usize, srv_param);
+    let key = (root.as_raw() as usize, srv_param, stride);
     if let Some(s) = MADE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Some(s.clone());
     }
@@ -6454,7 +6961,7 @@ fn packed_draw_signature(root: &ID3D12RootSignature, srv_param: u32) -> Option<I
         },
     ];
     let desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: 24,
+        ByteStride: stride,
         NumArgumentDescs: args.len() as u32,
         pArgumentDescs: args.as_ptr(),
         NodeMask: 0,
@@ -6463,12 +6970,20 @@ fn packed_draw_signature(root: &ID3D12RootSignature, srv_param: u32) -> Option<I
     // SAFETY: valid two-argument descriptor paired with the matching root signature.
     let res = unsafe { crate::host::host()?.device.CreateCommandSignature(&desc, root, &mut sig) };
     if let Err(e) = res {
-        once!(error = %e, srv_param, "packed mesh draw command signature refused");
+        once!(error = %e, srv_param, stride, "packed mesh draw command signature refused");
         return None;
     }
     let sig = sig?;
     MADE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, sig.clone());
     Some(sig)
+}
+
+fn packed_draw_signature(root: &ID3D12RootSignature, srv_param: u32) -> Option<ID3D12CommandSignature> {
+    packed_draw_signature_stride(root, srv_param, 24)
+}
+
+fn packed_draw_signature_64(root: &ID3D12RootSignature, srv_param: u32) -> Option<ID3D12CommandSignature> {
+    packed_draw_signature_stride(root, srv_param, crate::indirect::batch::SLOT)
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data
@@ -6967,5 +7482,31 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flat_binds_eq_distinguishes_constants_and_handles() {
+        use super::{FlatGfxBind, flat_binds_eq};
+        let consts = [1u32, 2, 3, 1, 2, 3, 1, 2, 4];
+        let a = [
+            FlatGfxBind::Constants { param: 0, start: 0, len: 3 },
+            FlatGfxBind::Cbv { param: 1, gpu: 0x1000 },
+        ];
+        let b = [
+            FlatGfxBind::Constants { param: 0, start: 3, len: 3 },
+            FlatGfxBind::Cbv { param: 1, gpu: 0x1000 },
+        ];
+        let c = [
+            FlatGfxBind::Constants { param: 0, start: 6, len: 3 },
+            FlatGfxBind::Cbv { param: 1, gpu: 0x1000 },
+        ];
+        let d = [
+            FlatGfxBind::Constants { param: 0, start: 0, len: 3 },
+            FlatGfxBind::Cbv { param: 1, gpu: 0x2000 },
+        ];
+        assert!(flat_binds_eq(&a, &consts, &b, &consts));
+        assert!(!flat_binds_eq(&a, &consts, &c, &consts));
+        assert!(!flat_binds_eq(&a, &consts, &d, &consts));
     }
 }

@@ -642,10 +642,18 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<(FillTo, usize)> {
+fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<(FillTo, usize, Vec<(usize, u32)>)> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, src, _, to) => Some((to.clone()?, *src)),
+    let deferred = list.deferred();
+    match deferred.copies.get(step.1)? {
+        Step::Fill(_, src, _, to) => {
+            let to = to.clone()?;
+            let aliases = match to {
+                FillTo::Slot(heap, index) => deferred.cbv_aliases.get(&(heap, index)).cloned().unwrap_or_default(),
+                FillTo::Buffer(_) => Vec::new(),
+            };
+            Some((to, *src, aliases))
+        }
         _ => None,
     }
 }
@@ -663,8 +671,8 @@ struct Op {
 enum To {
     /// A host copy, and the title address.
     Copy(Arc<Shadow>, usize),
-    /// A descriptor slot (title heap, slot).
-    Slot(usize, u32),
+    /// A descriptor slot (title heap, slot) plus any deduplicated alias slots.
+    Slot(usize, u32, Vec<(usize, u32)>),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -976,10 +984,10 @@ impl Host {
                     To::Copy(to, dst)
                 }
                 _ => {
-                    let Some((to, source)) = fill_to(runs, steps[i]) else { continue };
+                    let Some((to, source, aliases)) = fill_to(runs, steps[i]) else { continue };
                     mirrored += u64::from(source != src);
                     match to {
-                        FillTo::Slot(heap, index) => To::Slot(heap, index),
+                        FillTo::Slot(heap, index) => To::Slot(heap, index, aliases),
                         FillTo::Buffer(buffer) => To::Buffer(buffer),
                     }
                 }
@@ -1049,9 +1057,16 @@ impl Host {
         let slots = Slots {
             ops: ops
                 .iter()
-                .filter_map(|op| match op.to {
-                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
-                    _ => None,
+                .flat_map(|op| match &op.to {
+                    To::Slot(heap, index, aliases) => {
+                        let mut v = Vec::with_capacity(1 + aliases.len());
+                        v.push((*heap, *index, gpu + op.at, op.len as u32));
+                        for &(ah, ai) in aliases {
+                            v.push((ah, ai, gpu + op.at, op.len as u32));
+                        }
+                        v
+                    }
+                    _ => Vec::new(),
                 })
                 .collect(),
             between: own.between.clone(),

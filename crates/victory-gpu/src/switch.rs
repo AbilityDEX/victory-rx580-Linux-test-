@@ -76,10 +76,13 @@ pub(crate) enum LiveFlag {
     PsoFastWait = 39,
     DropNoopRefresh = 40,
     DepthTwinUav = 41,
+    // Task 18 (structural recording wins):
+    CbvDedup = 42,
+    MeshMultiEi = 43,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 42;
+const LIVE_COUNT: usize = 44;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -125,6 +128,8 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("pso_fast_wait", LiveFlag::PsoFastWait),
     ("drop_noop_refresh", LiveFlag::DropNoopRefresh),
     ("depth_twin_uav", LiveFlag::DepthTwinUav),
+    ("cbv_dedup", LiveFlag::CbvDedup),
+    ("mesh_multi_ei", LiveFlag::MeshMultiEi),
 ];
 
 #[cfg(windows)]

@@ -39,9 +39,24 @@ pub(crate) enum Part {
 
     // Direct3D12 ExecuteCommandLists + Signal.
     ExecuteCommandLists = 13,
+
+    // Disjoint sub-parts inside `RecState` (excluding any nested `flush_emu_batch`).
+    RecReset = 14,
+    RecClose = 15,
+    RecCloseWait = 16,
+    RecTargets = 17,
+    RecBarriers = 18,
+    RecCopies = 19,
+
+    // Orthogonal sub-parts inside recording draws/dispatches/indirect/meshEmu.
+    SubTables = 20,
+    SubBindStage = 21,
+    SubEmuFlush = 22,
+    SubEmuClamp = 23,
+    SubEarlyTex = 24,
 }
 
-const COUNT: usize = 14;
+const COUNT: usize = 25;
 
 static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 /// Recording chunk wall-time QPC ticks and OS CPU 100-ns ticks (to split `rec` into `cpu` vs `wait`).
@@ -89,6 +104,10 @@ pub(crate) fn add_rec_cpu_wall(wall_ticks: u64, cpu_since_100ns: u64) {
 thread_local! {
     static LOCAL: Cell<[u64; COUNT]> = const { Cell::new([0; COUNT]) };
     static REC_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Monotonic sum of draw/dispatch/indirect/meshEmu ticks on this thread.
+    /// Never reset by `flush_local()`, so mid-chunk `list::close()` flushes
+    /// can never cause `RecState` to double-count nested draws.
+    static SUB_MONOTONIC: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Whether `VICTORY_PREP_PARTS=1` is enabled (env var, default off).
@@ -136,6 +155,14 @@ pub(crate) fn stop(part: Part, since: u64) {
     add_ticks(part, dt);
 }
 
+#[inline(always)]
+fn is_rec_sub(part: Part) -> bool {
+    matches!(
+        part,
+        Part::RecDrawIndexed | Part::RecDispatch | Part::RecIndirect | Part::RecMeshFallback
+    )
+}
+
 /// Adds raw QPC ticks into the thread-local bucket `part`.
 #[inline(always)]
 pub(crate) fn add_ticks(part: Part, ticks: u64) {
@@ -147,23 +174,20 @@ pub(crate) fn add_ticks(part: Part, ticks: u64) {
         arr[part as usize] = arr[part as usize].wrapping_add(ticks);
         cell.set(arr);
     });
+    if is_rec_sub(part) {
+        SUB_MONOTONIC.with(|s| s.set(s.get().wrapping_add(ticks)));
+    }
 }
 
-/// Returns the current thread-local tick sum of the draw/dispatch/indirect/mesh
-/// recording buckets so `RecState` can subtract nested draw time without
-/// double-counting.
+/// Returns the monotonic per-thread tick sum of the draw/dispatch/indirect/mesh
+/// recording buckets so `RecState` (and `Scope::state_sub`) can subtract nested
+/// draw time without double-counting even across `flush_local()`.
 #[inline(always)]
 pub(crate) fn rec_sub_ticks() -> u64 {
     if !on() {
         return 0;
     }
-    LOCAL.with(|cell| {
-        let arr = cell.get();
-        arr[Part::RecDrawIndexed as usize]
-            .wrapping_add(arr[Part::RecDispatch as usize])
-            .wrapping_add(arr[Part::RecIndirect as usize])
-            .wrapping_add(arr[Part::RecMeshFallback as usize])
-    })
+    SUB_MONOTONIC.with(Cell::get)
 }
 
 /// Flushes this thread's accumulated ticks into the global counters.
@@ -186,16 +210,35 @@ pub(crate) fn flush_local() {
 pub(crate) struct Scope {
     part: Part,
     since: u64,
+    sub_before: u64,
     rec: bool,
+    state_sub: bool,
     flush: bool,
 }
 
 impl Scope {
+    /// Plain thread-local scope (for orthogonal sub-parts like `SubTables`,
+    /// `SubBindStage`, `SubEmuFlush`, `RecClose`, `RecCloseWait`).
+    #[inline(always)]
+    pub(crate) fn plain(part: Part) -> Self {
+        Self { part, since: start(), sub_before: 0, rec: false, state_sub: false, flush: false }
+    }
+
+    /// Disjoint `RecState` sub-part scope: automatically subtracts any nested
+    /// draw/meshEmu ticks (such as `flush_emu_batch` triggered by `targets` or
+    /// `barrier`) so sub-parts never double-count `RecMeshFallback`.
+    #[inline(always)]
+    pub(crate) fn state_sub(part: Part) -> Self {
+        let since = start();
+        let sub_before = if since != 0 { SUB_MONOTONIC.with(Cell::get) } else { 0 };
+        Self { part, since, sub_before, rec: false, state_sub: true, flush: false }
+    }
+
     /// Scope that also flushes this thread's local counters on drop (useful
     /// on background worker threads like heap-sync or texture refresh).
     #[inline(always)]
     pub(crate) fn flushed(part: Part) -> Self {
-        Self { part, since: start(), rec: false, flush: true }
+        Self { part, since: start(), sub_before: 0, rec: false, state_sub: false, flush: true }
     }
 
     /// Outermost-only recording scope (prevents double-counting when e.g.
@@ -203,14 +246,14 @@ impl Scope {
     #[inline(always)]
     pub(crate) fn rec(part: Part) -> Self {
         if !on() {
-            return Self { part, since: 0, rec: false, flush: false };
+            return Self { part, since: 0, sub_before: 0, rec: false, state_sub: false, flush: false };
         }
         let depth = REC_DEPTH.with(|d| {
             let cur = d.get();
             d.set(cur + 1);
             cur
         });
-        Self { part, since: if depth == 0 { qpc() } else { 0 }, rec: true, flush: false }
+        Self { part, since: if depth == 0 { qpc() } else { 0 }, sub_before: 0, rec: true, state_sub: false, flush: false }
     }
 }
 
@@ -220,14 +263,23 @@ impl Drop for Scope {
         if self.rec {
             REC_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         }
-        stop(self.part, self.since);
+        if self.since != 0 {
+            let dt = qpc().saturating_sub(self.since);
+            let dt = if self.state_sub {
+                let sub = SUB_MONOTONIC.with(Cell::get).wrapping_sub(self.sub_before);
+                dt.saturating_sub(sub)
+            } else {
+                dt
+            };
+            add_ticks(self.part, dt);
+        }
         if self.flush && self.since != 0 {
             flush_local();
         }
     }
 }
 
-/// Emits one per-frame breakdown line at the frame-rate cadence (1 line/sec).
+/// Emits per-frame breakdown lines at the frame-rate cadence (1 line/sec).
 pub(crate) fn line(frames: f64) {
     if !on() || frames <= 0.0 {
         return;
@@ -256,6 +308,22 @@ pub(crate) fn line(frames: f64) {
     let wait_present = ms(Part::WaitPresent);
     let ecl = ms(Part::ExecuteCommandLists);
 
+    let st_reset = ms(Part::RecReset);
+    let st_close_all = ms(Part::RecClose);
+    let st_close_wait = ms(Part::RecCloseWait);
+    let st_close = (st_close_all - st_close_wait).max(0.0);
+    let st_targets = ms(Part::RecTargets);
+    let st_barriers = ms(Part::RecBarriers);
+    let st_copies = ms(Part::RecCopies);
+    let st_other = (rec_state - (st_reset + st_close_all + st_targets + st_barriers + st_copies)).max(0.0);
+
+    let sub_tables = ms(Part::SubTables);
+    let sub_bind_all = ms(Part::SubBindStage);
+    let sub_bind_other = (sub_bind_all - sub_tables).max(0.0);
+    let sub_emu_flush = ms(Part::SubEmuFlush);
+    let sub_emu_clamp = ms(Part::SubEmuClamp);
+    let sub_early_tex = ms(Part::SubEarlyTex);
+
     tracing::info!(
         "prep parts per frame (VICTORY_PREP_PARTS=1): \
          rec {rec_total:.1} ms (cpu {rec_cpu:.1}, wait {rec_wait:.1} | state {rec_state:.1}, drawIdx {rec_draw:.1}, disp {rec_disp:.1}, ind {rec_ind:.1}, meshEmu {rec_mesh:.1}) | \
@@ -263,4 +331,28 @@ pub(crate) fn line(frames: f64) {
          waits: fence {wait_fence:.1}, heap {wait_heap:.1}, present {wait_present:.1} | \
          ecl {ecl:.1}"
     );
+    tracing::info!(
+        "rec parts per frame (VICTORY_PREP_PARTS=1): \
+         state {rec_state:.1} (reset {st_reset:.1}, closeWait {st_close_wait:.1}, close {st_close:.1}, targets {st_targets:.1}, barriers {st_barriers:.1}, copies {st_copies:.1}, other {st_other:.1}) | \
+         draws/bind: tables {sub_tables:.1}, bindOther {sub_bind_other:.1}, emuFlush {sub_emu_flush:.1}, emuClamp {sub_emu_clamp:.1}, earlyTex {sub_early_tex:.1}"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_monotonic_survives_mid_chunk_flush_local() {
+        let before = SUB_MONOTONIC.with(Cell::get);
+        add_ticks(Part::RecMeshFallback, 500);
+        // Simulate `list::close()` flushing thread-local accumulators before
+        // `thin::Recording::run()` reads `rec_sub_ticks()` at chunk end.
+        LOCAL.with(|cell| cell.set([0; COUNT]));
+        let after = SUB_MONOTONIC.with(Cell::get);
+        assert_eq!(after.wrapping_sub(before), 500);
+        let chunk_ticks = 600u64;
+        let state_ticks = chunk_ticks.saturating_sub(after.wrapping_sub(before));
+        assert_eq!(state_ticks, 100);
+    }
 }

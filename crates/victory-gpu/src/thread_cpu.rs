@@ -22,7 +22,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread,
-    THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 #[link(name = "ntdll")]
@@ -101,8 +101,11 @@ fn module_basename_for(addr: usize, cache: &mut HashMap<usize, String>) -> Strin
 fn is_driver_or_system_dll(module_lc: &str) -> bool {
     module_lc.starts_with("amdxc")
         || module_lc.starts_with("amdxx")
+        || module_lc.starts_with("amdxn")
+        || module_lc.starts_with("amdvlk")
         || module_lc.starts_with("atidxx")
         || module_lc.starts_with("aticfx")
+        || module_lc.starts_with("atiumd")
         || module_lc.starts_with("d3d12")
         || module_lc.starts_with("d3d11")
         || module_lc.starts_with("dxgi")
@@ -112,12 +115,54 @@ fn is_driver_or_system_dll(module_lc: &str) -> bool {
         || module_lc.starts_with("ntdll")
         || module_lc.starts_with("kernel32")
         || module_lc.starts_with("kernelbase")
+        || module_lc.starts_with("ucrtbase")
         || module_lc.starts_with("combase")
         || module_lc.starts_with("ole32")
+        || module_lc.starts_with("rpcrt4")
+        || module_lc.starts_with("sechost")
+        || module_lc.starts_with("win32u")
+        || module_lc.starts_with("user32")
+        || module_lc.starts_with("gdi32")
         || module_lc.starts_with("mmdevapi")
         || module_lc.starts_with("audioses")
         || module_lc.starts_with("winmm")
         || module_lc.starts_with("avrt")
+        || module_lc.starts_with("xaudio")
+}
+
+/// Normalizes a helper thread name into a compact role bucket for the
+/// `helpers=[...]` breakdown (e.g. `victory-views-2` -> `"views"`).
+fn helper_role(name: &str) -> &str {
+    let n = name.trim();
+    if n.starts_with("victory-views-") {
+        "views"
+    } else if n.starts_with("victory-records-") {
+        "records"
+    } else if n.starts_with("victory-wide-") {
+        "wide"
+    } else if n.starts_with("victory-land-") || n.starts_with("land-") {
+        "land"
+    } else if n.starts_with("victory-under-") || n.starts_with("under-") {
+        "under"
+    } else if n.starts_with("dstorage ") {
+        "dstorage"
+    } else if n.starts_with("mapping ") || n.starts_with("map-") {
+        "map"
+    } else if n.starts_with("uploads ahead ") {
+        "uploads"
+    } else if n == "victory-aside" {
+        "aside"
+    } else if n == "victory-meter" {
+        "meter"
+    } else if n == "victory-ask-early" {
+        "ask-early"
+    } else if let Some(rest) = n.strip_prefix("victory-") {
+        rest
+    } else if !n.is_empty() {
+        n
+    } else {
+        "helper"
+    }
 }
 
 fn classify_thread(name: &str, module_lc: &str) -> Group {
@@ -145,6 +190,11 @@ fn classify_thread(name: &str, module_lc: &str) -> Group {
         return Group::Pipe;
     }
     if n.starts_with("victory-wide-")
+        || n.starts_with("victory-views-")
+        || n.starts_with("victory-records-")
+        || n.starts_with("victory-land-")
+        || n.starts_with("victory-under-")
+        || n.starts_with("dstorage ")
         || n.starts_with("land-")
         || n.starts_with("map-")
         || n.starts_with("under-")
@@ -156,6 +206,7 @@ fn classify_thread(name: &str, module_lc: &str) -> Group {
             "victory-ask-early"
                 | "victory-picked"
                 | "victory-aside"
+                | "victory-meter"
                 | "slot check"
                 | "pop watch"
                 | "card accounting"
@@ -225,6 +276,8 @@ pub(crate) fn line(frames: f64) {
     let mut total_kern_100ns = 0u64;
     let mut active_threads = 0u32;
     let mut top: Vec<(u64, String, Group)> = Vec::new();
+    let mut helper_roles: HashMap<String, u64> = HashMap::new();
+    let mut drv_modules: HashMap<String, u64> = HashMap::new();
 
     // SAFETY: standard Win32 toolhelp snapshot + per-thread query on current process.
     unsafe {
@@ -241,7 +294,12 @@ pub(crate) fn line(frames: f64) {
         while more {
             if entry.th32OwnerProcessID == own {
                 let tid = entry.th32ThreadID;
-                let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+                // `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` requires
+                // `THREAD_QUERY_INFORMATION`; fall back to limited info only if denied.
+                let mut h = OpenThread(THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+                if h.is_null() {
+                    h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+                }
                 if !h.is_null() {
                     let mut c = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
                     let mut e = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
@@ -268,16 +326,25 @@ pub(crate) fn line(frames: f64) {
                                     LocalFree(name_ptr.cast());
                                 }
                                 let mut start = 0usize;
-                                NtQueryInformationThread(
+                                let status = NtQueryInformationThread(
                                     h,
                                     START_ADDR_CLASS,
                                     (&raw mut start).cast(),
                                     size_of::<usize>() as u32,
                                     std::ptr::null_mut(),
                                 );
-                                let module = module_basename_for(start, &mut state.modules);
+                                let module = if status >= 0 && start != 0 {
+                                    module_basename_for(start, &mut state.modules)
+                                } else {
+                                    String::new()
+                                };
                                 let grp = classify_thread(&name, &module);
                                 group_100ns[grp as usize] += dt;
+                                if grp == Group::Helpers {
+                                    *helper_roles.entry(helper_role(&name).to_owned()).or_insert(0) += dt;
+                                } else if grp == Group::Driver && !module.is_empty() {
+                                    *drv_modules.entry(module.clone()).or_insert(0) += dt;
+                                }
                                 let label = if !name.is_empty() {
                                     name
                                 } else if !module.is_empty() {
@@ -316,6 +383,24 @@ pub(crate) fn line(frames: f64) {
         .collect::<Vec<_>>()
         .join(", ");
 
+    let mut helper_vec: Vec<(u64, String)> = helper_roles.into_iter().map(|(k, v)| (v, k)).collect();
+    helper_vec.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let helpers_str: String = helper_vec
+        .iter()
+        .take(6)
+        .map(|(dt, role)| format!("{role}={:.1}", to_ms_per_frame(*dt)))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut drv_vec: Vec<(u64, String)> = drv_modules.into_iter().map(|(k, v)| (v, k)).collect();
+    drv_vec.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let drv_str: String = drv_vec
+        .iter()
+        .take(3)
+        .map(|(dt, m)| format!("{m}={:.1}", to_ms_per_frame(*dt)))
+        .collect::<Vec<_>>()
+        .join(", ");
+
     let g = |grp: Group| {
         let v = group_100ns[grp as usize];
         (to_ms_per_frame(v), to_pct(v))
@@ -335,7 +420,8 @@ pub(crate) fn line(frames: f64) {
          title {ti_m:.1} ({ti_p:.1}%) | list {li_m:.1} ({li_p:.1}%) | \
          submit {su_m:.1} ({su_p:.1}%) | helpers {he_m:.1} ({he_p:.1}%) | \
          heapSync {hs_m:.1} ({hs_p:.1}%) | pipe {pi_m:.1} ({pi_p:.1}%) | \
-         drv {dr_m:.1} ({dr_p:.1}%) | other {ot_m:.1} ({ot_p:.1}%) | top=[{top_str}]",
+         drv {dr_m:.1} ({dr_p:.1}%) | other {ot_m:.1} ({ot_p:.1}%) | \
+         top=[{top_str}] | helpers=[{helpers_str}] | drv=[{drv_str}]",
         cores as usize,
         to_ms_per_frame(total_100ns),
         to_pct(total_100ns),
@@ -357,14 +443,52 @@ mod tests {
         assert_eq!(classify_thread("victory-relay", "victory.exe"), Group::Submit);
         assert_eq!(classify_thread("victory-heap-sync", "victory.exe"), Group::HeapSync);
         assert_eq!(classify_thread("victory-wide-2", "victory.exe"), Group::Helpers);
+        assert_eq!(classify_thread("victory-views-1", "victory.exe"), Group::Helpers);
+        assert_eq!(classify_thread("victory-records-2", "victory.exe"), Group::Helpers);
+        assert_eq!(classify_thread("victory-land-1", "victory.exe"), Group::Helpers);
+        assert_eq!(classify_thread("victory-under-1", "victory.exe"), Group::Helpers);
+        assert_eq!(classify_thread("victory-aside", "victory.exe"), Group::Helpers);
+        assert_eq!(classify_thread("victory-meter", "victory.exe"), Group::Helpers);
+        assert_eq!(classify_thread("dstorage 1", "victory.exe"), Group::Helpers);
         assert_eq!(classify_thread("land-1", "victory.exe"), Group::Helpers);
         assert_eq!(classify_thread("mapping 0", "victory.exe"), Group::Helpers);
         assert_eq!(classify_thread("victory-pipeline-watch", "victory.exe"), Group::Pipe);
         assert_eq!(classify_thread("", "amdxc64.dll"), Group::Driver);
         assert_eq!(classify_thread("", "d3d12core.dll"), Group::Driver);
+        assert_eq!(classify_thread("", "ntdll.dll"), Group::Driver);
         assert_eq!(classify_thread("RenderThread", "<title-mem>"), Group::Title);
         assert_eq!(classify_thread("", "<title-mem>"), Group::Title);
         assert_eq!(classify_thread("", "victory.exe"), Group::Title);
         assert_eq!(classify_thread("SysDependency", "victory.exe"), Group::Title);
+        assert_eq!(helper_role("victory-views-2"), "views");
+        assert_eq!(helper_role("victory-records-0"), "records");
+        assert_eq!(helper_role("victory-aside"), "aside");
+        assert_eq!(helper_role("dstorage 3"), "dstorage");
+    }
+
+    #[test]
+    fn start_address_query_succeeds_with_query_information() {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        const START_ADDR_CLASS: i32 = 9;
+        // SAFETY: querying our own thread's start address via THREAD_QUERY_INFORMATION.
+        unsafe {
+            let tid = GetCurrentThreadId();
+            let h = OpenThread(THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+            assert!(!h.is_null(), "OpenThread(THREAD_QUERY_INFORMATION) failed");
+            let mut start = 0usize;
+            let status = NtQueryInformationThread(
+                h,
+                START_ADDR_CLASS,
+                (&raw mut start).cast(),
+                size_of::<usize>() as u32,
+                std::ptr::null_mut(),
+            );
+            CloseHandle(h);
+            assert!(status >= 0, "NtQueryInformationThread failed with status {status:#x}");
+            assert_ne!(start, 0, "Win32StartAddress was 0");
+            let mut cache = HashMap::new();
+            let module = module_basename_for(start, &mut cache);
+            assert!(!module.is_empty(), "module basename should resolve for current thread");
+        }
     }
 }

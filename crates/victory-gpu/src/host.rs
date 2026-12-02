@@ -3072,6 +3072,10 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Aliased dynamic CBV slots (`@cbv_dedup=1`): primary `(heap, slot)` ->
+    /// additional `(heap, slot)`s sharing the same `Step::Fill` upload bytes so
+    /// `card_steps` redirects every alias slot if a GPU flight wrote the source.
+    cbv_aliases: std::collections::HashMap<(usize, u32), Vec<(usize, u32)>, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -3121,6 +3125,7 @@ impl Deferred {
         self.refreshed.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.cbv_aliases.clear();
         self.textures.clear();
         self.writes.clear();
         self.backs.clear();
@@ -8488,6 +8493,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        let _pp = crate::prep_parts::Scope::plain(crate::prep_parts::Part::RecClose);
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.emu_slots_restore();
@@ -8534,7 +8540,10 @@ impl HostList {
         let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        let found = coming.wait();
+        let found = {
+            let _pp = crate::prep_parts::Scope::plain(crate::prep_parts::Part::RecCloseWait);
+            coming.wait()
+        };
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
         deferred
@@ -9331,6 +9340,13 @@ impl HostList {
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+    }
+
+    /// Registers `alias` as sharing the constant upload of `primary` so
+    /// `card_steps` redirects `alias` too if a GPU flight wrote the source
+    /// (`@cbv_dedup=1`).
+    pub(crate) fn defer_constant_alias(&self, primary: (usize, u32), alias: (usize, u32)) {
+        self.deferred().cbv_aliases.entry(primary).or_default().push(alias);
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
@@ -12150,6 +12166,7 @@ impl Meter {
             crate::shadow::back_line(frames);
             crate::prep_parts::line(frames);
             crate::thread_cpu::line(frames);
+            crate::draw::task18_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {

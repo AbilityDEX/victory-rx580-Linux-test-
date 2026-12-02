@@ -761,12 +761,28 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
+        if op == Plain::SYNC as u64 {
+            let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecBarriers);
+            if run_plain(op, list, w) {
+                continue;
+            }
+        } else if op == Plain::COPY_BUFFER as u64
+            || op == Plain::COPY_RESOURCE as u64
+            || op == Plain::COPY_RESOURCE_X as u64
+            || op == Plain::COPY_MEMORY as u64
+            || op == Plain::RESOLVE as u64
+        {
+            let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecCopies);
+            if run_plain(op, list, w) {
+                continue;
+            }
+        } else if run_plain(op, list, w) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecReset);
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
@@ -776,9 +792,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 closed = true;
             }
             BARRIER => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecBarriers);
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecBarriers);
                 #[cfg(windows)]
                 {
                     let need = match w[0] >> 32 {
@@ -807,6 +825,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
             }
             TARGETS => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecTargets);
                 let mut handles = [0u64; 8];
                 let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
                 for (k, h) in handles.iter_mut().enumerate().take(n) {
@@ -818,6 +837,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
             }
             CLEAR_RTV => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecCopies);
                 super::clear_rtv(
                     list,
                     w[1..].as_ptr() as u64,
@@ -827,6 +847,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             CLEAR_DSV => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecCopies);
                 super::clear_dsv(
                     list,
                     w[3..].as_ptr() as u64,
@@ -838,6 +859,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             COPY_TEXTURE => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecCopies);
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
                 super::copy_texture_region(

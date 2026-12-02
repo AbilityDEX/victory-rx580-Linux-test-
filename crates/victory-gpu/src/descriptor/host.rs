@@ -3550,6 +3550,157 @@ impl HostHeap {
         self.keep(index, holds.then(|| buffer.clone()));
     }
 
+    /// Per-list epoch-guarded CBV cache hit (`@cbv_dedup=1`): if `(heap_ptr,
+    /// address, size)` was already created in this `(recording, epoch)` on this
+    /// thread, copies its cached CBV + raw-twin staging descriptors into `index`
+    /// (batched via `batch`) and returns `Some(primary_slot)` so the caller skips
+    /// scratch allocation, `defer_constants`, and both D3D12 `Create*View` calls.
+    pub(crate) fn try_listed_constant(
+        &self,
+        recording: u64,
+        epoch: u64,
+        heap_ptr: usize,
+        address: u64,
+        size: u32,
+        index: u32,
+        mut batch: Option<&mut DescCopyBatch>,
+    ) -> Option<u32> {
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let twins = self.twins.get(index as usize).is_some();
+        LIST_CBVS.with(|cell| {
+            let cbvs = cell.borrow();
+            let cbvs = cbvs.as_ref().filter(|c| c.recording == recording && c.epoch == epoch)?;
+            let entry = cbvs.map.get(&(heap_ptr, address, size))?;
+            if let Some(b) = batch.as_deref_mut() {
+                self.note_written(index);
+                b.push(self.cpu(index), cbvs.slot(entry.at));
+                if entry.has_twin && twins {
+                    let raw_idx = self.raw + index;
+                    self.note_written(raw_idx);
+                    b.push(self.cpu(raw_idx), cbvs.slot(entry.at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+            } else {
+                self.copy_from(index, cbvs.slot(entry.at));
+                if entry.has_twin && twins {
+                    self.copy_from(self.raw + index, cbvs.slot(entry.at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+            }
+            self.keep_ref(index, holds.then_some(&entry.buffer));
+            Some(entry.primary_slot)
+        })
+    }
+
+    /// Per-list epoch-guarded CBV creation (`@cbv_dedup=1`): creates the CBV and
+    /// raw twin directly into this thread's `LIST_CBVS` staging heap, queues
+    /// their copies into `batch`, and caches `(heap_ptr, address, size)` for
+    /// subsequent draws in the same `(recording, epoch)`. Falls back to
+    /// [`HostHeap::constant_at`] if `LIST_CBVS` is full.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn constant_at_listed(
+        &self,
+        recording: u64,
+        epoch: u64,
+        heap_ptr: usize,
+        address: u64,
+        size: u32,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        mut batch: Option<&mut DescCopyBatch>,
+    ) {
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: constant_bytes(size),
+        };
+        let twins = self.twins.get(index as usize).is_some();
+        let has_twin = twins && self.twin(index).is_some() && desc.SizeInBytes > 0;
+        let cached = LIST_CBVS.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            if opt.is_none() {
+                *opt = ListCbvs::new();
+            }
+            let cbvs = opt.as_mut()?;
+            if cbvs.recording != recording || cbvs.epoch != epoch {
+                cbvs.recording = recording;
+                cbvs.epoch = epoch;
+                cbvs.next = 0;
+                cbvs.map.clear();
+            }
+            if cbvs.next + 2 > ListCbvs::SLOTS {
+                return None;
+            }
+            let at = cbvs.next;
+            cbvs.next += 2;
+            let cbv_dst = cbvs.slot(at);
+            // SAFETY: non-shader-visible CPU descriptor heap owned by this thread.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), cbv_dst) };
+            if has_twin {
+                // SAFETY: live scratch buffer holding the range.
+                let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+                let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: first,
+                            NumElements: desc.SizeInBytes / 4,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                // SAFETY: live buffer and non-shader-visible CPU descriptor slot.
+                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), cbvs.slot(at + 1)) };
+            }
+            if let Some(b) = batch.as_deref_mut() {
+                self.note_written(index);
+                b.push(self.cpu(index), cbv_dst);
+                if has_twin {
+                    let raw_idx = self.raw + index;
+                    self.note_written(raw_idx);
+                    b.push(self.cpu(raw_idx), cbvs.slot(at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+            } else {
+                self.copy_from(index, cbv_dst);
+                if has_twin {
+                    self.copy_from(self.raw + index, cbvs.slot(at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+            }
+            cbvs.map.insert(
+                (heap_ptr, address, size),
+                ListCbvEntry {
+                    primary_slot: index,
+                    at,
+                    has_twin,
+                    buffer: buffer.clone(),
+                },
+            );
+            Some(())
+        });
+        if cached.is_some() {
+            self.keep_ref(index, holds.then_some(buffer));
+        } else {
+            self.constant_at(index, buffer, gpu, size);
+        }
+    }
+
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
     /// one) show the constant buffer of `size` bytes at `gpu` of `buffer`
     /// (title memory in place) with nothing copied: its raw twin a raw view
@@ -6877,6 +7028,68 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    static LIST_CBVS: std::cell::RefCell<Option<ListCbvs>> = const { std::cell::RefCell::new(None) };
+}
+
+struct ListCbvEntry {
+    primary_slot: u32,
+    at: u32,
+    has_twin: bool,
+    buffer: ID3D12Resource,
+}
+
+/// Per-thread non-shader-visible descriptor staging heap for deduplicated CBVs
+/// within a `(recording, list_epoch)` (`@cbv_dedup=1`).
+struct ListCbvs {
+    recording: u64,
+    epoch: u64,
+    heap: ID3D12DescriptorHeap,
+    step: usize,
+    start: usize,
+    next: u32,
+    map: std::collections::HashMap<(usize, u64, u32), ListCbvEntry, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+impl ListCbvs {
+    const SLOTS: u32 = 4096;
+
+    fn new() -> Option<ListCbvs> {
+        let host = host()?;
+        // SAFETY: plain non-shader-visible CPU descriptor heap creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(ListCbvs {
+                recording: 0,
+                epoch: 0,
+                heap,
+                step,
+                start,
+                next: 0,
+                map: Default::default(),
+            })
+        }
+    }
+
+    #[inline]
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        debug_assert!(i < Self::SLOTS && !windows::core::Interface::as_raw(&self.heap).is_null());
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    }
+}
+
+/// Whether per-list epoch-guarded CBV scratch & descriptor deduplication is
+/// active (`VICTORY_CBV_DEDUP=1` or live `@cbv_dedup=1`; default OFF).
+pub(crate) fn cbv_dedup_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::CbvDedup, "VICTORY_CBV_DEDUP")
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
