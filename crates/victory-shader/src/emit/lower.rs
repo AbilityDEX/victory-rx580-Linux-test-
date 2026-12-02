@@ -2249,6 +2249,27 @@ thread_local! {
     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_exact_lds`].
     static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_mesh_wave32`].
+    static MESH_FORCE_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` forcing emulated `wave64` mesh shaders on `WaveLaneCountMax == 32` hosts
+/// onto the full wave64->wave32 lowering path (`MaskData::Console`, `exchange`, `halves`,
+/// `split_lds`, `WaveSize(32)`) instead of the wave-independent `GabeGTA6`/native-mesh
+/// fast path (`MaskData::None`, `WaveSize = None`, `lane = flat & 63`).
+pub(super) fn with_mesh_wave32<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MESH_FORCE_WAVE32.set(self.0);
+        }
+    }
+    let _restore = Restore(MESH_FORCE_WAVE32.replace(true));
+    f()
+}
+
+pub(super) fn mesh_force_wave32() -> bool {
+    MESH_FORCE_WAVE32.get()
 }
 
 /// Runs `f` while lowering a wave64 compute program folded onto 32-lane waves
@@ -2765,9 +2786,26 @@ impl<'a> Lower<'a> {
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<Option<u32>> = None;
         let mut group_sync_slot: Option<u32> = None;
+        // On WaveLaneCountMax == 32 hosts (Pascal), emulated mesh shaders first try the
+        // wave-independent `GabeGTA6`/native-mesh fast path (`WaveSize = None`,
+        // `console_lanes = false`, `MaskData::None`, `lane_index() = mesh_thread() & 63`)
+        // so standard mesh shaders using only `v_mbcnt(-1, 0)` / `uniform_test` / explicit
+        // `s_barrier` LDS avoid wave_base & split_lds overhead completely. If a mesh shader
+        // uses real cross-lane ops (`ballot`, `v_readlane`, `ds_permute`, etc.), Pass 1
+        // returns `Unsupported` and `emit_forms` retries with `with_mesh_wave32` (full
+        // wave64->wave32 lowering); barrier-less intra-wave LDS enters wave32 lowering directly.
+        let barrierless_mesh_lds = matches!(&x.native.io, StageIo::Ms(ms) if emu_mesh && x.native.wave64 && ms.lds_bytes > 0 && ms.threads <= 64)
+            && !insts().any(|i| i.name() == "s_barrier");
+        let emu_mesh_fast = emu_mesh
+            && host_max_wave() == 32
+            && matches!(x.native.io, StageIo::Ms(_))
+            && !MESH_FORCE_WAVE32.get()
+            && !barrierless_mesh_lds;
         let compute_like = match &x.native.io {
             StageIo::Cs(cs) => Some((cs.threads, cs.lds_bytes() / 4, false)),
-            StageIo::Ms(ms) if emu_mesh => Some(([ms.threads, 1, 1], ms.lds_bytes.div_ceil(4), true)),
+            StageIo::Ms(ms) if emu_mesh && !emu_mesh_fast => {
+                Some(([ms.threads, 1, 1], ms.lds_bytes.div_ceil(4), true))
+            }
             _ => None,
         };
         if let Some((threads, lds_dwords, is_emu_mesh)) = compute_like {
@@ -3057,6 +3095,10 @@ impl<'a> Lower<'a> {
             };
             mesh_info = Some(mesh);
             if emu_mesh {
+                if emu_mesh_fast {
+                    s.threads = Some([ms.threads, 1, 1]);
+                    s.lds_dwords = ms.lds_bytes.div_ceil(4);
+                }
                 let vectors = |els: &[SigElement]| {
                     els.iter()
                         .filter_map(|e| e.row)
@@ -3253,7 +3295,7 @@ impl<'a> Lower<'a> {
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
-                HwStage::Ms if emu_mesh => MaskData::Console,
+                HwStage::Ms if emu_mesh && !emu_mesh_fast => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
                 _ => MaskData::None,
             },
@@ -6702,10 +6744,10 @@ impl<'a> Lower<'a> {
     /// the console's wave size (lanes are thread ids in group order there).
     /// Pixel lanes match only within a quad.
     fn cross_lane(&mut self, quad: bool) -> Result<(), Why> {
-        if self.mesh_info.is_some() && self.mesh_emu.is_none() {
-            // shortcut: no wave size for mesh shaders in SM 6.6, so host
-            // lanes cannot follow the console's; emulate through group-shared
-            // memory if mesh programs turn out to need these.
+        if self.mesh_info.is_some() && !(self.mesh_emu.is_some() && self.console_lanes) {
+            // shortcut: no wave size for mesh shaders in SM 6.6 (or in the
+            // wave-independent emulated-mesh fast path, which falls back to
+            // `with_mesh_wave32` when a mesh shader actually uses cross-lane ops).
             return Err("a cross-lane operation in a mesh shader");
         }
         if self.s.threads.is_none() && !(quad && self.s.pixel) {
@@ -14957,6 +14999,36 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(eff_guard);
             let flat = self.mesh_thread();
             let c = self.cur;
+            // On wave32 hosts, match native mesh and GabeGTA6 by culling any
+            // primitive whose 9-bit corner index references a vertex past
+            // `min(max_vertices, threads)` instead of clamping to `max_vertices - 1`
+            // in the pass-through VS.
+            let stored = if host_max_wave() == 32
+                && let Some(written) = self.mesh_info.map(|m| {
+                    m.max_vertices
+                        .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
+                })
+            {
+                let z = self.s.m.i32(0);
+                let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+                let mask9 = self.s.m.i32(0x1FF);
+                let lim = self.s.m.i32(written);
+                for k in 0..3u32 {
+                    let i = if k == 0 {
+                        x
+                    } else {
+                        let sh = self.s.m.i32(10 * k);
+                        self.s.m.bin(c, Bin::LShr, x, sh)
+                    };
+                    let i = self.s.m.bin(c, Bin::And, i, mask9);
+                    let past = self.s.m.cmp(c, pred::IUGE, i, lim);
+                    culled = self.s.m.bin(c, Bin::Or, culled, past);
+                }
+                let cull_word = self.s.m.i32(0x8000_0000);
+                self.s.m.select(c, culled, cull_word, x)
+            } else {
+                x
+            };
             let k2 = self.s.m.i32(2);
             let byte = self.s.m.bin(c, Bin::Shl, flat, k2);
             let addr = self.s.m.bin(c, Bin::Add, group_base, byte);
@@ -14972,7 +15044,7 @@ impl<'a> Lower<'a> {
                 Attr::NoUnwind,
                 void,
                 140,
-                &[out_uav, addr, iu, x, iu, iu, iu, mask, al],
+                &[out_uav, addr, iu, stored, iu, iu, iu, mask, al],
             );
             self.end_guarded(at, &[]);
             return Ok(());

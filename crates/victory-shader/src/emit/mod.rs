@@ -914,11 +914,16 @@ fn emit(
     let r = emit_split(c, native, p, st, io, res);
     let needs_last_resort = matches!(&r, Err(ShaderError::Unsupported { .. }))
         || (track_w32 && matches!(&r, Ok((_, Some(64)))));
-    if needs_last_resort && track_w32 && !skipped && lds_lockstep_enabled()
-        && let Ok(shader) = lds_lockstep(c, native, p)
-    {
-        record_lowered();
-        return Ok(shader);
+    if needs_last_resort && track_w32 && !skipped && lds_lockstep_enabled() {
+        let lockstep = if is_emu_ms {
+            lower::with_mesh_wave32(|| lds_lockstep(c, native, p))
+        } else {
+            lds_lockstep(c, native, p)
+        };
+        if let Ok(shader) = lockstep {
+            record_lowered();
+            return Ok(shader);
+        }
     }
     // `VICTORY_WAVE_WIDE=last` (default on wave32 hosts): a compute or emulated-mesh
     // program every earlier form and threading retry left refused or at 64 lanes, tried
@@ -936,7 +941,12 @@ fn emit(
             }
         }
         let _restore = Restore(WIDE_LAST.replace(true));
-        if let Ok((shader, wave)) = emit_forms(c, native, p, st, io, res)
+        let last_try = if is_emu_ms {
+            lower::with_mesh_wave32(|| emit_forms(c, native, p, st, io, res))
+        } else {
+            emit_forms(c, native, p, st, io, res)
+        };
+        if let Ok((shader, wave)) = last_try
             && (!track_w32 || wave != Some(64))
         {
             record_lowered();
@@ -1020,6 +1030,18 @@ fn emit_forms(
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
     let is_emu_ms = native.stage == HwStage::Ms && lower::emulate_mesh();
+    // On wave32 hosts, emulated mesh shaders try the wave-independent `GabeGTA6`
+    // fast path first (`WaveSize = None`, `MaskData::None`, `lane = flat & 63`).
+    // If the shader uses real cross-lane ops (`ballot`, `v_readlane`, `ds_permute`,
+    // non-`-1` `v_mbcnt`, etc.), Pass 1 returns `Unsupported`; fall back to the
+    // full wave64->wave32 lowering (`with_mesh_wave32`).
+    if is_emu_ms
+        && lower::host_max_wave() == 32
+        && !lower::mesh_force_wave32()
+        && matches!(&original, Err(ShaderError::Unsupported { .. }))
+    {
+        return lower::with_mesh_wave32(|| emit_forms(c, native, p, st, io, res));
+    }
     let track_w32 = (native.stage == HwStage::Cs || is_emu_ms)
         && native.wave64
         && lower::host_max_wave() == 32;

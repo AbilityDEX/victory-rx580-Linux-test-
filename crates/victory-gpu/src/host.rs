@@ -1322,7 +1322,7 @@ fn create() -> windows::core::Result<Host> {
         );
         if o1.WaveLaneCountMax == 32 {
             let cache_tag = if !mesh_supported {
-                "WAVE32_CS_V4+WAVE32_MS_V1"
+                "WAVE32_CS_V4+WAVE32_MS_V2"
             } else {
                 "WAVE32_CS_V4"
             };

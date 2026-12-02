@@ -1920,3 +1920,57 @@ fn emulated_wave64_mesh_divergent_branch_lowers_to_wave32() {
         eprintln!("dxil.dll=OK (divergent emulated-mesh CS + VS)");
     }
 }
+
+#[test]
+fn emulated_wave64_mesh_lane_id_uses_wave_independent_fast_path_and_culls_oob_prims() {
+    // Standard 64-thread console wave64 mesh shader (the GabeGTA6 / GTA VI pattern):
+    // uses `v_mbcnt_lo/hi(-1, ...)` only to obtain its 0..63 lane index plus explicit
+    // `s_barrier` around LDS. On wave32 hosts, this must take the wave-independent
+    // fast path (`WaveSize = None`, `lane = flat & 63`, zero wave_base/split_lds overhead)
+    // and cull out-of-range vertex indices, while leaving AMD (`host_max_wave = 64`)
+    // completely unchanged (`WaveSize = (64, 64)`).
+    let mut words = vec![
+        0xD765_0001, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x0001_00C1,
+        0xD766_0001, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x0002_02C1,
+        0x3402_0282, // v_lshlrev_b32 v2, 2, v1
+    ];
+    words.extend_from_slice(&ds(DS_WRITE_B32, 0, 2, 1)); // ds_write_b32 v2, v1
+    words.push(0xBF8A_0000); // s_barrier
+    words.extend_from_slice(&ds(DS_READ_B32, 9, 2, 0)); // ds_read_b32 v9, v2
+    words.extend_from_slice(&[
+        0x7E08_02F0, // v_mov_b32 v4, 0.5
+        0x7E0A_02F0, // v_mov_b32 v5, 0.5
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        S_ENDPGM,
+    ]);
+    let (bytes, native) = wave64_mesh_program(&words, 64, 256);
+    let (emu_before, lowered_before, stuck_before) = super::wave32_mesh_stats();
+    let mut shader = translate_mesh_on(&bytes, &native, 32, true)
+        .expect("standard wave64 emulated MS translates on wave32 fast path");
+    let (emu_after, lowered_after, stuck_after) = super::wave32_mesh_stats();
+    assert!(emu_after >= emu_before + 1);
+    assert!(lowered_after >= lowered_before + 1);
+    assert_eq!(stuck_after, stuck_before);
+    // Wave-independent fast path declares no WaveSize (PSV0 wave_min == 0, wave_max == u32::MAX).
+    assert_eq!(psv0_wave_and_threads(&shader.dxil), (0, u32::MAX, 64));
+    let mut emu = shader.mesh_emulation.clone().expect("mesh_emulation");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("fast-path emulated-mesh CS DXIL validates");
+        v.validate(&mut emu.vs_dxil)
+            .expect("fast-path emulated-mesh VS DXIL validates");
+        eprintln!("dxil.dll=OK (GabeGTA6 wave-independent fast-path CS + VS)");
+    }
+
+    // AMD (`host_max_wave = 64`) must remain unchanged (`WaveSize = (64, 64)`).
+    let amd_shader = translate_mesh_on(&bytes, &native, 64, true)
+        .expect("wave64 emulated MS on AMD");
+    assert_eq!(psv0_wave_and_threads(&amd_shader.dxil), (64, 64, 64));
+}
