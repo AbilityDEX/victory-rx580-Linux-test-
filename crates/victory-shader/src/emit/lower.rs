@@ -464,6 +464,8 @@ struct Lower<'a> {
     /// Last LDS access direction in the current block (`Some(false)` = read, `Some(true)` = write),
     /// to skip redundant per-wave meets between consecutive LDS reads in one block.
     lds_run: Option<bool>,
+    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
+    every_lane: Option<Vec<bool>>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2242,6 +2244,37 @@ thread_local! {
     static HALF_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_spillable_meets`].
     static SPILL_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_folded`].
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_exact_lds`].
+    static EXACT_LDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` while lowering a wave64 compute program folded onto 32-lane waves
+/// ([`crate::fold`]: two console lanes per host lane).
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FOLDED.set(self.0);
+        }
+    }
+    let _restore = Restore(FOLDED.replace(true));
+    f()
+}
+
+/// Lowers a folded program ([`with_folded`]) with its LDS accesses ordered across
+/// the host wave's lanes (`VICTORY_EXACT64`): a group barrier before each LDS access
+/// in blocks every lane runs, and an LDS fence (`barrier(8)`) in divergent blocks.
+pub(super) fn with_exact_lds<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXACT_LDS.set(self.0);
+        }
+    }
+    let _restore = Restore(EXACT_LDS.replace(true));
+    f()
 }
 
 /// The host's group-shared memory, in dwords (32 KiB).
@@ -2911,6 +2944,19 @@ impl<'a> Lower<'a> {
                 );
             }
         }
+        // `with_exact_lds` (`VICTORY_EXACT64`): a folded 64->32 wave program runs as a single
+        // 32-lane host warp, so `group <= 32` skipped `split_lds`. Order its LDS accesses across
+        // lanes with a group barrier in `all_lane_blocks` and an LDS fence in divergent blocks.
+        if FOLDED.get()
+            && EXACT_LDS.get()
+            && s.lds_dwords > 0
+            && !split_lds
+            && let Some(all) = all_lane_blocks(x.st)
+        {
+            split_lds = true;
+            let n = all.len();
+            lds_meet = Some((all, vec![(false, false); n]));
+        }
         // Per-wave rendezvous counters (one dword pair per console wave, reused across all
         // meet sites) behind the program's LDS. When guest LDS is at 32 KiB and `SPILL_MEETS`
         // is active, translator-private words spill into `SLOT_WAVE_SCRATCH` instead.
@@ -3242,6 +3288,7 @@ impl<'a> Lower<'a> {
             group_all,
             sync_block: 0,
             lds_run: None,
+            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             mesh_info,
             mesh_emu,
         }
@@ -5260,7 +5307,11 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
+            || self
+                .every_lane
+                .as_ref()
+                .is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
         if !self.x.st.active.contains(&lo) && !whole {
             // Bits taken out of a register that joins a lane mask and data,
             // lowered as the number it is (the ray tracer's SGPRs, reused
@@ -7617,33 +7668,42 @@ impl<'a> Lower<'a> {
         if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
-            // the two host waves of a console wave meet before each LDS access: what the other
-            // half wrote is visible, and what it still reads is not overwritten. Consecutive
-            // reads in one block already saw earlier writes at the first read.
-            let write = !name.starts_with("ds_read");
-            let owed = !self.half_meet || write || self.lds_run != Some(false);
-            if owed {
-                if let Some(limit) = self.retiring_limit
-                    && (0x20c4..0x2190).contains(&inst.machine.offset)
-                    && !self.reached_by_group()
-                {
-                    let both = self
-                        .reduction_overlap(limit, true)
-                        .map_err(|why| unsupported(inst.machine.offset, why))?;
-                    let guarded = self.begin_guarded(Some(both));
-                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
-                    self.end_guarded(guarded, &[]);
-                    let mode = self.s.m.i32(8);
-                    self.s
-                        .op(self.cur, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[mode]);
-                } else {
-                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+            if FOLDED.get()
+                && EXACT_LDS.get()
+                && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b])
+            {
+                // (`with_exact_lds`: where not every lane runs, an LDS fence; no group wait)
+                let (fence, void) = (self.s.m.i32(8), self.s.t.void);
+                self.s
+                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
+                // the two host waves of a console wave meet before each LDS access: what the other
+                // half wrote is visible, and what it still reads is not overwritten. Consecutive
+                // reads in one block already saw earlier writes at the first read.
+                let write = !name.starts_with("ds_read");
+                let owed = !self.half_meet || write || self.lds_run != Some(false);
+                if owed {
+                    if let Some(limit) = self.retiring_limit
+                        && (0x20c4..0x2190).contains(&inst.machine.offset)
+                        && !self.reached_by_group()
+                    {
+                        let both = self
+                            .reduction_overlap(limit, true)
+                            .map_err(|why| unsupported(inst.machine.offset, why))?;
+                        let guarded = self.begin_guarded(Some(both));
+                        self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                        self.end_guarded(guarded, &[]);
+                        let mode = self.s.m.i32(8);
+                        self.s
+                            .op(self.cur, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[mode]);
+                    } else {
+                        self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                    }
                 }
-            }
-            if self.half_meet {
-                self.lds_run = Some(write);
+                if self.half_meet {
+                    self.lds_run = Some(write);
+                }
             }
         }
         // The structure builder's threads take turns through atomics (a tree
@@ -15395,7 +15455,8 @@ impl<'a> Lower<'a> {
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
+        let folded = FOLDED.get();
+        let mut work: Vec<Value> = if strict || folded {
             self.read_phis.iter().copied().collect()
         } else {
             Vec::new()
@@ -15405,7 +15466,8 @@ impl<'a> Lower<'a> {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                let taken = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
+                if taken && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
                     work.push(a);
                 }
             }

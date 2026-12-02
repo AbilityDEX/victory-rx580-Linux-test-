@@ -190,3 +190,19 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
   - `cargo test -p victory-gpu --lib -- switch::tests thread_cpu::tests shader_cache::tests thread_tests`: **12/12 passed** (including `wave_scratch_checks_grid_before_allocating`).
   - All **8/8** extracted NVIDIA refused compute shaders verified: **8/8 `WaveSize=(32, 32)` `dxil.dll=OK`** on wave32 AND **8/8 `WaveSize=(64, 64)` `dxil.dll=OK`** on wave64/AMD.
   - Release `victory.exe`: `13,463,040` bytes, SHA256 `3D0E1D9454CB0F16CB8999A953DF19E38E6780536CD151DAE2FA9DD48F4B2374`.
+
+
+### Task 23 Addendum 2 — Wave32-Only `VIctory-SandBar` `EXACT64` Wave64 Folding & Reflection Skip-List Port
+- **Scope**: Inspected `SandBar-developer/VIctory-SandBar` (`5f025e36`, `4ce2d709`, `aebf9cec`, `88847b20`/`d05adec2`/`41e4cd1c`) and ported the wave32-only `crate::fold` + `VICTORY_EXACT64` ordered-LDS folding stack. AMD (`WaveLaneCountMax == 64`) output and shader caches remain **100% byte-identical** (`TRANSLATOR_VERSION` and `shader_cache::FORMAT` untouched).
+- **Changes**:
+  1. **Wave64 -> Wave32 2-lanes-per-host-lane folder (`crates/victory-shader/src/fold.rs`, `gfx10/mod.rs`, `gfx10/fields.rs`, `ir.rs`)**: Ported `fold::fold`, `gfx10::opcode`, `Instruction::vgpr_base`, `Fields::move_vgprs`, `ir::MAX_VGPRS`, `ir::machine_effects`, and `vgpr_bases` application in `ir::build`.
+  2. **`VICTORY_EXACT64` with ordered LDS (`emit/lower.rs`, `emit/mod.rs`; `4ce2d709` + `5f025e36`)**: Added `with_folded`, `with_exact_lds`, `every_lane`, folded mask-phi join handling in `fill_phis`, and `WIDE_SKIP_DEFAULT` (the 20 reflection & screen-probe compute hashes including `CS_TemporalResolve2_Opaque` `71883e40620a567a`, `CS_RayPrePass_Opaque_SSR` `7168dd781ca7efb9`, `CS_TemporalResolve1_Alpha` `34992f2b65a789a5` that wrote green floors/glitter under `widen` or specks/grey wash without LDS barriers). Default ON on wave32 hosts (`VICTORY_EXACT64=0` disables); also serves as final exact wave32 fallback if `lds_lockstep` + `WIDE_LAST` cannot lower a shader.
+  3. **Comparison notes**:
+     - `02384a60fda6f2d0` (`aebf9cec`): Confirmed decal heap defragmentation (`CS_DefragHeap_ComputeRelocations`), already lowered to exact wave32 (`WaveSize=(32, 32)`, `dxil.dll=OK`) via `with_half_meets` in `4b7f30bc`.
+     - `VICTORY_POOL_COHERENT` (`d05adec2`/`41e4cd1c`/`88847b20`): Specific to SandBar's `arena/mirror.rs` (`VICTORY_POOL_BACK=0`), which does not exist in `victory-simo-fpswave` (uses `shadow.rs`/`wc.rs`/`inplace.rs`); not applicable as a direct port.
+  4. **Wave32-only cache key**: Bumped wave32-only tag `WAVE32_CS_V3` -> `WAVE32_CS_V4` and mixed `VICTORY_EXACT64`, `VICTORY_WAVE_WIDE_FALLBACK_SKIP`, `VICTORY_WAVE_FOLDED` strictly inside `if host_cfg[0] == 32` (`shader_cache.rs`, `host.rs`).
+- **Credits**: `SandBar-developer/VIctory-SandBar` (`SandBar-developer`, `trustno1-coder`).
+- **Verification**:
+  - `cargo test -p victory-shader --lib -- wave64_tests ir::tests cost::tests fold::tests`: **40/40 passed** (0 warnings), including `exact64_list_and_wide_skip_defaults_work` and `folded_with_exact_lds_translates_and_validates` (`PSV0 WaveSize=(32, 32)`, `threads_x=32`, `dxil.dll=OK`).
+  - `cargo test -p victory-gpu --lib -- switch::tests thread_cpu::tests shader_cache::tests thread_tests`: **12/12 passed**.
+  - Release `victory.exe`: `13,579,776` bytes, SHA256 `82C3E353DF78472DAA6BCCE375F1A2D7EDC32EFB1DC0D699F6BF0F3086E6A6C3`.

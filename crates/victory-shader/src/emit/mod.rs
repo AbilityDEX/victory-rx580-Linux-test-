@@ -625,6 +625,179 @@ fn wave_wide_last_enabled() -> bool {
         && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v == "last")
 }
 
+/// Reflection and indirect-light screen-probe compute shaders (`sr_tracing:CS_RayPrePass_Opaque_SSR`,
+/// `sr_denoising:CS_TemporalResolve*`, screen probes) that corrupt glossy surfaces under the
+/// wave-wide or approximate local-wave forms (SandBar `WIDE_SKIP_DEFAULT`). On wave32 hosts,
+/// these skip `widen`/approximate local waves and use exact wave64 folding with ordered LDS
+/// ([`exact64`], `VICTORY_EXACT64`).
+const WIDE_SKIP_DEFAULT: [&str; 20] = [
+    "068786c4b7e04851", "0ffd3b911e35e7d0", "1069ceb574bc92ca", "34992f2b65a789a5", "3c9d23fa83d63d43",
+    "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "7168dd781ca7efb9", "71883e40620a567a",
+    "780546beec578f2c", "81c535cf85fd9fd5", "cdaa46da629ca631",
+    // Indirect light screen probes.
+    "0f9382de73901605", "5964b734c70b91eb", "be1e7049f0bd75d0", "c44697c4f620d86e", "ca91c1392fd098a4",
+    "d5f6125b52723fc9", "f76abe011ea678b3",
+];
+
+/// Whether the shader on this thread ([`with_shader`]) is in `VICTORY_WAVE_WIDE_FALLBACK_SKIP`
+/// (unset: [`WIDE_SKIP_DEFAULT`]; empty: none).
+fn wide_fallback_skipped() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_WAVE_WIDE_FALLBACK_SKIP") {
+        Err(_) => WIDE_SKIP_DEFAULT.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v
+            .split([',', '+'])
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect(),
+    });
+    !list.is_empty()
+        && SHADER.with_borrow(|hash| {
+            !hash.is_empty() && list.iter().any(|prefix| hash.starts_with(prefix.as_str()))
+        })
+}
+
+/// Parses `VICTORY_EXACT64`: unset or `"1"` = all (default ON on wave32); `""` or `"0"` = off;
+/// else comma/plus-separated hash prefixes.
+fn exact64_list(v: Option<&str>) -> Option<Vec<String>> {
+    match v.map(str::trim) {
+        None | Some("1") => Some(Vec::new()),
+        Some("" | "0") => None,
+        Some(list) => Some(
+            list.split([',', '+'])
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+        ),
+    }
+}
+
+/// Whether `VICTORY_EXACT64` is enabled on this host (for startup logging).
+pub fn exact64_default_on() -> bool {
+    lower::host_max_wave() == 32
+        && exact64_list(std::env::var("VICTORY_EXACT64").ok().as_deref()).is_some()
+}
+
+/// Whether the shader on this thread may use `VICTORY_EXACT64` (exact wave64 fold with
+/// ordered LDS via [`lower::with_exact_lds`]). Strictly wave32-only.
+fn exact64() -> bool {
+    if lower::host_max_wave() != 32 {
+        return false;
+    }
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    let Some(list) = LIST.get_or_init(|| exact64_list(std::env::var("VICTORY_EXACT64").ok().as_deref())) else {
+        return false;
+    };
+    list.is_empty()
+        || SHADER.with_borrow(|hash| {
+            !hash.is_empty() && list.iter().any(|prefix| hash.starts_with(prefix.as_str()))
+        })
+}
+
+fn shares_lanes(i: &ir::Inst) -> bool {
+    let n = i.name();
+    n == "s_barrier"
+        || matches!(i.fields, crate::gfx10::Fields::Ds { .. })
+            && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+}
+
+fn wave_wide_branches(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+    if !p.blocks.iter().flat_map(|b| &b.insts).any(shares_lanes) {
+        return std::collections::HashSet::new();
+    }
+    (0..p.blocks.len())
+        .filter(|&b| st.wave_any.get(b).copied().flatten().is_some())
+        .collect()
+}
+
+fn widens_exec(native: &NativeProgram) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let code = native.patched_code();
+    let Ok(list) = crate::gfx10::decode(&code) else {
+        return false;
+    };
+    list.iter().any(|i| {
+        let Some(name) = i.name() else { return false };
+        let Fields::Sop { dst, src, .. } = i.fields(true) else {
+            return false;
+        };
+        src.iter().any(|s| matches!(s, Operand::Const(193)))
+            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
+    })
+}
+
+/// Folds a console wave64 compute program into a wave32 program (two console lanes per host
+/// lane, [`crate::fold`]) and lowers it through the normal exact wave32 path.
+fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader, ShaderError> {
+    let (f, info) = crate::fold::fold(native).map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    if why {
+        wave_why!(
+            "WAVE64-FOLD {} console VGPRs, {} host threads per group, {} bytes of code",
+            info.console_vgprs,
+            info.host_threads,
+            f.code.len()
+        );
+    }
+    let p = crate::spill::build(&f)?;
+    let exec_branches: std::collections::HashSet<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            matches!(b.exit, ir::Exit::Branch { .. })
+                && b.insts
+                    .last()
+                    .is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let wide_exec = |what: &str| {
+        if why {
+            wave_why!("WAVE64-FOLD {what}: {} EXEC branches taken wave-wide", exec_branches.len());
+        }
+        match structure::structure_wide(&p, &exec_branches) {
+            Ok(st) => {
+                let more = wave_wide_branches(&p, &st);
+                if more.is_subset(&exec_branches) {
+                    Ok(st)
+                } else {
+                    let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                    if why {
+                        wave_why!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", all.len());
+                    }
+                    structure::structure_wide(&p, &all)
+                }
+            }
+            e => e,
+        }
+    };
+    let st = if widens_exec(native) {
+        wide_exec("EXEC set to every lane again")
+    } else {
+        match structure::structure(&p) {
+            Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => {
+                wide_exec("lane conditions too large")
+            }
+            Ok(st) => {
+                let wide = wave_wide_branches(&p, &st);
+                if wide.is_empty() {
+                    Ok(st)
+                } else {
+                    if why {
+                        wave_why!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", wide.len());
+                    }
+                    structure::structure_wide(&p, &wide)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &f)?;
+    let st = st?;
+    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+}
+
 const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
 
 /// Emits a program whose earlier stages already ran.
@@ -690,10 +863,12 @@ fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let track_w32 = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+    let skipped = wide_fallback_skipped() && !wide_on;
     let r = emit_split(c, native, p, st, io, res);
     let needs_last_resort = matches!(&r, Err(ShaderError::Unsupported { .. }))
         || (track_w32 && matches!(&r, Ok((_, Some(64)))));
-    if needs_last_resort && track_w32 && lds_lockstep_enabled()
+    if needs_last_resort && track_w32 && !skipped && lds_lockstep_enabled()
         && let Ok(shader) = lds_lockstep(c, native, p)
     {
         WAVE32_CS_LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -702,7 +877,7 @@ fn emit(
     // `VICTORY_WAVE_WIDE=last` (default on wave32 hosts): a compute program every earlier
     // form and threading retry left refused or at 64 lanes, tried once more with wave-wide
     // branches so programs already handled by barrier-free forms are never touched.
-    if needs_last_resort && native.stage == HwStage::Cs && wave_wide_last_enabled() {
+    if needs_last_resort && !skipped && native.stage == HwStage::Cs && wave_wide_last_enabled() {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -716,6 +891,22 @@ fn emit(
             if track_w32 {
                 WAVE32_CS_LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            return Ok(shader);
+        }
+    }
+    // Final exact wave32 rescue (`VICTORY_EXACT64`): fold 64 console lanes onto 32 host lanes
+    // with ordered LDS (`with_exact_lds`) if every other form left the shader refused/wave64.
+    if needs_last_resort && track_w32 && exact64() {
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let res_fold = lower::with_exact_lds(|| folded(c, native, why));
+        if why {
+            match &res_fold {
+                Ok(_) => wave_why!("WAVE64-RETRY folded exactly (VICTORY_EXACT64, fallback): wave Some(32)"),
+                Err(e) => wave_why!("WAVE64-RETRY folded exactly (VICTORY_EXACT64, fallback): {e}"),
+            }
+        }
+        if let Ok(shader) = res_fold {
+            WAVE32_CS_LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(shader);
         }
     }
@@ -890,7 +1081,8 @@ fn emit_forms(
         let multi = matches!(native.io, crate::native::StageIo::Cs(cs)
             if (128..=1024).contains(&cs.threads.iter().product::<u32>())
                 && cs.threads.iter().product::<u32>() % 64 == 0);
-        let pair_default = multi && pair_meetings() && !pair_skipped();
+        let skipped = wide_fallback_skipped() && !wide_on;
+        let pair_default = multi && !skipped && pair_meetings() && !pair_skipped();
         let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
         let mut deep: Option<(ir::Program, structure::Structured, io::Io, resource::Resources)> = None;
         // exact first: each host wave on its own where that is exact (the idiom, every
@@ -908,6 +1100,24 @@ fn emit_forms(
                     if done(&again) {
                         return again;
                     }
+                }
+                // Reflection & screen-probe programs on `WIDE_SKIP_DEFAULT`: fold exactly
+                // with ordered LDS (`VICTORY_EXACT64`), never taking broken `widen` or
+                // approximate local-wave forms.
+                if skipped {
+                    if exact64() {
+                        let r = lower::with_exact_lds(|| folded(c, native, why));
+                        if why {
+                            match &r {
+                                Ok(_) => wave_why!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): wave Some(32) digest {digest_hex}"),
+                                Err(e) => wave_why!("WAVE64-RETRY folded exactly (VICTORY_EXACT64): {e}"),
+                            }
+                        }
+                        if let Ok(shader) = r {
+                            return Ok((shader, Some(32)));
+                        }
+                    }
+                    break;
                 }
                 // Groups of several whole console waves (`128..=1024`) try paired per-wave
                 // rendezvous (`with_half_meets`) before approximate local-wave forms, unless
@@ -983,7 +1193,7 @@ fn emit_forms(
                 }
             }
         }
-        if local_on && !exact_only && !strict {
+        if local_on && !exact_only && !strict && !skipped {
             // Last: every mask and lane read per host wave.
             for (name, f) in forms.iter().chain(std::iter::once(&("without skips, scalars followed", deep.clone()))) {
                 if let Some((p, st, io, res)) = f {
@@ -1002,7 +1212,7 @@ fn emit_forms(
         }
         // `VICTORY_WAVE_WIDE=last` (default on wave32): runs only in [`emit`]'s final pass
         // (`WIDE_LAST`) after every other form, per-lane retry, and lockstep pass failed.
-        if last && !wide_on {
+        if last && !wide_on && !skipped {
             if deep.is_none() && deep_on {
                 deep = form("without skips, scalars followed", ir::without_skips(p, true));
             }

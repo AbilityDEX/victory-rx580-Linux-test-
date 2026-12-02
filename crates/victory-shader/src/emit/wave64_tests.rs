@@ -1622,3 +1622,53 @@ fn with_shader_scopes_hash_and_skips_formula_operation() {
     });
     assert!(!super::pair_skipped());
 }
+
+#[test]
+fn exact64_list_and_wide_skip_defaults_work() {
+    assert_eq!(super::exact64_list(None), Some(vec![]));
+    assert_eq!(super::exact64_list(Some("1")), Some(vec![]));
+    assert_eq!(super::exact64_list(Some("0")), None);
+    assert_eq!(super::exact64_list(Some("")), None);
+    assert_eq!(
+        super::exact64_list(Some("71883E40, 7168dd78+")),
+        Some(vec!["71883e40".to_owned(), "7168dd78".to_owned()])
+    );
+    // Reflection / screen-probe hashes are in WIDE_SKIP_DEFAULT.
+    assert!(!super::wide_fallback_skipped());
+    super::with_shader("71883e40620a567a", || {
+        assert!(super::wide_fallback_skipped());
+    });
+    super::with_shader("02384a60fda6f2d0", || {
+        assert!(!super::wide_fallback_skipped());
+    });
+    // exact64() is strictly wave32-only (false on AMD wave64).
+    let was = lower::TEST_HOST_WAVE.replace(Some(64));
+    assert!(!super::exact64());
+    lower::TEST_HOST_WAVE.set(Some(32));
+    assert!(super::exact64());
+    lower::TEST_HOST_WAVE.set(was);
+}
+
+#[test]
+fn folded_with_exact_lds_translates_and_validates() {
+    // One console wave of 64 threads with divergent LDS read+write folded onto a 32-lane warp
+    // with `with_exact_lds` (`VICTORY_EXACT64`): must emit valid Wave32 DXIL with ordered LDS.
+    let native = flag_program(Some(2));
+    let bytes = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&bytes).expect("test container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let mut shader = lower::with_exact_lds(|| super::folded(&container, &native, false))
+        .expect("folded with exact LDS");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("folded exact64 DXIL validates");
+    }
+    let c = crate::Container::parse(&shader.dxil).expect("dxil container");
+    let psv = c.part(crate::FourCC(*b"PSV0")).expect("PSV0").data;
+    let wave_min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+    let wave_max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+    let threads_x = u32::from_le_bytes(psv[40..44].try_into().unwrap());
+    assert_eq!((wave_min, wave_max), (32, 32));
+    assert_eq!(threads_x, 32);
+}

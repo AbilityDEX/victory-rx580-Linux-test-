@@ -1310,9 +1310,10 @@ fn create() -> windows::core::Result<Host> {
         );
         if o1.WaveLaneCountMax == 32 {
             tracing::info!(
-                cache_tag = "WAVE32_CS_V3",
+                cache_tag = "WAVE32_CS_V4",
                 pair_meet = victory_shader::emit::pair_meetings(),
                 lds_lockstep = victory_shader::emit::lds_lockstep_enabled(),
+                exact64 = victory_shader::emit::exact64_default_on(),
                 wave_retire = std::env::var_os("VICTORY_WAVE_RETIRE").is_none_or(|v| v != "0"),
                 wave_wide = std::env::var("VICTORY_WAVE_WIDE").unwrap_or_else(|_| "last".to_owned()),
                 "wave32 compute lowering active for console wave64 CS (WaveLaneCountMax=32)"

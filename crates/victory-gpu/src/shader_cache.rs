@@ -157,12 +157,15 @@ fn build() -> [u8; 32] {
     // Invalidate pre-fix wave32 compute translations on WaveLaneCountMax=32 hosts
     // (NVIDIA) without touching AMD (`host_cfg[0] == 64`) cache keys or versions.
     if host_cfg[0] == 32 {
-        hash.update(b"WAVE32_CS_V3");
+        hash.update(b"WAVE32_CS_V4");
         for name in [
             "VICTORY_PAIR_MEET",
             "VICTORY_PAIR_MEET_SKIP",
             "VICTORY_LDS_LOCKSTEP",
             "VICTORY_WAVE_RETIRE",
+            "VICTORY_EXACT64",
+            "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
+            "VICTORY_WAVE_FOLDED",
             "VICTORY_MINMAX_NONZERO",
             "VICTORY_MED3_CLAMP",
             "VICTORY_WAVE_STRICT_DIGESTS",
