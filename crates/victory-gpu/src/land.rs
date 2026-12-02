@@ -459,7 +459,9 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
+/// kept for making descriptors (`VICTORY_VIEW_THREADS`, default 4 with this
+/// one for `victory-views`; `VICTORY_RECORD_THREADS` falling back to
+/// `VICTORY_VIEW_THREADS`, default 6 with this one for `victory-records`; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
@@ -471,7 +473,15 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
                 if records { 6usize } else { 4 },
                 |p| if records { p.view_records } else { p.view_make },
             );
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+            let asked = if records {
+                std::env::var("VICTORY_RECORD_THREADS")
+                    .ok()
+                    .and_then(|v| v.trim().parse().ok())
+                    .or_else(|| std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()))
+            } else {
+                std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok())
+            };
+            let threads = asked.unwrap_or(default);
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);

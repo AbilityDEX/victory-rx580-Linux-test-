@@ -621,13 +621,19 @@ const MAKING: u8 = 3;
 /// the first minute and a half of the world ran at 0.5 to 1.6 s a frame,
 /// dropping up to 2,900 draws a frame (run shaders-1).
 /// `VICTORY_PIPELINE_SLOW=0`: in the order the title creates them, as before.
+fn asked_workers() -> Option<usize> {
+    std::env::var("VICTORY_PIPELINE_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
 fn slow_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (worker_count(asked_workers(), std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
         }
     })
 }
@@ -756,13 +762,19 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
+            asked_workers(),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
-        tracing::info!(workers, "pipeline workers");
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let screens = if screens_first() {
+            std::env::var("VICTORY_PIPELINE_SCREEN_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(SCREEN_WORKERS)
+                .min(8)
+        } else {
+            0
+        };
+        tracing::info!(workers, screens, "pipeline workers");
         guard_start();
         for i in 0..workers + screens {
             if spawn_worker(i >= workers) {

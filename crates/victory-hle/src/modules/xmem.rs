@@ -79,21 +79,15 @@ fn processor_only(flags: u64, protect: u32) -> bool {
     flags & GRAPHICS == 1 && protect & GRAPHICS_PROTECTION == 0
 }
 
-/// Whether the v0.2.8 fps-wave defaults pack is enabled at startup (default ON
-/// unless `VICTORY_FPS_WAVE=0` or `@fps_wave=0` in `VICTORY_SKIP_FILE`).
-fn fps_wave_default_on() -> bool {
-    let env_on = std::env::var_os("VICTORY_FPS_WAVE").is_none_or(|v| v != "0");
-    let Some(path) = std::env::var_os("VICTORY_SKIP_FILE").filter(|v| !v.is_empty()) else {
-        return env_on;
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return env_on;
-    };
+/// Parses `@<name>=0|1` from `VICTORY_SKIP_FILE` once at startup.
+fn skip_file_flag(name: &str) -> Option<bool> {
+    let path = std::env::var_os("VICTORY_SKIP_FILE").filter(|v| !v.is_empty())?;
+    let text = std::fs::read_to_string(path).ok()?;
     let mut live: Option<bool> = None;
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix('@') else { continue };
         let Some((k, v)) = rest.split_once('=') else { continue };
-        if k.trim().eq_ignore_ascii_case("fps_wave") {
+        if k.trim().eq_ignore_ascii_case(name) {
             match v.trim() {
                 "1" | "on" | "true" => live = Some(true),
                 "0" | "off" | "false" => live = Some(false),
@@ -101,18 +95,34 @@ fn fps_wave_default_on() -> bool {
             }
         }
     }
-    live.unwrap_or(env_on)
+    live
+}
+
+/// Whether the v0.2.8 fps-wave HOST defaults group is enabled at startup.
+/// Precedence: `@fps_wave_host` > `VICTORY_FPS_WAVE_HOST` > `@fps_wave` >
+/// `VICTORY_FPS_WAVE` > default ON.
+fn fps_wave_host_default_on() -> bool {
+    if let Some(live) = skip_file_flag("fps_wave_host") {
+        return live;
+    }
+    if let Some(v) = std::env::var_os("VICTORY_FPS_WAVE_HOST") {
+        return v != "0";
+    }
+    if let Some(live) = skip_file_flag("fps_wave") {
+        return live;
+    }
+    std::env::var_os("VICTORY_FPS_WAVE").is_none_or(|v| v != "0")
 }
 
 /// `VICTORY_UNWATCHED_CPU` (default ON in v0.2.8 unless `VICTORY_UNWATCHED_CPU=0`,
-/// `VICTORY_FPS_WAVE=0`, or `@fps_wave=0`): processor-only memory
+/// `VICTORY_FPS_WAVE_HOST=0`, or `VICTORY_FPS_WAVE=0`): processor-only memory
 /// ([`processor_only`]) is allocated without `MEM_WRITE_WATCH`, avoiding
 /// kernel write-watch page tracking overhead on CPU-only title heaps.
 fn unwatched_cpu() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("VICTORY_UNWATCHED_CPU") {
         Some(v) => v != "0",
-        None => fps_wave_default_on(),
+        None => fps_wave_host_default_on(),
     })
 }
 

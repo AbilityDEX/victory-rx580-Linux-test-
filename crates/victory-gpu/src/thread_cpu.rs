@@ -158,7 +158,7 @@ fn helper_role(name: &str) -> &str {
         "map"
     } else if n.starts_with("uploads ahead ") {
         "uploads"
-    } else if n == "victory-aside" {
+    } else if n == "victory-aside" || n.starts_with("victory-aside-") {
         "aside"
     } else if n == "victory-meter" {
         "meter"
