@@ -157,7 +157,25 @@ fn build() -> [u8; 32] {
     // Invalidate pre-fix wave32 compute translations on WaveLaneCountMax=32 hosts
     // (NVIDIA) without touching AMD (`host_cfg[0] == 64`) cache keys or versions.
     if host_cfg[0] == 32 {
-        hash.update(b"WAVE32_CS_V2");
+        hash.update(b"WAVE32_CS_V3");
+        for name in [
+            "VICTORY_PAIR_MEET",
+            "VICTORY_PAIR_MEET_SKIP",
+            "VICTORY_LDS_LOCKSTEP",
+            "VICTORY_WAVE_RETIRE",
+            "VICTORY_MINMAX_NONZERO",
+            "VICTORY_MED3_CLAMP",
+            "VICTORY_WAVE_STRICT_DIGESTS",
+            "VICTORY_WAVE_NOLOCAL_DIGESTS",
+            "VICTORY_WAVE_IDIOM_FIRST",
+        ] {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
     }
     *hash.finalize().as_bytes()
 }
@@ -189,7 +207,11 @@ fn key_for(container: &[u8]) -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &key_for(container), container, translate, true)?,
         None => translate(container)?,
@@ -201,7 +223,11 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &key_for(container), container, translate, refresh_in_runs()),
         None => translate(container),

@@ -68,6 +68,15 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// Root UAV `u<SLOT_WAVE_SCRATCH>`: per-dispatch scratch buffer for wave32
+/// lockstep counters and cross-half exchange words when guest LDS is at 32 KiB.
+pub const SLOT_WAVE_SCRATCH: u8 = 251;
+/// Bytes reserved per threadgroup in [`SLOT_WAVE_SCRATCH`].
+pub const WAVE_SCRATCH_BYTES: u32 = 512;
+/// `RootType::Other` code of a user-data dword holding `dispatch_groups.x` for [`SLOT_WAVE_SCRATCH`].
+pub const USER_GROUPS_X: u32 = 0x107;
+/// `RootType::Other` code of a user-data dword holding `dispatch_groups.y` for [`SLOT_WAVE_SCRATCH`].
+pub const USER_GROUPS_Y: u32 = 0x108;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -660,6 +669,7 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        self.m.settle_meets();
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

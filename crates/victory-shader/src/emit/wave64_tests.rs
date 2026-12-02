@@ -1481,3 +1481,144 @@ fn dead_wqm_live_mask_skip_is_elided_by_deep_without_skips() {
         .count();
     assert_eq!(remaining_execz, 0);
 }
+
+/// Every console wave loops `wave_id + 1` times. Only lanes >= `s0` write and read
+/// the first active lane's value on each visit, so different waves meet different
+/// numbers of times in the same group.
+fn independently_looping_waves(threads: u32) -> NativeProgram {
+    let mut words = vec![
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0: output address
+        0x2C0C_0086, // v_lshrrev_b32 v6, 6, v0: console wave id
+        0x7E20_0506, // v_readfirstlane_b32 s16, v6
+        0x8011_8110, // s_add_u32 s17, s16, 1: loop count
+        0xBE92_0380, // s_mov_b32 s18, 0: iteration
+        0xBE93_107E, // s_bcnt1_i32_b64 s19, exec: wave64 lane count
+        0x360E_00BF, // v_and_b32 v7, 63, v0: console lane
+        0x7D86_0E00, // v_cmp_le_u32 vcc, s0, v7
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000, // s_cbranch_execz to restore
+    ];
+    let skip = words.len() - 1;
+    let head = words.len();
+    words.extend([
+        0x4A04_0012, // v_add_nc_u32 v2, s18, v0
+        0x7E28_0502, // v_readfirstlane_b32 s20, v2
+        0x7E04_0214, // v_mov_b32 v2, s20
+        0x4A04_0413, // v_add_nc_u32 v2, s19, v2
+        0xE070_1000,
+        0x8002_0205, // buffer_store_dword v2, v5, s[8:11]
+        0x8012_8112, // s_add_u32 s18, s18, 1
+        0xBF0A_1112, // s_cmp_lt_u32 s18, s17
+    ]);
+    let back = (head as i32 - (words.len() as i32 + 1)) as i16;
+    words.push(0xBF85_0000 | u32::from(back as u16)); // s_cbranch_scc1
+    words[skip] |= (words.len() - skip - 1) as u32;
+    words.push(0xBEFE_040C); // restore EXEC
+    native_of(&words, true, threads)
+}
+
+#[test]
+fn independent_wave_loops_translate_and_validate() {
+    let c = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&c).expect("test container");
+    for threads in [128, 256] {
+        let native = independently_looping_waves(threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("native IR");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let mut shader = lower::with_half_meets(|| super::widen(&container, &native, &p, false))
+            .map(|(shader, _)| shader)
+            .expect("independent wave64 control flow");
+        lower::TEST_HOST_WAVE.set(was);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil)
+                .expect("independent waves validate");
+        }
+        assert!(shader.root_uavs.is_empty(), "fits in LDS without scratch UAV");
+    }
+}
+
+#[test]
+fn full_lds_scratch_validates() {
+    let mut native = independently_looping_waves(128);
+    let StageIo::Cs(cs) = &mut native.io else {
+        unreachable!()
+    };
+    cs.rsrc2 = (64 << 15) | (7 << 7) | (20 << 1); // 32 KiB guest LDS
+    let program = ir::build(&native.code, true, native.vgprs).expect("ir::build");
+    let bytes = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&bytes).expect("test container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::lds_lockstep(&container, &native, &program);
+    lower::TEST_HOST_WAVE.set(was);
+    let mut shader = shader.expect("full 32 KiB LDS spills private words to SLOT_WAVE_SCRATCH");
+    assert_eq!(shader.root_uavs, [super::SLOT_WAVE_SCRATCH]);
+    assert!(shader.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUPS_X)));
+    assert!(shader.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUPS_Y)));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("full LDS with UAV scratch validates");
+    }
+}
+
+#[test]
+fn empty_half_loop_lockstep_validates() {
+    let write = 0x36 << 26 | 0x0d << 18;
+    let read = 0x36 << 26 | 0x36 << 18;
+    for retire_after_first in [false, true] {
+        let mut body = vec![
+            0x340a_0082,
+            0x7e06_0280,
+            write,
+            3 << 8 | 5,
+            0x3a04_00a0,
+            0x3404_0482,
+            0xbe92_0380,
+        ];
+        if retire_after_first {
+            body.extend([0xbe90_0380, 0xbe8c_047e, 0x7d86_0010, 0xbe8e_246a, 0xbf88_0009]);
+        } else {
+            body.extend([0x7d86_0001, 0xbe8c_246a, 0xbf88_0008]);
+        }
+        body.extend([read, 3 << 24 | 5, 0x4a06_0681, write, 3 << 8 | 5]);
+        if retire_after_first {
+            body.push(0xbe90_0301);
+        }
+        body.extend([
+            0x8012_8112,
+            0xbf0a_0012,
+            if retire_after_first { 0xbf85_fff4 } else { 0xbf85_fff8 },
+            0xbefe_040c,
+            read,
+            3 << 24 | 2,
+            0xe070_1000,
+            0x8002_0305,
+        ]);
+        let mut native = native_of(&body, true, 64);
+        let StageIo::Cs(cs) = &mut native.io else {
+            unreachable!()
+        };
+        cs.rsrc2 |= 1 << 15;
+        let program = ir::build(&native.code, true, native.vgprs).expect("ir::build");
+        let bytes = crate::dxbc::build(&[]);
+        let container = crate::Container::parse(&bytes).expect("test container");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let mut shader = super::lds_lockstep(&container, &native, &program).expect("lockstep LDS loop");
+        lower::TEST_HOST_WAVE.set(was);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil).expect("lockstep loop validates");
+        }
+    }
+}
+
+#[test]
+fn with_shader_scopes_hash_and_skips_formula_operation() {
+    assert!(!super::pair_skipped());
+    super::with_shader(super::PAIR_SKIP_DEFAULT, || {
+        assert!(super::pair_skipped());
+        super::with_shader("fedcba9876543210", || {
+            assert!(!super::pair_skipped());
+        });
+        assert!(super::pair_skipped());
+    });
+    assert!(!super::pair_skipped());
+}

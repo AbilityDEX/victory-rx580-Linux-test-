@@ -849,6 +849,9 @@ pub(crate) struct State {
     recording: u64,
     /// Per-list D3D12 state cache (`VICTORY_STATE_CACHE` / `@state_cache=1`).
     state_cache: HostStateCache,
+    /// Active direct compute dispatch grid `[x, y, z]` during [`Self::bind_grid`]
+    /// (for `SLOT_WAVE_SCRATCH` sizing and `USER_GROUPS_X`/`USER_GROUPS_Y` words).
+    dispatch_grid: Option<[u32; 3]>,
 }
 
 impl Drop for State {
@@ -2479,6 +2482,12 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        if kind == victory_shader::emit::USER_GROUPS_X {
+            return self.dispatch_grid.map_or(0, |[x, _, _]| x);
+        }
+        if kind == victory_shader::emit::USER_GROUPS_Y {
+            return self.dispatch_grid.map_or(0, |[_, y, _]| y);
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2756,6 +2765,17 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_grid(list, p, compute, None)
+    }
+
+    fn bind_grid(&mut self, list: &HostList, p: &HostPipeline, compute: bool, grid: Option<[u32; 3]>) -> bool {
+        self.dispatch_grid = grid;
+        let ok = self.bind_inner(list, p, compute);
+        self.dispatch_grid = None;
+        ok
+    }
+
+    fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -3081,6 +3101,57 @@ impl State {
             }
         }
         for &(slot, param) in &stage.root_uavs {
+            if slot == victory_shader::emit::SLOT_WAVE_SCRATCH {
+                let Some([width, height, depth]) = self.dispatch_grid else {
+                    once!("cannot size wave scratch for an indirect dispatch");
+                    return false;
+                };
+                let Some(bytes) = wave_scratch_bytes([width, height, depth]) else {
+                    once!(width, height, depth, "wave scratch exceeds the per-dispatch limit");
+                    return false;
+                };
+                let Some(buffer) = crate::host::host().and_then(|host| host.uav_buffer(bytes.max(4))) else {
+                    return false;
+                };
+                let has_grid_words = stage.user_data.is_some()
+                    && t.host
+                        .user_data
+                        .iter()
+                        .any(|u| u.root == RootType::Other(victory_shader::emit::USER_GROUPS_X))
+                    && t.host
+                        .user_data
+                        .iter()
+                        .any(|u| u.root == RootType::Other(victory_shader::emit::USER_GROUPS_Y));
+                if !has_grid_words {
+                    return false;
+                }
+                list.keep(&buffer);
+                // SAFETY: live D3D12 resource kept alive by `list`.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                match target {
+                    BindTarget::Immediate { dst_compute } => {
+                        if !self.state_cache.hit_or_set_root(*dst_compute, param, CachedRoot::Uav(gpu)) {
+                            unsafe {
+                                if *dst_compute {
+                                    l.SetComputeRootUnorderedAccessView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                                }
+                            }
+                        }
+                    }
+                    BindTarget::Capture(out) => {
+                        out.push(GfxBind::Uav { param, gpu });
+                    }
+                    BindTarget::CaptureArena => {
+                        self.emu_flat_binds.push(FlatGfxBind::Uav { param, gpu });
+                    }
+                    BindTarget::CaptureCsArena => {
+                        self.emu_cs_flat_binds.push(FlatGfxBind::Uav { param, gpu });
+                    }
+                }
+                continue;
+            }
             if slot == victory_shader::emit::SLOT_FAULTS {
                 // Ours: where shaders note the pages they found empty.
                 if let Some(m) = &memory {
@@ -4199,7 +4270,15 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        // Counted in threads: whole groups of them, and the program is told
+        // how many of the last one run, where it asks (its `bind` set that to
+        // all of them).
+        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
+            .then(|| p.stages.first().and_then(|s| s.translated().threads))
+            .flatten();
+        let threads = [x, y, z];
+        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        if !self.bind_grid(list, p, true, Some([x, y, z])) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_real_drop(self.pipeline as This, "dispatch bind failed");
             // A stage of the structure builder that cannot be bound is a
@@ -4216,14 +4295,6 @@ impl State {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
             self.list_dropped_roots([x, y, z]);
         }
-        // Counted in threads: whole groups of them, and the program is told
-        // how many of the last one run, where it asks (its `bind` set that to
-        // all of them).
-        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
-            .then(|| p.stages.first().and_then(|s| s.translated().threads))
-            .flatten();
-        let threads = [x, y, z];
-        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
@@ -6968,6 +7039,19 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
     std::array::from_fn(|i| threads[i].div_ceil(size[i]))
 }
 
+/// Bytes needed for [`victory_shader::emit::SLOT_WAVE_SCRATCH`] for a dispatch of `grid`
+/// groups, capped at 256 MiB (`None` on overflow or exceeding the cap).
+fn wave_scratch_bytes(grid: [u32; 3]) -> Option<u64> {
+    if grid.contains(&0) {
+        return Some(0);
+    }
+    grid.into_iter()
+        .try_fold(u64::from(victory_shader::emit::WAVE_SCRATCH_BYTES), |bytes, groups| {
+            bytes.checked_mul(u64::from(groups))
+        })
+        .filter(|&bytes| bytes <= 1 << 28)
+}
+
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
@@ -6980,6 +7064,15 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod thread_tests {
     use super::*;
+
+    #[test]
+    fn wave_scratch_checks_grid_before_allocating() {
+        assert_eq!(wave_scratch_bytes([2, 3, 4]), Some(24 * 512));
+        assert_eq!(wave_scratch_bytes([u32::MAX, u32::MAX, 0]), Some(0));
+        assert_eq!(wave_scratch_bytes([512, 1024, 1]), Some(1 << 28));
+        assert_eq!(wave_scratch_bytes([513, 1024, 1]), None);
+        assert_eq!(wave_scratch_bytes([u32::MAX; 3]), None);
+    }
 
     #[test]
     fn threads_are_counted_in_the_programs_groups() {
