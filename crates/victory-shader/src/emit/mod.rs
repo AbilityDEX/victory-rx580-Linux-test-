@@ -120,8 +120,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    barycentrics_supported, emulate_mesh, hdr_clamp, host_min_wave, host_settings, set_barycentrics_supported,
-    set_emulate_mesh, set_host_max_wave, set_host_min_wave, set_host_rdna, set_thread_max_wave,
+    barycentrics_supported, emulate_mesh, hdr_clamp, host_min_wave, host_settings,
+    mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, pascal_bary_on,
+    set_barycentrics_supported, set_emulate_mesh, set_host_max_wave, set_host_min_wave,
+    set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -806,6 +808,8 @@ static WAVE32_CS_STUCK64: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static WAVE32_MS_EMULATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_MS_LOWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_MS_STUCK64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_MS_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_MS_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Counts `(lowered_to_wave32, still_wave64)` for console `wave64` compute
 /// shaders translated on a `WaveLaneCountMax == 32` host (always `(0, 0)` on AMD).
@@ -817,15 +821,17 @@ pub fn wave32_compute_stats() -> (u64, u64) {
     )
 }
 
-/// Counts `(emulated_ms, lowered, still_wave64)` for software-emulated mesh
-/// shaders translated on a `WaveLaneCountMax == 32` host (always `(0, 0, 0)` on
-/// AMD or native-mesh hosts).
-pub fn wave32_mesh_stats() -> (u64, u64, u64) {
+/// Counts `(emulated_ms, lowered, still_wave64, fast_path, full_path)` for
+/// software-emulated mesh shaders translated on a `WaveLaneCountMax == 32`
+/// host (always `(0, 0, 0, 0, 0)` on AMD or native-mesh hosts).
+pub fn wave32_mesh_stats() -> (u64, u64, u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (
         WAVE32_MS_EMULATED.load(Relaxed),
         WAVE32_MS_LOWERED.load(Relaxed),
         WAVE32_MS_STUCK64.load(Relaxed),
+        WAVE32_MS_FAST.load(Relaxed),
+        WAVE32_MS_FULL.load(Relaxed),
     )
 }
 
@@ -897,13 +903,18 @@ fn emit(
     let track_w32_cs = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
     let track_w32_ms = is_emu_ms && native.wave64 && lower::host_max_wave() == 32;
     let track_w32 = track_w32_cs || track_w32_ms;
-    let record_lowered = || {
+    let record_lowered = |used_full: bool| {
         use std::sync::atomic::Ordering::Relaxed;
         if track_w32_cs {
             WAVE32_CS_LOWERED.fetch_add(1, Relaxed);
         }
         if is_emu_ms && lower::host_max_wave() == 32 {
             WAVE32_MS_EMULATED.fetch_add(1, Relaxed);
+            if used_full {
+                WAVE32_MS_FULL.fetch_add(1, Relaxed);
+            } else {
+                WAVE32_MS_FAST.fetch_add(1, Relaxed);
+            }
         }
         if track_w32_ms {
             WAVE32_MS_LOWERED.fetch_add(1, Relaxed);
@@ -912,16 +923,17 @@ fn emit(
     let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
     let skipped = wide_fallback_skipped() && !wide_on;
     let r = emit_split(c, native, p, st, io, res);
+    let allow_ms_full = !is_emu_ms || lower::mesh_full_on();
     let needs_last_resort = matches!(&r, Err(ShaderError::Unsupported { .. }))
         || (track_w32 && matches!(&r, Ok((_, Some(64)))));
-    if needs_last_resort && track_w32 && !skipped && lds_lockstep_enabled() {
+    if needs_last_resort && track_w32 && allow_ms_full && !skipped && lds_lockstep_enabled() {
         let lockstep = if is_emu_ms {
             lower::with_mesh_wave32(|| lds_lockstep(c, native, p))
         } else {
             lds_lockstep(c, native, p)
         };
         if let Ok(shader) = lockstep {
-            record_lowered();
+            record_lowered(true);
             return Ok(shader);
         }
     }
@@ -931,7 +943,7 @@ fn emit(
     // are never touched.
     if needs_last_resort
         && !skipped
-        && (native.stage == HwStage::Cs || is_emu_ms)
+        && (native.stage == HwStage::Cs || (is_emu_ms && allow_ms_full))
         && wave_wide_last_enabled()
     {
         struct Restore(bool);
@@ -949,7 +961,7 @@ fn emit(
         if let Ok((shader, wave)) = last_try
             && (!track_w32 || wave != Some(64))
         {
-            record_lowered();
+            record_lowered(true);
             return Ok(shader);
         }
     }
@@ -973,6 +985,11 @@ fn emit(
         use std::sync::atomic::Ordering::Relaxed;
         if is_emu_ms && lower::host_max_wave() == 32 {
             WAVE32_MS_EMULATED.fetch_add(1, Relaxed);
+            if wave.is_none() {
+                WAVE32_MS_FAST.fetch_add(1, Relaxed);
+            } else {
+                WAVE32_MS_FULL.fetch_add(1, Relaxed);
+            }
         }
         if track_w32_cs {
             if *wave == Some(64) {
@@ -1037,12 +1054,13 @@ fn emit_forms(
     // full wave64->wave32 lowering (`with_mesh_wave32`).
     if is_emu_ms
         && lower::host_max_wave() == 32
+        && lower::mesh_full_on()
         && !lower::mesh_force_wave32()
         && matches!(&original, Err(ShaderError::Unsupported { .. }))
     {
         return lower::with_mesh_wave32(|| emit_forms(c, native, p, st, io, res));
     }
-    let track_w32 = (native.stage == HwStage::Cs || is_emu_ms)
+    let track_w32 = (native.stage == HwStage::Cs || (is_emu_ms && lower::mesh_full_on()))
         && native.wave64
         && lower::host_max_wave() == 32;
     let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
@@ -4138,6 +4156,100 @@ mod barycentric_tests {
                 "expected ForceEarlyDepthStencil (bit 3 = 8) in DXIL entry properties:\n{text_with}"
             );
             assert!(!text_without.contains("i32 0, i64 8"));
+        }
+    }
+
+    #[test]
+    fn pascal_barycentrics_emulation_validates_ps_and_passthrough_vs() {
+        struct PascalBaryGuard(Option<bool>);
+        impl Drop for PascalBaryGuard {
+            fn drop(&mut self) {
+                super::lower::TEST_PASCAL_BARY.set(self.0);
+            }
+        }
+        let _bary = BarycentricGuard(super::lower::TEST_BARYCENTRICS.replace(Some(false)));
+        let _pascal = PascalBaryGuard(super::lower::TEST_PASCAL_BARY.replace(Some(true)));
+        let [e0, e1] = exp_mrt0(2);
+        // Computed barycentrics reading v0/v1 (i/j) + attribute 0 at all 3 vertices.
+        let words = [
+            0x1006_00F0, // v_mul_f32 v3, 0.5, v0
+            0xC808_0003, // v_interp_p1_f32 v2, v3, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let ps = pixel(&words, PERSP_CENTER).expect("pascal emulated barycentrics PS");
+        let (features, inputs) = parts(&ps);
+        assert_eq!(features & 0x2_0000, 0, "must not declare SV_Barycentrics feature");
+        assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
+        assert!(
+            inputs.iter().any(|e| e.name == super::lower::EMULATED_BARYCENTRICS && e.cols == 3),
+            "missing VICTORYBARY input: {inputs:?}"
+        );
+        for k in 1..=2 {
+            let name = format!("{}{k}_TEXCOORD", super::lower::EMULATED_CORNER);
+            assert!(inputs.iter().any(|e| e.name == name), "missing {name}: {inputs:?}");
+        }
+        validate(&ps);
+
+        // Build a synthetic MS container with SV_Position + TEXCOORD0 and verify
+        // `mesh_emu_vs_for_ps` emits a valid pass-through VS writing VICTORYBARY
+        // and VICTORYV1_TEXCOORD / VICTORYV2_TEXCOORD.
+        let ms_osg1 = super::container::signature(
+            &[
+                super::container::SigElement {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    interp: 4,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 15,
+                    half: false,
+                },
+                super::container::SigElement {
+                    name: "TEXCOORD".into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 9,
+                    interp: 2,
+                    row: Some(1),
+                    col: 0,
+                    cols: 4,
+                    usage: 15,
+                    half: false,
+                },
+            ],
+            false,
+        );
+        let ms_bytes = crate::dxbc::build(&[(super::FourCC::OSG1, &ms_osg1)]);
+        let emu = super::MeshEmulation {
+            vs_dxil: Vec::new(),
+            max_vertices: 64,
+            max_primitives: 64,
+            group_stride_bytes: 4 * 64 + 4 * 64 * 8,
+        };
+        let mut custom_vs = super::mesh_emu_vs_for_ps(&ms_bytes, &emu, &ps.dxil)
+            .expect("mesh_emu_vs_for_ps")
+            .expect("PS with VICTORYBARY must get custom passthrough VS");
+        let vs_c = super::Container::parse(&custom_vs).expect("vs container");
+        let vs_outs = super::signature(vs_c.part(super::FourCC::OSG1).expect("OSG1").data).expect("OSG1 sig");
+        assert!(vs_outs.iter().any(|e| e.kind == 3), "missing SV_Position: {vs_outs:?}");
+        assert!(
+            vs_outs.iter().any(|e| e.name == super::lower::EMULATED_BARYCENTRICS),
+            "missing VICTORYBARY output: {vs_outs:?}"
+        );
+        for k in 1..=2 {
+            let name = format!("{}{k}_TEXCOORD", super::lower::EMULATED_CORNER);
+            assert!(vs_outs.iter().any(|e| e.name == name), "missing {name}: {vs_outs:?}");
+        }
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut custom_vs).expect("pascal barycentrics passthrough VS validates");
+            eprintln!("dxil.dll=OK (Pascal barycentrics PS + passthrough VS)");
         }
     }
 }

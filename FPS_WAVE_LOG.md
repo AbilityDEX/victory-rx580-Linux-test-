@@ -341,3 +341,25 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
 - **Verification**:
   - `cargo test -j 5 -p victory-gpu --lib -- shadow:: ram_census::tests`: **43/43 passed** (1 ignored bench, 0 new warnings), including 3 new tests (`window_switch_parsers_default_off_and_cap_victims_lru`, `window_overlap_helpers_cover_and_contain_accurately`, `reap_contained_unheld_retires_unheld_and_preserves_pinned_subwindows`).
   - Release `victory.exe`: `13,668,352` bytes, SHA256 `BB4CD0F245C1F773AE846712C640D018EBD5A547494A62C59AC7335339FAACD4`.
+
+
+### Task 31 — Pascal Indoor White-Dots A/B Switches & `GabeGTA6` `da2af1f` Emulated Barycentrics Port
+- **Investigation (`run (17).log`, `lower.rs`, `emit/mod.rs`, `GabeGTA6` `da2af1f`)**:
+  - Ranked the 4 suspects by code reading:
+    1. **#1 — `barycentrics_supported=false` fallback producing `0` for `P10`/`P20` (`Interp::Vertex {0|1}`) & unloaded barycentric VGPRs (`VICTORY_PASCAL_BARY=1` test first)**: When skin/cloth/wall pixel shaders compute geometric deltas / tangents / micro-normals from `P10`/`P20` or raw barycentrics, zeroed inputs can trigger `rsqrt(0)` -> `Inf`/`NaN` bright specks that TAA/upscaler history slowly washes out when the camera stops. `GabeGTA6` (`da2af1f`) emulated `SV_Barycentrics` and `attributeAtVertex` cleanly on GTX 1060 in the prison without indoor white dots.
+    2. **#2 — Emulated mesh fast path vs full wave32 fallback (`VICTORY_MESH_FAST=0`, `VICTORY_MESH_FULL=0`)**: In `run (17).log`, the first 900 pipelines were `WAVE32_MS_V2` cache hits (`emulated_ms=0`), and 117 new mesh shaders translated later (`emulated_ms=117 lowered=117 still_wave64=0`). Added `fast=` / `full=` counters to `wave32 mesh lowering summary` to distinguish `GabeGTA6` fast-path shaders from `with_mesh_wave32` fallbacks (which can reach approximate `local_waves` if divergent).
+    3. **#3 — Wave32 OOB corner cull (`VICTORY_MESH_OOB_CULL=0`)**: Verified `build_passthrough_vs` emits `qNaN` `SV_Position` on all 3 vertices of a culled triangle (identical to `mesh_emu_prologue`'s pre-existing `0x8000_0000` pre-fill on RX 580), so unlikely, but toggleable for clean A/B.
+    4. **#4 — Native FP16 (ruled out)**: `victory-shader` emits no `min16float` / `half` / `Native16BitShaderOpsSupported` DXIL; all f16 ops lower through universal SM 6.0 `legacyF16ToF32` / `legacyF32ToF16` in `f32`.
+- **Changes (defaults = 100% current behavior; AMD and native-mesh NVIDIA untouched; zero T28/DSP overlap)**:
+  1. **4 A/B Env Switches (`crates/victory-shader/src/emit/lower.rs`, `emit/mod.rs`, `crates/victory-gpu/src/host.rs`)**:
+     - `VICTORY_MESH_FAST=0` (default ON): disables the wave-independent fast path so every emulated MS uses full wave32 lowering.
+     - `VICTORY_MESH_FULL=0` (default ON): refuses emulated MS shaders that fail the fast path instead of falling back to `with_mesh_wave32` / `lds_lockstep` / `WIDE_LAST`.
+     - `VICTORY_MESH_OOB_CULL=0` (default ON): disables wave32 OOB corner culling in `emit_indices`.
+     - `VICTORY_PASCAL_BARY=1` (default OFF): full port of `GabrieelDuart/GabeGTA6` `da2af1f` (`VICTORYBARY` interpolated corner weights + flat `VICTORYV1_*` / `VICTORYV2_*` corner inputs in `lower.rs` pixel lowering, plus `mesh_emu_vs_for_ps` paired at pipeline creation in `crates/victory-gpu/src/pipeline/host.rs` using `ms.container()` — zero change to `MeshEmulation` / `VSH3` binary format).
+  2. **Diagnostics & Non-Default Cache Keys (`crates/victory-gpu/src/shader_cache.rs`, `pipeline/host.rs`)**:
+     - Strictly inside `if host_cfg[0] == 32 && host_cfg[5] != 0`, mixes each switch into the cache key ONLY when non-default (so default Pascal, AMD, and native-mesh NVIDIA caches stay 100% byte-identical).
+     - Extended `wave32 mesh lowering summary` with `fast` and `full` counts.
+- **Credits**: `GabrieelDuart` (`GabeGTA6` `da2af1f` Pascal barycentrics emulation), tester `shun` (GTX 1070 Ti indoor white-dots report + mod-menu A/B).
+- **Verification**:
+  - Added `pascal_barycentrics_emulation_validates_ps_and_passthrough_vs` (`barycentric_tests`) and `task31_mesh_ab_switches_fast_full_and_oob_cull_work` (`wave64_tests`); **53/53 passed** with Windows SDK `10.0.26100.0\x64\dxil.dll` (`dxil.dll=OK` for all CS, VS, PS containers) and **3/3 `shader_cache::tests`** passed (0 new warnings).
+  - Release `victory.exe`: `13,691,904` bytes, SHA256 `1358D37F3F7BD2304DF25A66FC9A2E04D9CFDEE4360ECBD8C3539803E73CF7F0`.

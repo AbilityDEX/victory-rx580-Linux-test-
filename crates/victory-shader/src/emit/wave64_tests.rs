@@ -1769,12 +1769,13 @@ fn emulated_wave64_mesh_ballot_readlane_lowers_to_wave32() {
         S_ENDPGM,
     ]);
     let (bytes, native) = wave64_mesh_program(&words, 64, 0);
-    let (emu_before, lowered_before, stuck_before) = super::wave32_mesh_stats();
+    let (emu_before, lowered_before, stuck_before, _, full_before) = super::wave32_mesh_stats();
     let mut shader = translate_mesh_on(&bytes, &native, 32, true)
         .expect("wave64 emulated MS with ballot+readlane lowers on wave32");
-    let (emu_after, lowered_after, stuck_after) = super::wave32_mesh_stats();
+    let (emu_after, lowered_after, stuck_after, _, full_after) = super::wave32_mesh_stats();
     assert!(emu_after >= emu_before + 1);
     assert!(lowered_after >= lowered_before + 1);
+    assert!(full_after >= full_before + 1);
     assert_eq!(stuck_after, stuck_before);
 
     assert_eq!(psv0_wave_and_threads(&shader.dxil), (32, 32, 64));
@@ -1788,10 +1789,10 @@ fn emulated_wave64_mesh_ballot_readlane_lowers_to_wave32() {
 
     // Verify wave64 (AMD) emulated-mesh output still declares WaveSize=(64, 64)
     // and never touches wave32 mesh stats.
-    let (emu_amd_before, lowered_amd_before, _) = super::wave32_mesh_stats();
+    let (emu_amd_before, lowered_amd_before, _, _, _) = super::wave32_mesh_stats();
     let mut amd_shader = translate_mesh_on(&bytes, &native, 64, true)
         .expect("wave64 emulated MS on wave64 host");
-    let (emu_amd_after, lowered_amd_after, _) = super::wave32_mesh_stats();
+    let (emu_amd_after, lowered_amd_after, _, _, _) = super::wave32_mesh_stats();
     assert_eq!(psv0_wave_and_threads(&amd_shader.dxil), (64, 64, 64));
     assert_eq!((emu_amd_after, lowered_amd_after), (emu_amd_before, lowered_amd_before));
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1951,12 +1952,13 @@ fn emulated_wave64_mesh_lane_id_uses_wave_independent_fast_path_and_culls_oob_pr
         S_ENDPGM,
     ]);
     let (bytes, native) = wave64_mesh_program(&words, 64, 256);
-    let (emu_before, lowered_before, stuck_before) = super::wave32_mesh_stats();
+    let (emu_before, lowered_before, stuck_before, fast_before, _) = super::wave32_mesh_stats();
     let mut shader = translate_mesh_on(&bytes, &native, 32, true)
         .expect("standard wave64 emulated MS translates on wave32 fast path");
-    let (emu_after, lowered_after, stuck_after) = super::wave32_mesh_stats();
+    let (emu_after, lowered_after, stuck_after, fast_after, _) = super::wave32_mesh_stats();
     assert!(emu_after >= emu_before + 1);
     assert!(lowered_after >= lowered_before + 1);
+    assert!(fast_after >= fast_before + 1);
     assert_eq!(stuck_after, stuck_before);
     // Wave-independent fast path declares no WaveSize (PSV0 wave_min == 0, wave_max == u32::MAX).
     assert_eq!(psv0_wave_and_threads(&shader.dxil), (0, u32::MAX, 64));
@@ -1973,4 +1975,75 @@ fn emulated_wave64_mesh_lane_id_uses_wave_independent_fast_path_and_culls_oob_pr
     let amd_shader = translate_mesh_on(&bytes, &native, 64, true)
         .expect("wave64 emulated MS on AMD");
     assert_eq!(psv0_wave_and_threads(&amd_shader.dxil), (64, 64, 64));
+}
+
+#[test]
+fn task31_mesh_ab_switches_fast_full_and_oob_cull_work() {
+    // 1. Standard fast-path shader (`v_mbcnt(-1, 0)` + explicit `s_barrier` LDS):
+    let mut fast_words = vec![
+        0xD765_0001, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x0001_00C1,
+        0xD766_0001, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x0002_02C1,
+        0x3402_0282, // v_lshlrev_b32 v2, 2, v1
+    ];
+    fast_words.extend_from_slice(&ds(DS_WRITE_B32, 0, 2, 1));
+    fast_words.push(0xBF8A_0000); // s_barrier
+    fast_words.extend_from_slice(&ds(DS_READ_B32, 9, 2, 0));
+    fast_words.extend_from_slice(&[
+        0x7E08_02F0, 0x7E0A_02F0, 0x7E0C_02F0, 0x7E0E_02F2,
+        0xF800_0941, 0x0000_0009,
+        0xF800_08CF, 0x0706_0504,
+        S_ENDPGM,
+    ]);
+    let (fast_bytes, fast_native) = wave64_mesh_program(&fast_words, 64, 256);
+
+    // `VICTORY_MESH_FAST=0`: forces standard MS onto full WaveSize=(32, 32) lowering.
+    let prev_fast = lower::TEST_MESH_FAST.replace(Some(false));
+    let mut forced_full = translate_mesh_on(&fast_bytes, &fast_native, 32, true)
+        .expect("VICTORY_MESH_FAST=0 lowers standard MS via full wave32 path");
+    lower::TEST_MESH_FAST.set(prev_fast);
+    assert_eq!(psv0_wave_and_threads(&forced_full.dxil), (32, 32, 64));
+
+    // `VICTORY_MESH_OOB_CULL=0`: disables wave32 OOB corner cull and still validates.
+    let prev_cull = lower::TEST_MESH_OOB_CULL.replace(Some(false));
+    let mut no_cull = translate_mesh_on(&fast_bytes, &fast_native, 32, true)
+        .expect("VICTORY_MESH_OOB_CULL=0 translates cleanly");
+    lower::TEST_MESH_OOB_CULL.set(prev_cull);
+    assert_eq!(psv0_wave_and_threads(&no_cull.dxil), (0, u32::MAX, 64));
+    let with_cull = translate_mesh_on(&fast_bytes, &fast_native, 32, true).unwrap();
+    assert_ne!(no_cull.dxil, with_cull.dxil, "OOB cull toggle must change emitted DXIL");
+
+    // 2. Real cross-lane shader (`v_readlane_b32` crossing halves):
+    let mut full_words = vec![
+        0x7D88_00B0, // v_cmp_gt_u32 vcc, 48, v0
+        0xD765_0001, 0x0001_006A,
+        0xD766_0001, 0x0002_026B,
+    ];
+    full_words.extend_from_slice(&readlane(2, 0, 40));
+    full_words.extend_from_slice(&[
+        0x3812_0202, // v_or_b32 v9, s2, v1
+        0x7E08_02F0, 0x7E0A_02F0, 0x7E0C_02F0, 0x7E0E_02F2,
+        0xF800_0941, 0x0000_0009,
+        0xF800_08CF, 0x0706_0504,
+        S_ENDPGM,
+    ]);
+    let (full_bytes, full_native) = wave64_mesh_program(&full_words, 64, 0);
+
+    // `VICTORY_MESH_FULL=0`: fast-path shader still succeeds, full-path shader is refused.
+    let prev_full = lower::TEST_MESH_FULL.replace(Some(false));
+    let fast_ok = translate_mesh_on(&fast_bytes, &fast_native, 32, true);
+    let full_refused = translate_mesh_on(&full_bytes, &full_native, 32, true);
+    lower::TEST_MESH_FULL.set(prev_full);
+    assert!(fast_ok.is_ok(), "fast-path MS must still succeed under VICTORY_MESH_FULL=0");
+    assert!(
+        matches!(full_refused, Err(ShaderError::Unsupported { .. })),
+        "full-path MS must be refused under VICTORY_MESH_FULL=0, got: {full_refused:?}"
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut forced_full.dxil).expect("VICTORY_MESH_FAST=0 CS validates");
+        v.validate(&mut no_cull.dxil).expect("VICTORY_MESH_OOB_CULL=0 CS validates");
+        eprintln!("dxil.dll=OK (Task 31 A/B switches CS)");
+    }
 }

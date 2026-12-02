@@ -869,6 +869,7 @@ impl HostPipeline {
             let mut gfx_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
             let mut gfx_samplers = Vec::new();
             let mut gfx_stages = Vec::new();
+            let mut custom_vs_dxil: Option<Vec<u8>> = None;
             let ps_code = if let Some(ps) = find("pixel") {
                 gfx_stages.push(add_stage_bindings(
                     ps,
@@ -879,6 +880,17 @@ impl HostPipeline {
                     &mut gfx_samplers,
                 )?);
                 let t = &ps.translated()?.host;
+                if victory_shader::emit::pascal_bary_on()
+                    && !victory_shader::emit::barycentrics_supported()
+                {
+                    match victory_shader::emit::mesh_emu_vs_for_ps(ms.container(), &emu, &t.dxil) {
+                        Ok(Some(vs)) => custom_vs_dxil = Some(vs),
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?shaders, "pascal barycentrics passthrough VS build failed");
+                        }
+                    }
+                }
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: t.dxil.as_ptr().cast(),
                     BytecodeLength: t.dxil.len(),
@@ -894,9 +906,10 @@ impl HostPipeline {
                         return None;
                     }
                 };
+            let vs_bytes: &[u8] = custom_vs_dxil.as_deref().unwrap_or(&emu.vs_dxil);
             let vs_code = D3D12_SHADER_BYTECODE {
-                pShaderBytecode: emu.vs_dxil.as_ptr().cast(),
-                BytecodeLength: emu.vs_dxil.len(),
+                pShaderBytecode: vs_bytes.as_ptr().cast(),
+                BytecodeLength: vs_bytes.len(),
             };
             let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 // SAFETY: borrowed pointer the description never releases.
@@ -959,12 +972,14 @@ impl HostPipeline {
                     std::sync::atomic::AtomicU64::new(0);
                 let ok = EMU_MS_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if matches!(ok, 1 | 5 | 10 | 25 | 50 | 100) || ok % 100 == 0 {
-                    let (emulated_ms, lowered, still_wave64) =
+                    let (emulated_ms, lowered, still_wave64, fast, full) =
                         victory_shader::emit::wave32_mesh_stats();
                     tracing::info!(
                         emulated_ms,
                         lowered,
                         still_wave64,
+                        fast,
+                        full,
                         pipelines_ok = ok,
                         "wave32 mesh lowering summary"
                     );

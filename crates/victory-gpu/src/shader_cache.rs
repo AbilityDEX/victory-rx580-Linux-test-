@@ -162,6 +162,20 @@ fn build() -> [u8; 32] {
         hash.update(b"WAVE32_CS_V4");
         if host_cfg[5] != 0 {
             hash.update(b"WAVE32_MS_V2");
+            // Non-default Task 31 A/B switches only: defaults leave the key
+            // byte-identical, and AMD / native-mesh NVIDIA are never touched.
+            if !victory_shader::emit::mesh_fast_on() {
+                hash.update(b"VICTORY_MESH_FAST=0");
+            }
+            if !victory_shader::emit::mesh_full_on() {
+                hash.update(b"VICTORY_MESH_FULL=0");
+            }
+            if !victory_shader::emit::mesh_oob_cull_on() {
+                hash.update(b"VICTORY_MESH_OOB_CULL=0");
+            }
+            if victory_shader::emit::pascal_bary_on() {
+                hash.update(b"VICTORY_PASCAL_BARY=1");
+            }
         }
         for name in [
             "VICTORY_PAIR_MEET",

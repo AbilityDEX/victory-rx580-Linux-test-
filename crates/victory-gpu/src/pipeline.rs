@@ -71,6 +71,14 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
 }
 
+impl Shader {
+    /// Raw console DXBC container bytes for this shader.
+    #[cfg(windows)]
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)

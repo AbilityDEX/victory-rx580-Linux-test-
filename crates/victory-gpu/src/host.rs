@@ -1329,6 +1329,10 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 cache_tag,
                 wave32_ms_emu = !mesh_supported,
+                mesh_fast = victory_shader::emit::mesh_fast_on(),
+                mesh_full = victory_shader::emit::mesh_full_on(),
+                mesh_oob_cull = victory_shader::emit::mesh_oob_cull_on(),
+                pascal_bary = victory_shader::emit::pascal_bary_on(),
                 pair_meet = victory_shader::emit::pair_meetings(),
                 lds_lockstep = victory_shader::emit::lds_lockstep_enabled(),
                 exact64 = victory_shader::emit::exact64_default_on(),
