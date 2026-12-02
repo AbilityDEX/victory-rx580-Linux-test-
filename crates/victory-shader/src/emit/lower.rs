@@ -1316,13 +1316,15 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool], threads: 
     // In all four cases, group barriers at the region's entry and exit keep exact
     // Wave64 LDS ordering without any barrier inside a lane branch.
     let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
+    let regions_on = lds_regions_enabled();
     let mut bad_blocks = Vec::new();
     for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
         let safe = (flags_on && lds_flag_region(p, st, &blocks))
-            || lds_disjoint_region(p, st, &blocks)
-            || lds_single_lane_region(p, st, &blocks, threads)
-            || lds_atomic_cas_region(p, &blocks, threads);
+            || (regions_on
+                && (lds_disjoint_region(p, st, &blocks)
+                    || lds_single_lane_region(p, st, &blocks, threads)
+                    || lds_atomic_cas_region(p, &blocks, threads)));
         if !safe {
             for &b in &blocks {
                 if p.blocks[b].insts.iter().any(|i| {
@@ -1350,6 +1352,13 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool], threads: 
         }
     }
     Ok(meet)
+}
+
+/// Whether T23's LDS region relaxations (`lds_disjoint_region`,
+/// `lds_single_lane_region`, `lds_atomic_cas_region`) are enabled
+/// (`VICTORY_LDS_REGIONS=0` disables; default ON).
+pub(super) fn lds_regions_enabled() -> bool {
+    std::env::var_os("VICTORY_LDS_REGIONS").is_none_or(|v| v != "0")
 }
 
 /// Whether every LDS read in `blocks` accesses byte ranges statically

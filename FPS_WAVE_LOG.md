@@ -363,3 +363,23 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
 - **Verification**:
   - Added `pascal_barycentrics_emulation_validates_ps_and_passthrough_vs` (`barycentric_tests`) and `task31_mesh_ab_switches_fast_full_and_oob_cull_work` (`wave64_tests`); **53/53 passed** with Windows SDK `10.0.26100.0\x64\dxil.dll` (`dxil.dll=OK` for all CS, VS, PS containers) and **3/3 `shader_cache::tests`** passed (0 new warnings).
   - Release `victory.exe`: `13,691,904` bytes, SHA256 `1358D37F3F7BD2304DF25A66FC9A2E04D9CFDEE4360ECBD8C3539803E73CF7F0`.
+
+- **Task 31 Addendum — Wave32 Compute Lowering Audit (`jose5` GTX 1660 SUPER), Per-Feature Bisect Switches & Form Telemetry**:
+  - **Root-Cause Audit (`jose5\run.log` + `research\shader_names.txt` + SandBar `9a1317f1`/`4ce2d709`)**:
+    - Mapped all **1,093/1,093** unique compute shader hashes in `jose5\run.log` (`min=32 max=32 mesh_supported=true emulate_mesh=false barycentrics_supported=true`, `lowered_wave32=496 still_wave64=0`) to their full console names across `TAA2`/`TAA2U`/`TAA_Utilities` (9), `sr_denoising` (8), `sr_tracing` (20), `indirect_diffuse_lighting` (21), `indirect_light_probes` (60), `shadowmask` (6), `rtdirectionalshadows` (6), `alphaResolve` (8), `water_shading` (15), `subsurfacescatter` (5), `Bloom` (3), `DepthOfField` (7), `BilateralGrid` (1), `postfx` (1).
+    - **Top wave32 CS suspects identified**:
+      1. **`VICTORY_EXACT64` default ON (`cfd099b2c`) on `WIDE_SKIP_DEFAULT` reflection/probe shaders**: All 3 SandBar-flagged shaders (`sr_denoising:CS_TemporalResolve1_Alpha` `34992f2b65a789a5`, `sr_tracing:CS_RayPrePass_Opaque_SSR` `7168dd781ca7efb9`, `sr_denoising:CS_TemporalResolve2_Opaque_FrameStatistics` `71883e40620a567a`) plus `indirect_light_probes:CS_VarianceFilterAlpha` (`5964b734c70b91eb`) are active in `jose5`. SandBar kept `VICTORY_EXACT64` OFF by default (`docs/wave64-folded.md`: *"Not yet seen in game with the barriers"*; `9a1317f1` showed refusing them left rooms clean while folding them caused *"bright white specks on the walls and ceilings indoors and in the air, a speckled grey ceiling, and glitter in windows"*).
+      2. **Missing water-reflection shaders from `WIDE_SKIP_DEFAULT` + approximate `local_waves` fallback**: `sr_denoising:CS_TemporalResolve2_Water` (`9a33a94e28209a2f`), `sr_tracing:CS_RayPrePass_Water_SSR` (`11276d0c8bbe180a`), and `sr_tracing:CS_RayPrePass_Alpha` (`d2b169b82f67ec5b`) are active in `jose5` and NOT in `WIDE_SKIP_DEFAULT`, matching jose's grainy RT water reflections near the boat; similarly any TAA/upscaler/denoise/shadow CS (`TAA2U:CS_TAA2_Resolve` `22f4971293b8fdcc`, `TAA_Utilities:CS_SceneColorTemporalResolve*`, `shadowmask:CS_DenoiseShadowMaskLDSPacked` `0ea6fac38d096770`, `CS_GenerateShadowMasks_*`) falling into approximate `local_waves` runs 64-lane wave ops over 32-lane halves.
+  - **Changes (defaults = 100% current behavior; AMD and default wave32 NVIDIA caches stay byte-identical; Task 31 Pascal switches untouched)**:
+    1. **Added missing per-feature wave32 CS switches (`emit/mod.rs`, `emit/lower.rs`, `shader_cache.rs`, `host.rs`)**:
+       - `VICTORY_WAVE_SINGLE_WAVE=0` (default ON): disables T23 `widen_single_wave`.
+       - `VICTORY_LDS_REGIONS=0` (default ON): disables T23 LDS region relaxations (`lds_disjoint_region`, `lds_single_lane_region`, `lds_atomic_cas_region`).
+       - `VICTORY_WAVE_LOCAL_ANY=0` (default ON): disables approximate `with_local_waves_any` independently from `with_local_waves`.
+       - Wired `VICTORY_WAVE_FOLDED=1` (default OFF, already hashed in `shader_cache.rs`): tries exact 64->32 folding with ordered LDS before approximate `local_waves` for stuck wave64 CS on wave32 hosts.
+       - Mixed the 3 new switches into `shader_cache.rs` strictly inside `if host_cfg[0] == 32` ONLY when non-default (zero cache invalidation on AMD or default wave32).
+    2. **Per-form wave32 CS telemetry (`emit/mod.rs`, `pipeline.rs`, `pipeline/host.rs`)**:
+       - Added `Wave32CsFormStats` (`plain`, `local_idiom`, `pair_meet`, `single_wave`, `local_approx`, `local_approx_any`, `lds_lockstep`, `wide_last`, `exact64`), `wave32_compute_form_stats()`, and `take_last_cs_form()`.
+       - Logs `wave32_form=<form>` directly on `"shader translated"` lines for freshly translated wave64 CS on wave32 hosts and logs all 9 form counters in `"wave32 compute lowering summary"`.
+  - **Verification**:
+    - Added `wave32_cs_bisect_switches_and_form_stats_work` in `wave64_tests.rs`; **54/54** `wave64_tests` + `barycentric_tests` passed (`10.0.26100.0\x64\dxil.dll`) and **3/3** `shader_cache::tests` passed (0 new warnings).
+    - Release `victory.exe`: `13,699,072` bytes, SHA256 `0D878990F1F3723A5ED79035178D60324E47849D6B72674BEC0FBCE7845FD3E0`.

@@ -2047,3 +2047,37 @@ fn task31_mesh_ab_switches_fast_full_and_oob_cull_work() {
         eprintln!("dxil.dll=OK (Task 31 A/B switches CS)");
     }
 }
+
+#[test]
+fn wave32_cs_bisect_switches_and_form_stats_work() {
+    // Defaults: T23 single-wave, LDS regions, and local-any ON; folded opt-in OFF.
+    assert!(super::single_wave_enabled());
+    assert!(super::lds_regions_enabled());
+    assert!(super::local_any_enabled());
+    let was = lower::TEST_HOST_WAVE.replace(Some(64));
+    assert!(!super::wave_folded_on());
+    lower::TEST_HOST_WAVE.set(Some(32));
+    assert!(!super::wave_folded_on());
+
+    // Translate a simple wave64 compute shader on wave32 and verify form telemetry
+    // records both the thread-local form and the atomic form breakdown counter.
+    let before = super::wave32_compute_form_stats();
+    super::take_last_cs_form();
+    let native = native_of(&[0x7E00_0280, S_ENDPGM], true, 64);
+    let program = ir::build(&native.code, true, native.vgprs).expect("ir::build");
+    let st = structure::structure(&program).expect("structure");
+    let io = io::raise(&program, &native).expect("io::raise");
+    let res = resource::track(&program, &native.layout, native.stage, Some(&st)).expect("resource");
+    let bytes = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&bytes).expect("test container");
+    let _shader = super::emit(&container, &native, &program, &st, &io, &res).expect("emit wave64 cs");
+    let form = super::take_last_cs_form();
+    let after = super::wave32_compute_form_stats();
+    lower::TEST_HOST_WAVE.set(was);
+
+    assert_eq!(form, Some("plain"));
+    assert!(
+        after.plain > before.plain,
+        "plain form counter must increment: before={before:?} after={after:?}"
+    );
+}

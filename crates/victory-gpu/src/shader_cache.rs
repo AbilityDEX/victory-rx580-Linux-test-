@@ -177,6 +177,17 @@ fn build() -> [u8; 32] {
                 hash.update(b"VICTORY_PASCAL_BARY=1");
             }
         }
+        // Non-default wave32 CS bisect switches only: defaults leave the key
+        // byte-identical on both AMD and default wave32 NVIDIA hosts.
+        if !victory_shader::emit::single_wave_enabled() {
+            hash.update(b"VICTORY_WAVE_SINGLE_WAVE=0");
+        }
+        if !victory_shader::emit::lds_regions_enabled() {
+            hash.update(b"VICTORY_LDS_REGIONS=0");
+        }
+        if !victory_shader::emit::local_any_enabled() {
+            hash.update(b"VICTORY_WAVE_LOCAL_ANY=0");
+        }
         for name in [
             "VICTORY_PAIR_MEET",
             "VICTORY_PAIR_MEET_SKIP",

@@ -1088,10 +1088,20 @@ impl HostPipeline {
                 if matches!(cs_ok, 1 | 5 | 10 | 25 | 50 | 100) || cs_ok % 100 == 0 {
                     let (lowered_wave32, still_wave64) =
                         victory_shader::emit::wave32_compute_stats();
+                    let f = victory_shader::emit::wave32_compute_form_stats();
                     tracing::info!(
                         compute_pipelines_ok = cs_ok,
                         lowered_wave32,
                         still_wave64,
+                        plain = f.plain,
+                        local_idiom = f.local_idiom,
+                        pair_meet = f.pair_meet,
+                        single_wave = f.single_wave,
+                        local_approx = f.local_approx,
+                        local_approx_any = f.local_approx_any,
+                        lds_lockstep = f.lds_lockstep,
+                        wide_last = f.wide_last,
+                        exact64 = f.exact64,
                         "wave32 compute lowering summary"
                     );
                 }

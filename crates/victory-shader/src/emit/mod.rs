@@ -620,6 +620,31 @@ pub fn lds_lockstep_enabled() -> bool {
     std::env::var_os("VICTORY_LDS_LOCKSTEP").is_none_or(|value| value != "0")
 }
 
+/// Whether T23's multi-wave (`group > 64`) single-console-wave widening (`widen_single_wave`)
+/// is enabled (`VICTORY_WAVE_SINGLE_WAVE=0` disables; default ON on wave32).
+pub fn single_wave_enabled() -> bool {
+    std::env::var_os("VICTORY_WAVE_SINGLE_WAVE").is_none_or(|value| value != "0")
+}
+
+/// Whether T23's LDS region relaxations (`lds_disjoint_region`, `lds_single_lane_region`,
+/// `lds_atomic_cas_region`) are enabled (`VICTORY_LDS_REGIONS=0` disables; default ON).
+pub fn lds_regions_enabled() -> bool {
+    lower::lds_regions_enabled()
+}
+
+/// Whether the approximate `with_local_waves_any` ("every mask and lane read per host wave")
+/// fallback is enabled (`VICTORY_WAVE_LOCAL_ANY=0` disables; default ON).
+pub fn local_any_enabled() -> bool {
+    std::env::var_os("VICTORY_WAVE_LOCAL_ANY").is_none_or(|value| value != "0")
+}
+
+/// Whether `VICTORY_WAVE_FOLDED=1` is set on a wave32 host (default OFF): tries exact 64->32
+/// wave folding with ordered LDS before approximate local-wave forms for stuck wave64 CS.
+pub fn wave_folded_on() -> bool {
+    lower::host_max_wave() == 32
+        && std::env::var_os("VICTORY_WAVE_FOLDED").is_some_and(|v| v == "1")
+}
+
 /// Whether `VICTORY_WAVE_WIDE=last` is active: default ON on wave32 hosts when unset or
 /// `"last"`, and always OFF on wave64 hosts (AMD).
 fn wave_wide_last_enabled() -> bool {
@@ -805,11 +830,83 @@ const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
 /// Emits a program whose earlier stages already ran.
 pub static WAVE32_CS_LOWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_CS_STUCK64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_PLAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_LOCAL_IDIOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_PAIR_MEET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_SINGLE_WAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_LOCAL_APPROX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_LOCAL_APPROX_ANY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_LDS_LOCKSTEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_WIDE_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_CS_FORM_EXACT64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_MS_EMULATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_MS_LOWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_MS_STUCK64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_MS_FAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_MS_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// Lowering form that succeeded for the most recent console wave64 CS on a wave32 host.
+    static LAST_CS_FORM: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Per-form breakdown of console `wave64` compute shaders lowered to `wave32`
+/// on a `WaveLaneCountMax == 32` host (always all zeros on AMD).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Wave32CsFormStats {
+    pub plain: u64,
+    pub local_idiom: u64,
+    pub pair_meet: u64,
+    pub single_wave: u64,
+    pub local_approx: u64,
+    pub local_approx_any: u64,
+    pub lds_lockstep: u64,
+    pub wide_last: u64,
+    pub exact64: u64,
+}
+
+/// Returns and clears the lowering form recorded for the current thread's most
+/// recent console `wave64` compute shader translation on a wave32 host.
+pub fn take_last_cs_form() -> Option<&'static str> {
+    LAST_CS_FORM.take()
+}
+
+fn note_cs_form(track_w32_cs: bool, form: &'static str) {
+    if track_w32_cs {
+        LAST_CS_FORM.set(Some(form));
+    }
+}
+
+fn count_cs_form(form: &'static str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    match form {
+        "local_idiom" => { WAVE32_CS_FORM_LOCAL_IDIOM.fetch_add(1, Relaxed); }
+        "pair_meet" => { WAVE32_CS_FORM_PAIR_MEET.fetch_add(1, Relaxed); }
+        "single_wave" => { WAVE32_CS_FORM_SINGLE_WAVE.fetch_add(1, Relaxed); }
+        "local_approx" => { WAVE32_CS_FORM_LOCAL_APPROX.fetch_add(1, Relaxed); }
+        "local_approx_any" => { WAVE32_CS_FORM_LOCAL_APPROX_ANY.fetch_add(1, Relaxed); }
+        "lds_lockstep" => { WAVE32_CS_FORM_LDS_LOCKSTEP.fetch_add(1, Relaxed); }
+        "wide_last" => { WAVE32_CS_FORM_WIDE_LAST.fetch_add(1, Relaxed); }
+        "exact64" => { WAVE32_CS_FORM_EXACT64.fetch_add(1, Relaxed); }
+        _ => { WAVE32_CS_FORM_PLAIN.fetch_add(1, Relaxed); }
+    }
+}
+
+/// Per-form counters for console `wave64` compute shaders lowered to `wave32`.
+pub fn wave32_compute_form_stats() -> Wave32CsFormStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    Wave32CsFormStats {
+        plain: WAVE32_CS_FORM_PLAIN.load(Relaxed),
+        local_idiom: WAVE32_CS_FORM_LOCAL_IDIOM.load(Relaxed),
+        pair_meet: WAVE32_CS_FORM_PAIR_MEET.load(Relaxed),
+        single_wave: WAVE32_CS_FORM_SINGLE_WAVE.load(Relaxed),
+        local_approx: WAVE32_CS_FORM_LOCAL_APPROX.load(Relaxed),
+        local_approx_any: WAVE32_CS_FORM_LOCAL_APPROX_ANY.load(Relaxed),
+        lds_lockstep: WAVE32_CS_FORM_LDS_LOCKSTEP.load(Relaxed),
+        wide_last: WAVE32_CS_FORM_WIDE_LAST.load(Relaxed),
+        exact64: WAVE32_CS_FORM_EXACT64.load(Relaxed),
+    }
+}
 
 /// Counts `(lowered_to_wave32, still_wave64)` for console `wave64` compute
 /// shaders translated on a `WaveLaneCountMax == 32` host (always `(0, 0)` on AMD).
@@ -903,10 +1000,15 @@ fn emit(
     let track_w32_cs = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
     let track_w32_ms = is_emu_ms && native.wave64 && lower::host_max_wave() == 32;
     let track_w32 = track_w32_cs || track_w32_ms;
-    let record_lowered = |used_full: bool| {
+    if track_w32_cs {
+        LAST_CS_FORM.set(None);
+    }
+    let record_lowered = |used_full: bool, cs_form: &'static str| {
         use std::sync::atomic::Ordering::Relaxed;
         if track_w32_cs {
             WAVE32_CS_LOWERED.fetch_add(1, Relaxed);
+            LAST_CS_FORM.set(Some(cs_form));
+            count_cs_form(cs_form);
         }
         if is_emu_ms && lower::host_max_wave() == 32 {
             WAVE32_MS_EMULATED.fetch_add(1, Relaxed);
@@ -933,7 +1035,7 @@ fn emit(
             lds_lockstep(c, native, p)
         };
         if let Ok(shader) = lockstep {
-            record_lowered(true);
+            record_lowered(true, "lds_lockstep");
             return Ok(shader);
         }
     }
@@ -961,7 +1063,7 @@ fn emit(
         if let Ok((shader, wave)) = last_try
             && (!track_w32 || wave != Some(64))
         {
-            record_lowered(true);
+            record_lowered(true, "wide_last");
             return Ok(shader);
         }
     }
@@ -977,7 +1079,7 @@ fn emit(
             }
         }
         if let Ok(shader) = res_fold {
-            WAVE32_CS_LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            record_lowered(true, "exact64");
             return Ok(shader);
         }
     }
@@ -994,8 +1096,12 @@ fn emit(
         if track_w32_cs {
             if *wave == Some(64) {
                 WAVE32_CS_STUCK64.fetch_add(1, Relaxed);
+                LAST_CS_FORM.set(None);
             } else {
+                let form = LAST_CS_FORM.get().unwrap_or("plain");
+                LAST_CS_FORM.set(Some(form));
                 WAVE32_CS_LOWERED.fetch_add(1, Relaxed);
+                count_cs_form(form);
             }
         } else if track_w32_ms {
             if *wave == Some(64) {
@@ -1060,6 +1166,7 @@ fn emit_forms(
     {
         return lower::with_mesh_wave32(|| emit_forms(c, native, p, st, io, res));
     }
+    let track_w32_cs = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
     let track_w32 = (native.stage == HwStage::Cs || (is_emu_ms && lower::mesh_full_on()))
         && native.wave64
         && lower::host_max_wave() == 32;
@@ -1131,6 +1238,7 @@ fn emit_forms(
             let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
             report("local waves (idiom), first", &local);
             if done(&local) {
+                note_cs_form(track_w32_cs, "local_idiom");
                 return local;
             }
         }
@@ -1176,6 +1284,7 @@ fn emit_forms(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
+                    note_cs_form(track_w32_cs, "plain");
                     return again;
                 }
             }
@@ -1201,6 +1310,7 @@ fn emit_forms(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
+                        note_cs_form(track_w32_cs, "plain");
                         return again;
                     }
                 }
@@ -1217,6 +1327,7 @@ fn emit_forms(
                             }
                         }
                         if let Ok(shader) = r {
+                            note_cs_form(track_w32_cs, "exact64");
                             return Ok((shader, Some(32)));
                         }
                     }
@@ -1244,6 +1355,7 @@ fn emit_forms(
                             &again,
                         );
                         if done(&again) {
+                            note_cs_form(track_w32_cs, "pair_meet");
                             return again;
                         }
                     }
@@ -1252,8 +1364,9 @@ fn emit_forms(
                 // single-console-wave partitions (e.g. `if (tid < 64) { ... } else { ... }`):
                 // widen ONLY branches provably executed by at most one console wave, using a
                 // group-wide LDS vote so all host waves march through barriers in lockstep
-                // without divergence or deadlock.
-                if let Some((threads, _, _)) = wave32_compute_like(native)
+                // without divergence or deadlock (`VICTORY_WAVE_SINGLE_WAVE=0` disables).
+                if single_wave_enabled()
+                    && let Some((threads, _, _)) = wave32_compute_like(native)
                     && threads.iter().product::<u32>() > 64
                 {
                     let bases = [
@@ -1266,8 +1379,24 @@ fn emit_forms(
                         let again = widen_single_wave(c, native, base, threads, why);
                         report("single-wave group-wide branches", &again);
                         if done(&again) {
+                            note_cs_form(track_w32_cs, "single_wave");
                             return again;
                         }
+                    }
+                }
+                // `VICTORY_WAVE_FOLDED=1` (opt-in A/B bisect): try exact 64->32 wave folding
+                // with ordered LDS before approximate local-wave forms for stuck wave64 CS.
+                if wave_folded_on() && track_w32_cs {
+                    let r = lower::with_exact_lds(|| folded(c, native, why));
+                    if why {
+                        match &r {
+                            Ok(_) => wave_why!("WAVE64-RETRY folded (VICTORY_WAVE_FOLDED=1): wave Some(32) digest {digest_hex}"),
+                            Err(e) => wave_why!("WAVE64-RETRY folded (VICTORY_WAVE_FOLDED=1): {e}"),
+                        }
+                    }
+                    if let Ok(shader) = r {
+                        note_cs_form(track_w32_cs, "exact64");
+                        return Ok((shader, Some(32)));
                     }
                 }
                 if strict {
@@ -1284,6 +1413,7 @@ fn emit_forms(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
+                        note_cs_form(track_w32_cs, if exact { "local_idiom" } else { "local_approx" });
                         return local;
                     }
                 }
@@ -1292,17 +1422,19 @@ fn emit_forms(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
+                    note_cs_form(track_w32_cs, if exact { "local_idiom" } else { "local_approx" });
                     return local;
                 }
             }
         }
-        if local_on && !exact_only && !strict && !skipped {
+        if local_on && local_any_enabled() && !exact_only && !strict && !skipped {
             // Last: every mask and lane read per host wave.
             for (name, f) in forms.iter().chain(std::iter::once(&("without skips, scalars followed", deep.clone()))) {
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                     if done(&local) {
+                        note_cs_form(track_w32_cs, "local_approx_any");
                         return local;
                     }
                 }
@@ -1310,6 +1442,7 @@ fn emit_forms(
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             report("local waves (APPROXIMATE, any mask)", &local);
             if done(&local) {
+                note_cs_form(track_w32_cs, "local_approx_any");
                 return local;
             }
         }
@@ -1333,6 +1466,7 @@ fn emit_forms(
                 };
                 report("wave-wide branches (last)", &again);
                 if done(&again) {
+                    note_cs_form(track_w32_cs, "wide_last");
                     return again;
                 }
             }
@@ -1352,7 +1486,10 @@ fn emit_forms(
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
-                Ok(_) => again,
+                Ok(_) => {
+                    note_cs_form(track_w32_cs, "wide_last");
+                    again
+                }
                 Err(_) => emit_program(c, native, p, st, io, res),
             }
         }

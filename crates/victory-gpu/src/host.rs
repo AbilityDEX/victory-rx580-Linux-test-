@@ -1336,6 +1336,10 @@ fn create() -> windows::core::Result<Host> {
                 pair_meet = victory_shader::emit::pair_meetings(),
                 lds_lockstep = victory_shader::emit::lds_lockstep_enabled(),
                 exact64 = victory_shader::emit::exact64_default_on(),
+                wave_folded = victory_shader::emit::wave_folded_on(),
+                single_wave = victory_shader::emit::single_wave_enabled(),
+                lds_regions = victory_shader::emit::lds_regions_enabled(),
+                local_any = victory_shader::emit::local_any_enabled(),
                 wave_retire = std::env::var_os("VICTORY_WAVE_RETIRE").is_none_or(|v| v != "0"),
                 wave_wide = std::env::var("VICTORY_WAVE_WIDE").unwrap_or_else(|_| "last".to_owned()),
                 "wave32 compute/emulated-mesh lowering active for console wave64 shaders (WaveLaneCountMax=32)"
