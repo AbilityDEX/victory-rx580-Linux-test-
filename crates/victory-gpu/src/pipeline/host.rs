@@ -954,6 +954,22 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host emulated mesh pipeline");
+            if victory_shader::emit::host_settings()[0] == 32 {
+                static EMU_MS_OK: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let ok = EMU_MS_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if matches!(ok, 1 | 5 | 10 | 25 | 50 | 100) || ok % 100 == 0 {
+                    let (emulated_ms, lowered, still_wave64) =
+                        victory_shader::emit::wave32_mesh_stats();
+                    tracing::info!(
+                        emulated_ms,
+                        lowered,
+                        still_wave64,
+                        pipelines_ok = ok,
+                        "wave32 mesh lowering summary"
+                    );
+                }
+            }
             // The strides seen, the largest so far logged: how many groups of
             // a draw fit in a slot (`VICTORY_MESH_SLOT_MB`).
             static LARGEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

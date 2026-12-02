@@ -154,10 +154,15 @@ fn build() -> [u8; 32] {
     for value in host_cfg {
         hash.update(&value.to_le_bytes());
     }
-    // Invalidate pre-fix wave32 compute translations on WaveLaneCountMax=32 hosts
-    // (NVIDIA) without touching AMD (`host_cfg[0] == 64`) cache keys or versions.
+    // Invalidate pre-fix wave32 compute & emulated-mesh translations on
+    // WaveLaneCountMax=32 hosts (NVIDIA) without touching AMD (`host_cfg[0] == 64`)
+    // cache keys or versions. `WAVE32_MS_V1` is mixed only when `emulate_mesh`
+    // (`host_cfg[5] != 0`) is active, so native-mesh NVIDIA caches stay hot too.
     if host_cfg[0] == 32 {
         hash.update(b"WAVE32_CS_V4");
+        if host_cfg[5] != 0 {
+            hash.update(b"WAVE32_MS_V1");
+        }
         for name in [
             "VICTORY_PAIR_MEET",
             "VICTORY_PAIR_MEET_SKIP",

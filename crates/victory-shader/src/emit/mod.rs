@@ -803,6 +803,9 @@ const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
 /// Emits a program whose earlier stages already ran.
 pub static WAVE32_CS_LOWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WAVE32_CS_STUCK64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_MS_EMULATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_MS_LOWERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WAVE32_MS_STUCK64: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Counts `(lowered_to_wave32, still_wave64)` for console `wave64` compute
 /// shaders translated on a `WaveLaneCountMax == 32` host (always `(0, 0)` on AMD).
@@ -814,6 +817,30 @@ pub fn wave32_compute_stats() -> (u64, u64) {
     )
 }
 
+/// Counts `(emulated_ms, lowered, still_wave64)` for software-emulated mesh
+/// shaders translated on a `WaveLaneCountMax == 32` host (always `(0, 0, 0)` on
+/// AMD or native-mesh hosts).
+pub fn wave32_mesh_stats() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        WAVE32_MS_EMULATED.load(Relaxed),
+        WAVE32_MS_LOWERED.load(Relaxed),
+        WAVE32_MS_STUCK64.load(Relaxed),
+    )
+}
+
+/// Thread-group shape, LDS bytes, and `is_emu_mesh` flag for compute shaders
+/// and software-emulated mesh shaders (`emulate_mesh()`).
+fn wave32_compute_like(native: &NativeProgram) -> Option<([u32; 3], u32, bool)> {
+    match &native.io {
+        crate::native::StageIo::Cs(cs) => Some((cs.threads, cs.lds_bytes(), false)),
+        crate::native::StageIo::Ms(ms) if lower::emulate_mesh() => {
+            Some(([ms.threads, 1, 1], ms.lds_bytes, true))
+        }
+        _ => None,
+    }
+}
+
 fn lds_lockstep(
     c: &Container,
     native: &NativeProgram,
@@ -823,13 +850,13 @@ fn lds_lockstep(
         offset: 0,
         what: NO_WAVE32,
     };
-    let crate::native::StageIo::Cs(cs) = native.io else {
+    let Some((group_threads, lds_bytes, is_emu_mesh)) = wave32_compute_like(native) else {
         return Err(no_form);
     };
-    let threads = cs.threads.iter().product::<u32>();
+    let threads = group_threads.iter().product::<u32>();
     if !native.wave64
         || lower::host_max_wave() != 32
-        || cs.lds_bytes() == 0
+        || lds_bytes == 0
         || !(64..=1024).contains(&threads)
         || threads % 64 != 0
     {
@@ -839,6 +866,10 @@ fn lds_lockstep(
     let attempt = || widen(c, native, p, why);
     let result = if threads == 64 {
         attempt()
+    } else if is_emu_mesh {
+        // Indirect mesh dispatches have no known grid size, so keep meet
+        // counters inside LDS instead of spilling to `SLOT_WAVE_SCRATCH`.
+        lower::with_half_meets(attempt)
     } else {
         lower::with_spillable_meets(attempt)
     };
@@ -862,7 +893,22 @@ fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let track_w32 = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    let is_emu_ms = native.stage == HwStage::Ms && lower::emulate_mesh();
+    let track_w32_cs = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    let track_w32_ms = is_emu_ms && native.wave64 && lower::host_max_wave() == 32;
+    let track_w32 = track_w32_cs || track_w32_ms;
+    let record_lowered = || {
+        use std::sync::atomic::Ordering::Relaxed;
+        if track_w32_cs {
+            WAVE32_CS_LOWERED.fetch_add(1, Relaxed);
+        }
+        if is_emu_ms && lower::host_max_wave() == 32 {
+            WAVE32_MS_EMULATED.fetch_add(1, Relaxed);
+        }
+        if track_w32_ms {
+            WAVE32_MS_LOWERED.fetch_add(1, Relaxed);
+        }
+    };
     let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
     let skipped = wide_fallback_skipped() && !wide_on;
     let r = emit_split(c, native, p, st, io, res);
@@ -871,13 +917,18 @@ fn emit(
     if needs_last_resort && track_w32 && !skipped && lds_lockstep_enabled()
         && let Ok(shader) = lds_lockstep(c, native, p)
     {
-        WAVE32_CS_LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record_lowered();
         return Ok(shader);
     }
-    // `VICTORY_WAVE_WIDE=last` (default on wave32 hosts): a compute program every earlier
-    // form and threading retry left refused or at 64 lanes, tried once more with wave-wide
-    // branches so programs already handled by barrier-free forms are never touched.
-    if needs_last_resort && !skipped && native.stage == HwStage::Cs && wave_wide_last_enabled() {
+    // `VICTORY_WAVE_WIDE=last` (default on wave32 hosts): a compute or emulated-mesh
+    // program every earlier form and threading retry left refused or at 64 lanes, tried
+    // once more with wave-wide branches so programs already handled by barrier-free forms
+    // are never touched.
+    if needs_last_resort
+        && !skipped
+        && (native.stage == HwStage::Cs || is_emu_ms)
+        && wave_wide_last_enabled()
+    {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -888,15 +939,13 @@ fn emit(
         if let Ok((shader, wave)) = emit_forms(c, native, p, st, io, res)
             && (!track_w32 || wave != Some(64))
         {
-            if track_w32 {
-                WAVE32_CS_LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+            record_lowered();
             return Ok(shader);
         }
     }
     // Final exact wave32 rescue (`VICTORY_EXACT64`): fold 64 console lanes onto 32 host lanes
     // with ordered LDS (`with_exact_lds`) if every other form left the shader refused/wave64.
-    if needs_last_resort && track_w32 && exact64() {
+    if needs_last_resort && track_w32_cs && exact64() {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let res_fold = lower::with_exact_lds(|| folded(c, native, why));
         if why {
@@ -910,13 +959,23 @@ fn emit(
             return Ok(shader);
         }
     }
-    if track_w32
-        && let Ok((_, wave)) = &r
-    {
-        if *wave == Some(64) {
-            WAVE32_CS_STUCK64.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            WAVE32_CS_LOWERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok((_, wave)) = &r {
+        use std::sync::atomic::Ordering::Relaxed;
+        if is_emu_ms && lower::host_max_wave() == 32 {
+            WAVE32_MS_EMULATED.fetch_add(1, Relaxed);
+        }
+        if track_w32_cs {
+            if *wave == Some(64) {
+                WAVE32_CS_STUCK64.fetch_add(1, Relaxed);
+            } else {
+                WAVE32_CS_LOWERED.fetch_add(1, Relaxed);
+            }
+        } else if track_w32_ms {
+            if *wave == Some(64) {
+                WAVE32_MS_STUCK64.fetch_add(1, Relaxed);
+            } else {
+                WAVE32_MS_LOWERED.fetch_add(1, Relaxed);
+            }
         }
     }
     r.map(|(shader, _)| shader)
@@ -960,7 +1019,10 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
-    let track_w32 = native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    let is_emu_ms = native.stage == HwStage::Ms && lower::emulate_mesh();
+    let track_w32 = (native.stage == HwStage::Cs || is_emu_ms)
+        && native.wave64
+        && lower::host_max_wave() == 32;
     let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
     let wide_on = wide_option.as_ref().is_some_and(|v| v == "1");
     let last = wave_wide_last_enabled() && WIDE_LAST.get();
@@ -1078,9 +1140,10 @@ fn emit_forms(
                 }
             }
         }
-        let multi = matches!(native.io, crate::native::StageIo::Cs(cs)
-            if (128..=1024).contains(&cs.threads.iter().product::<u32>())
-                && cs.threads.iter().product::<u32>() % 64 == 0);
+        let multi = wave32_compute_like(native).is_some_and(|(threads, _, _)| {
+            let group = threads.iter().product::<u32>();
+            (128..=1024).contains(&group) && group % 64 == 0
+        });
         let skipped = wide_fallback_skipped() && !wide_on;
         let pair_default = multi && !skipped && pair_meetings() && !pair_skipped();
         let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
@@ -1105,7 +1168,7 @@ fn emit_forms(
                 // with ordered LDS (`VICTORY_EXACT64`), never taking broken `widen` or
                 // approximate local-wave forms.
                 if skipped {
-                    if exact64() {
+                    if exact64() && native.stage == HwStage::Cs {
                         let r = lower::with_exact_lds(|| folded(c, native, why));
                         if why {
                             match &r {
@@ -1145,13 +1208,13 @@ fn emit_forms(
                         }
                     }
                 }
-                // Multi-wave (`group > 64`) compute shaders with single-console-wave
-                // partitions (e.g. `if (tid < 64) { ... } else { ... }`): widen ONLY
-                // branches provably executed by at most one console wave, using a
-                // group-wide LDS vote so all host waves march through barriers in
-                // lockstep without divergence or deadlock.
-                if let crate::native::StageIo::Cs(cs) = native.io
-                    && cs.threads.iter().product::<u32>() > 64
+                // Multi-wave (`group > 64`) compute and emulated-mesh shaders with
+                // single-console-wave partitions (e.g. `if (tid < 64) { ... } else { ... }`):
+                // widen ONLY branches provably executed by at most one console wave, using a
+                // group-wide LDS vote so all host waves march through barriers in lockstep
+                // without divergence or deadlock.
+                if let Some((threads, _, _)) = wave32_compute_like(native)
+                    && threads.iter().product::<u32>() > 64
                 {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
@@ -1160,7 +1223,7 @@ fn emit_forms(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen_single_wave(c, native, base, cs.threads, why);
+                        let again = widen_single_wave(c, native, base, threads, why);
                         report("single-wave group-wide branches", &again);
                         if done(&again) {
                             return again;
@@ -1245,7 +1308,7 @@ fn emit_forms(
     };
     match original {
         Err(ShaderError::Unsupported { what, .. })
-            if native.stage == HwStage::Cs && what == lower::LANE_MASK && lane_mask_wide =>
+            if (native.stage == HwStage::Cs || is_emu_ms) && what == lower::LANE_MASK && lane_mask_wide =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
@@ -1257,9 +1320,9 @@ fn emit_forms(
     }
 }
 
-/// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
-/// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
-/// lowering names the blocks where the two host waves must meet and could not
+/// `p` (a console wave64 compute or emulated-mesh program on a host of 32-lane waves) with
+/// the per-lane branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]):
+/// the lowering names the blocks where the two host waves must meet and could not
 /// (`lower::take_needs`), the branches whose regions hold them are widened, and so on until
 /// it translates or a branch cannot be widened. Groups with several console waves use
 /// per-wave rendezvous (`lower::with_half_meets`).
@@ -1273,22 +1336,22 @@ fn widen(
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
     };
-    match native.io {
+    match wave32_compute_like(native) {
         // (a program whose waves are the host's meets no one: no barrier, any group)
-        crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        Some(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
+        Some((threads, _, _)) if threads.iter().product::<u32>() == 64 => {}
         // Each complete console wave meets its own two host halves.
-        crate::native::StageIo::Cs(cs)
+        Some((threads, _, _))
             if lower::half_meets()
-                && (64..=1024).contains(&cs.threads.iter().product::<u32>())
-                && cs.threads.iter().product::<u32>() % 64 == 0 => {}
-        crate::native::StageIo::Cs(cs) => {
+                && (64..=1024).contains(&threads.iter().product::<u32>())
+                && threads.iter().product::<u32>() % 64 == 0 => {}
+        Some((threads, _, _)) => {
             if why {
-                wave_why!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
+                wave_why!("WAVE64-WIDE not tried: thread groups of {:?}", threads);
             }
             return Err(NOT);
         }
-        _ => return Err(NOT),
+        None => return Err(NOT),
     }
     let mut wide = std::collections::HashSet::new();
     loop {

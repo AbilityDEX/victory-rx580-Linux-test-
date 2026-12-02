@@ -280,3 +280,31 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
   - `cargo test -j 5 -p victory-gpu --lib -- ram_census::tests pool::tests drop_levels_respects_size_alignment_and_cap exact_cap_evicts_oldest_unreferenced_entries residency`: **21/21 passed** (0 new warnings).
   - `cargo test -j 5 -p victory-hle --lib -- xmem`: **18/18 passed** (1 ignored bench, 0 warnings).
   - Release `victory.exe`: `13,626,880` bytes, SHA256 `02134008F4927CF485CABC2235163B918BEE7C528D8146644C683B2F22E62360`.
+
+
+### Task 29 — Wave32 Lowering for Emulated `wave64` Mesh Shaders (Pascal / `MeshShaderTier == 0` + `WaveLaneCountMax == 32`)
+- **Root Cause**:
+  - Pascal GPUs (GTX 1060, GTX 1070 Ti, GTX 1080 Ti) report `min=32 max=32 mesh_supported=false emulate_mesh=true barycentrics_supported=false`.
+  - Console GTA VI mesh shaders (`StageIo::Ms`) are `wave64` and rely on 64-lane cross-lane operations (`ballot`, `v_mbcnt_lo/hi`, `v_readlane_b32`, lane masks) and intra-wave LDS lockstep.
+  - On `fps-wave`, `StageIo::Ms` with `emulate_mesh == true` emitted `WaveSize(64)` (refused on Pascal); in `live`, the quick `wave = 32` patch (`ChapolinColoradoGTA`) made D3D12 accept the pipelines without enabling any of the wave64->wave32 lowering machinery (`exchange`, `halves`, `split_lds`, `lds_meet`, `group_sync_slot`, `half_meet`, `emit_forms` retries, `widen`, `lds_lockstep`, `WIDE_LAST`), causing 64-lane ballot/readlane/LDS math to run raw on 32-lane warps and shatter/tear mesh geometry and faces.
+- **Changes (wave32 + `emulate_mesh` only; AMD `host_max_wave() != 32` and native-mesh NVIDIA 100% untouched; zero overlap with T28's `table_slot_words`/`slot_word`)**:
+  1. **Unified Wave64->Wave32 Lowering for Emulated MS (`crates/victory-shader/src/emit/lower.rs`)**:
+     - Unified `StageIo::Ms(ms) if emu_mesh` with `StageIo::Cs(cs)` before `FOLDED` and `half_meet`, activating full wave64->wave32 lowering (`split_lds`, `lds_meet`, `exchange`, `halves`, `group_sync_slot`, `half_meet`) when `x.native.wave64 && host_max_wave() == 32`.
+     - Reserved 1 TGSM dword (`max_lds = HOST_LDS_DWORDS - 1 = 8191`) for `mesh_emu_prologue`'s `@mesh_group` global so total TGSM never exceeds 32 KiB.
+     - Disabled `SPILL_MEETS` (`SLOT_WAVE_SCRATCH`) for emulated MS because indirect `DispatchMesh` draws have `dispatch_grid == None` in `draw.rs`.
+     - Updated `mesh_thread()` to return `self.console_thread()` (cached in `self.flat` in `self.s.entry`, strictly after `zero_meet_slots` and `wave_base`) whenever `self.mesh_emu.is_some() && (self.halves.is_some() || self.exchange.is_some())`, so `Input::MeshThread` (`v0`), `mesh_emu_prologue` (`is_t0` + cull loop), vertex/primitive stores, `emit_indices`, and `console_lane()` all agree on the exact relabelled console thread index.
+     - Extended `wave_tid()` to support `StageIo::Ms(ms) if emulate_mesh()` and ensured `v_mbcnt_*` marks `WAVE_OPS` on wave32-lowered emulated MS.
+  2. **Multi-Form Retry & Stats (`crates/victory-shader/src/emit/mod.rs`)**:
+     - Added `wave32_compute_like()`, `WAVE32_MS_EMULATED`, `WAVE32_MS_LOWERED`, `WAVE32_MS_STUCK64`, and `pub fn wave32_mesh_stats() -> (u64, u64, u64)`.
+     - Extended `emit`, `emit_forms`, `lds_lockstep` (using `with_half_meets` inside LDS rather than `with_spillable_meets` for `emu_mesh`), `widen`, `widen_single_wave`, `LANE_MASK`, and `WIDE_LAST` to `HwStage::Ms` when `emulate_mesh()` is active (`exact64` / `fold.rs` stays CS-only).
+  3. **Wave32-Only Cache Tag & Summary Log (`crates/victory-gpu/src/shader_cache.rs`, `host.rs`, `pipeline/host.rs`)**:
+     - Inside `if host_cfg[0] == 32` ONLY, mixed `b"WAVE32_MS_V1"` when `host_cfg[5] != 0` (`emulate_mesh == true`), invalidating pre-fix Pascal emulated-mesh caches while keeping both AMD (`host_cfg[0] == 64`) and native-mesh NVIDIA (`host_cfg[5] == 0`) cache keys 100% byte-identical.
+     - Updated wave32 startup log in `host.rs` (`cache_tag = "WAVE32_CS_V4+WAVE32_MS_V1"`, `wave32_ms_emu = true`) and added milestone summary log in `pipeline/host.rs`: `wave32 mesh lowering summary emulated_ms=N lowered=N still_wave64=0`.
+  4. **AS / PS & Bonus #6 (`barycentrics_supported=false`) Audit**:
+     - No `As` stage exists in `HwStage` (Series X meshlet culling runs in `HwStage::Cs`, already covered by wave32 CS lowering); `HwStage::Ps` uses `MaskData::Host` and quad-only cross-lane ops (`quadReadLaneAt`), both wave-size-independent.
+     - `barycentrics_supported=false` executes the exact same fallback on Polaris (RX 580) as Pascal: `Interp::Interpolated` and `Interp::Weighted` fall back cleanly to hardware interpolation (`Eval::Mode`), while `Interp::Vertex { vertex: 0 | 1 }` (`P10`/`P20`) and direct unloaded `Barycentric` VGPR reads return `0`. Because RX 580 uses the same fallback without shattered/patchy characters, Pascal's shattered faces are driven by the unlowered wave64 emulated-mesh shaders rather than missing barycentrics.
+- **Credits**: `ChapolinColoradoGTA` (original emulated-mesh wave32 patch), testers `Kevin` (GTX 1080 Ti), `shun` (GTX 1070 Ti), `Ahmed` (GTX 1060).
+- **Verification**:
+  - Added 3 unit + DXIL-validated (and D3D12-dispatch-capable via `Host::dispatch_emulated_mesh`) tests in `crates/victory-shader/src/emit/wave64_tests.rs`: `emulated_wave64_mesh_ballot_readlane_lowers_to_wave32`, `emulated_wave64_mesh_intra_wave_lds_lowers_to_wave32`, and `emulated_wave64_mesh_divergent_branch_lowers_to_wave32` (all emit `WaveSize=(32, 32)`, validate with Windows SDK `10.0.26100.0\x64\dxil.dll` for both CS and pass-through VS, leave AMD `WaveSize=(64, 64)` untouched, and pass `32/32` in `wave64_tests`).
+  - `cargo test -j 5 -p victory-gpu --lib -- shader_cache::tests`: **3/3 passed**.
+  - Release `victory.exe`: `13,628,928` bytes, SHA256 `ED8D5733C97E41E5520CDD5BC6942664FA0B0DA3589F568B1EED35BFCCFB82E8`.

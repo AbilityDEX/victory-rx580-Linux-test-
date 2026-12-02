@@ -884,10 +884,11 @@ fn lane_uniform(
 /// runs of 64 ids along x (a group 64-aligned along x, or one row): `id >> 6` and up is then one
 /// value per console wave ([`lane_uniform`]).
 fn wave_tid(p: &Program, x: &Parts<'_>) -> Option<Value> {
-    let StageIo::Cs(cs) = &x.native.io else {
-        return None;
+    let [tx, ty, tz] = match &x.native.io {
+        StageIo::Cs(cs) => cs.threads,
+        StageIo::Ms(ms) if emulate_mesh() => [ms.threads, 1, 1],
+        _ => return None,
     };
-    let [tx, ty, tz] = cs.threads;
     if !x.native.wave64 || !(tx.is_multiple_of(64) || (ty, tz) == (1, 1)) {
         return None;
     }
@@ -2764,16 +2765,30 @@ impl<'a> Lower<'a> {
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<Option<u32>> = None;
         let mut group_sync_slot: Option<u32> = None;
-        if let StageIo::Cs(cs) = x.native.io {
-            s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+        let compute_like = match &x.native.io {
+            StageIo::Cs(cs) => Some((cs.threads, cs.lds_bytes() / 4, false)),
+            StageIo::Ms(ms) if emu_mesh => Some(([ms.threads, 1, 1], ms.lds_bytes.div_ceil(4), true)),
+            _ => None,
+        };
+        if let Some((threads, lds_dwords, is_emu_mesh)) = compute_like {
+            s.threads = Some(threads);
+            s.lds_dwords = lds_dwords;
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
             console_lanes = has_console_lanes();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
+            let group = threads.iter().product::<u32>();
             let one_wave = group <= wave;
+            // Emulated mesh shaders also allocate a 1-dword `@mesh_group` TGSM global in
+            // `mesh_emu_prologue`, so leave 1 dword of headroom below the 32 KiB DXIL limit.
+            // Indirect mesh dispatches have no known grid size, so never spill to `SLOT_WAVE_SCRATCH`.
+            let max_lds = if is_emu_mesh {
+                HOST_LDS_DWORDS - 1
+            } else {
+                HOST_LDS_DWORDS
+            };
+            let can_spill = !is_emu_mesh && SPILL_MEETS.get();
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
@@ -2813,7 +2828,7 @@ impl<'a> Lower<'a> {
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
                         if !lds_ok {
-                            match lds_meetings(p, x.st, &all, cs.threads) {
+                            match lds_meetings(p, x.st, &all, threads) {
                                 Ok(meet) => {
                                     lds_meet = Some((all.clone(), meet));
                                     lds_ok = true;
@@ -2840,7 +2855,7 @@ impl<'a> Lower<'a> {
                                 } else {
                                     2 * group.div_ceil(64)
                                 };
-                                if s.lds_dwords + extra <= HOST_LDS_DWORDS || SPILL_MEETS.get() {
+                                if s.lds_dwords + extra <= max_lds || can_spill {
                                     exchange = Some((s.lds_dwords, group <= 32, all));
                                     s.lds_dwords += extra;
                                 } else {
@@ -2881,7 +2896,7 @@ impl<'a> Lower<'a> {
                         why.push("LDS in a group over 32");
                         match all_lane_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all, cs.threads).is_err() => {
+                            Some(all) if lds_meetings(p, x.st, &all, threads).is_err() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -2896,11 +2911,11 @@ impl<'a> Lower<'a> {
                 emulate_wave32_on_64 = true;
             }
             if wave == 32 && x.native.wave64 {
-                if s.lds_dwords < HOST_LDS_DWORDS || SPILL_MEETS.get() {
+                if s.lds_dwords < max_lds || can_spill {
                     // console threads go to host waves in the order the waves take them (`wave_base`)
                     halves = Some(Some(s.lds_dwords));
                     s.lds_dwords += 1;
-                } else if cs.threads[1] == 1 && cs.threads[2] == 1 {
+                } else if threads[1] == 1 && threads[2] == 1 {
                     // 1D threadgroup already at the 32 KiB DXIL TGSM limit: host waves hold
                     // consecutive 32-lane runs of `flattenedThreadIdInGroup`, needing 0 extra LDS.
                     halves = Some(None);
@@ -2916,10 +2931,10 @@ impl<'a> Lower<'a> {
                     || (exchange.as_ref().is_some_and(|e| !e.1)
                         && (0..p.blocks.len()).any(|b| {
                             matches!(x.st.exits[b], LaneExit::Branch { .. })
-                                && single_console_wave_block(p, x.st, b, cs.threads).is_some()
+                                && single_console_wave_block(p, x.st, b, threads).is_some()
                         }));
                 if needs_group_vote {
-                    if s.lds_dwords < HOST_LDS_DWORDS {
+                    if s.lds_dwords < max_lds {
                         group_sync_slot = Some(s.lds_dwords);
                         s.lds_dwords += 1;
                     } else {
@@ -2968,7 +2983,12 @@ impl<'a> Lower<'a> {
             let per = 2 * waves;
             let base = s.lds_dwords;
             let end = base + per;
-            if end > HOST_LDS_DWORDS
+            let max_lds = if emu_mesh && matches!(x.native.io, StageIo::Ms(_)) {
+                HOST_LDS_DWORDS - 1
+            } else {
+                HOST_LDS_DWORDS
+            };
+            if end > max_lds
                 && SPILL_MEETS.get()
                 && let StageIo::Cs(cs) = x.native.io
                 && cs.lds_bytes() / 4 <= HOST_LDS_DWORDS
@@ -2976,7 +2996,7 @@ impl<'a> Lower<'a> {
             {
                 spill_start = Some(cs.lds_bytes() / 4);
             }
-            let cap = u32::from(end <= HOST_LDS_DWORDS || spill_start.is_some());
+            let cap = u32::from(end <= max_lds || spill_start.is_some());
             if let Some(guest) = spill_start {
                 s.lds_dwords = guest;
             } else if cap != 0 {
@@ -3036,19 +3056,7 @@ impl<'a> Lower<'a> {
                 topology: ms.topology,
             };
             mesh_info = Some(mesh);
-            s.threads = Some([ms.threads, 1, 1]);
-            s.lds_dwords = ms.lds_bytes.div_ceil(4);
             if emu_mesh {
-                console_lanes = has_console_lanes();
-                let wave = if x.native.wave64 { 64 } else { 32 };
-                if !x.native.wave64 && host_min_wave() >= 64 {
-                    if console_lanes || (ms.threads <= wave && s.lds_dwords > 0) {
-                        emulate_wave32_on_64 = true;
-                        s.wave_size = Some(64);
-                    }
-                } else if console_lanes || (ms.threads <= wave && s.lds_dwords > 0) {
-                    s.wave_size = Some(wave);
-                }
                 let vectors = |els: &[SigElement]| {
                     els.iter()
                         .filter_map(|e| e.row)
@@ -3094,6 +3102,8 @@ impl<'a> Lower<'a> {
                 });
                 s.outputs.clear();
             } else {
+                s.threads = Some([ms.threads, 1, 1]);
+                s.lds_dwords = ms.lds_bytes.div_ceil(4);
                 s.prims = x.prims.clone();
                 s.mesh = Some(mesh);
             }
@@ -6954,20 +6964,28 @@ impl<'a> Lower<'a> {
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
-    /// primitive index.
+    /// primitive index. When a console `wave64` emulated mesh shader is lowered
+    /// to host `wave32` (`halves` / `exchange`), every thread uses the relabelled
+    /// console thread index so `Input::MeshThread`, `mesh_emu_prologue`, output
+    /// stores, and cross-lane ops agree on the same lane ordering.
     fn mesh_thread(&mut self) -> V {
         if let Some(f) = self.flat {
             return f;
         }
-        let e = self.s.entry;
-        let f = self.s.op(
-            e,
-            "flattenedThreadIdInGroup.i32",
-            Attr::ReadNone,
-            self.s.t.i32,
-            96,
-            &[],
-        );
+        let f = if self.mesh_emu.is_some() && (self.halves.is_some() || self.exchange.is_some()) {
+            self.s.flags |= flags::WAVE_OPS;
+            self.console_thread()
+        } else {
+            let e = self.s.entry;
+            self.s.op(
+                e,
+                "flattenedThreadIdInGroup.i32",
+                Attr::ReadNone,
+                self.s.t.i32,
+                96,
+                &[],
+            )
+        };
         self.flat = Some(f);
         f
     }
@@ -12630,7 +12648,10 @@ impl<'a> Lower<'a> {
                         return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                     }
                     self.s.flags |= flags::WAVE_OPS;
-                } else if self.mesh_info.is_none() {
+                } else if self.mesh_info.is_none()
+                    || (self.mesh_emu.is_some()
+                        && (self.halves.is_some() || self.exchange.is_some()))
+                {
                     self.cross_lane(false)?;
                 }
                 let lane = self.console_lane();
