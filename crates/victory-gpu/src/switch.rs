@@ -18,12 +18,20 @@ pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
 }
 
+/// Tri-state environment variable override: `None` if unset, `Some(false)` if
+/// `"0"`, `Some(true)` for any other value.
+#[cfg(windows)]
+pub(crate) fn env_override(name: &str) -> Option<bool> {
+    std::env::var_os(name).map(|v| v != "0")
+}
+
 /// Live-togglable boolean switches readable at runtime from `@<key>=0|1` lines
 /// in `%LOCALAPPDATA%\victory-rx580\skip.txt` (`VICTORY_SKIP_FILE`), falling
-/// back to their `VICTORY_<ENV>` environment variable (default OFF).
+/// back to their `VICTORY_<ENV>` environment variable and then the v0.2.8
+/// fps-wave defaults pack (guarded by `VICTORY_FPS_WAVE=0` / `@fps_wave=0`).
 ///
-/// Encoding in `LIVE_FLAGS`: `0` = unset in skip.txt (use env default OFF),
-/// `1` = forced OFF (`@key=0`), `2` = forced ON (`@key=1`).
+/// Encoding in `LIVE_FLAGS`: `0` = unset in skip.txt, `1` = forced OFF
+/// (`@key=0`), `2` = forced ON (`@key=1`).
 #[cfg(windows)]
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,17 +146,92 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
 ];
 
 #[cfg(windows)]
+impl LiveFlag {
+    /// Whether this flag is part of the v0.2.8 fps-wave default-ON pack
+    /// (measured clean in runs 4+5; reverted to v0.2.7 OFF by
+    /// `VICTORY_FPS_WAVE=0` or live `@fps_wave=0`).
+    #[inline(always)]
+    pub(crate) const fn default_on(self) -> bool {
+        matches!(
+            self,
+            // Live CPU group (28 switches):
+            Self::PageMapAside
+                | Self::TakeUnlocked
+                | Self::PortGuard
+                | Self::WideWake
+                | Self::PlaceApart
+                | Self::PlaceLane
+                | Self::RefreshBatch
+                | Self::WatchWords
+                | Self::GuardBatch
+                | Self::HeapPassLite
+                | Self::LazyLists
+                | Self::PreludeOfflineBatch
+                | Self::SimdCopyBack
+                | Self::StateCache
+                | Self::SubmitCoalesce
+                | Self::ResetReuse
+                | Self::KeepDedup
+                | Self::ShadowMru
+                | Self::EmuArena
+                | Self::DescCopyBatch
+                | Self::ParallelGather
+                | Self::LockfreePools
+                | Self::ShadowFastLocks
+                | Self::ViewsFastKey
+                | Self::PsoFastWait
+                | Self::DropNoopRefresh
+                | Self::DepthTwinUav
+                | Self::CbvDedup
+                // Live GPU group (5 switches):
+                | Self::PreciseBarriers
+                | Self::IndirectBatch8
+                | Self::PlacedMirror
+                | Self::PoolTight
+                | Self::PlacedTitle
+        )
+    }
+}
+
+#[cfg(windows)]
 static LIVE_FLAGS: [AtomicU8; LIVE_COUNT] = [const { AtomicU8::new(0) }; LIVE_COUNT];
+
+/// Master live kill switch for the v0.2.8 fps-wave defaults pack
+/// (`@fps_wave=0|1` in `skip.txt`): `0` = unset (follow `VICTORY_FPS_WAVE` env,
+/// default ON), `1` = forced OFF (`@fps_wave=0`), `2` = forced ON (`@fps_wave=1`).
+#[cfg(windows)]
+static LIVE_FPS_WAVE: AtomicU8 = AtomicU8::new(0);
 
 /// Live integer override for `VICTORY_LATE_WAIT_LISTS` (`@late_wait_lists=<N>`
 /// in `skip.txt`; `0` = unset, fall back to env/default 256).
 #[cfg(windows)]
 static LIVE_LATE_WAIT_LISTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Parses `@<key>=0|1` (and `@late_wait_lists=<N>`) lines from `VICTORY_SKIP_FILE` (`skip.txt`).
+/// Cached `VICTORY_FPS_WAVE` env check (default ON unless `"0"`).
+#[cfg(windows)]
+#[inline(always)]
+fn fps_wave_env_on() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var_os("VICTORY_FPS_WAVE").is_none_or(|v| v != "0"))
+}
+
+/// Whether the v0.2.8 fps-wave defaults pack is currently active.
+#[cfg(windows)]
+#[inline(always)]
+pub(crate) fn fps_wave_on() -> bool {
+    match LIVE_FPS_WAVE.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => fps_wave_env_on(),
+    }
+}
+
+/// Parses `@<key>=0|1`, `@fps_wave=0|1`, and `@late_wait_lists=<N>` lines from
+/// `VICTORY_SKIP_FILE` (`skip.txt`).
 #[cfg(windows)]
 pub(crate) fn read_live(text: &str) {
     let mut vals = [0u8; LIVE_COUNT];
+    let mut fps_wave = 0u8;
     let mut late_lists = 0usize;
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix('@') else { continue };
@@ -168,6 +251,10 @@ pub(crate) fn read_live(text: &str) {
             "0" | "off" | "false" => 1u8,
             _ => continue,
         };
+        if k.eq_ignore_ascii_case("fps_wave") {
+            fps_wave = parsed;
+            continue;
+        }
         for &(key, flag) in &LIVE_KEYS {
             if k.eq_ignore_ascii_case(key) {
                 vals[flag as usize] = parsed;
@@ -178,7 +265,51 @@ pub(crate) fn read_live(text: &str) {
     for (slot, val) in LIVE_FLAGS.iter().zip(vals) {
         slot.store(val, Relaxed);
     }
+    let prev_wave = LIVE_FPS_WAVE.swap(fps_wave, Relaxed);
+    if prev_wave != fps_wave {
+        match fps_wave {
+            1 => tracing::info!("fps-wave defaults OFF (@fps_wave=0 in skip.txt): v0.2.7 live defaults restored"),
+            2 => tracing::info!("fps-wave defaults ON (@fps_wave=1 in skip.txt)"),
+            _ => tracing::info!(
+                env_on = fps_wave_env_on(),
+                "fps-wave live override cleared (@fps_wave unset in skip.txt)"
+            ),
+        }
+    }
     LIVE_LATE_WAIT_LISTS.store(late_lists, Relaxed);
+}
+
+/// Logs one startup line announcing whether the v0.2.8 fps-wave defaults pack
+/// is ON (with the full default list) or OFF via `VICTORY_FPS_WAVE=0` /
+/// `@fps_wave=0`.
+#[cfg(windows)]
+pub(crate) fn log_startup_defaults() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Also peek at `VICTORY_SKIP_FILE` if present so startup logging
+        // reflects an initial `@fps_wave=0` before `skips_read()` runs.
+        if LIVE_FPS_WAVE.load(Relaxed) == 0
+            && let Some(path) = std::env::var_os("VICTORY_SKIP_FILE").filter(|v| !v.is_empty())
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            read_live(&text);
+        }
+        if fps_wave_on() {
+            let defaults: Vec<&str> = LIVE_KEYS
+                .iter()
+                .filter(|&&(_, f)| f.default_on())
+                .map(|&(k, _)| k)
+                .collect();
+            tracing::info!(
+                "fps-wave defaults ON (VICTORY_FPS_WAVE=0 to turn off): live=[{}], env=[VICTORY_PATCH_SSE4A, VICTORY_UNWATCHED_CPU, VICTORY_FLIGHT_DEDUP]",
+                defaults.join(", ")
+            );
+        } else {
+            tracing::info!(
+                "fps-wave defaults OFF (VICTORY_FPS_WAVE=0 / @fps_wave=0): v0.2.7 defaults active"
+            );
+        }
+    });
 }
 
 /// Live `@late_wait_lists=<N>` override if set (> 0), else `None`.
@@ -190,8 +321,8 @@ pub(crate) fn live_late_wait_lists() -> Option<usize> {
     (n > 0).then_some(n)
 }
 
-/// Fast-path live switch check (default OFF). If `@<key>` is set in `skip.txt`,
-/// that value wins immediately; otherwise returns `env_default`.
+/// Fast-path live switch check. If `@<key>` is set in `skip.txt`, that value
+/// wins immediately; otherwise returns `env_default`.
 #[cfg(windows)]
 #[allow(dead_code)]
 #[inline(always)]
@@ -203,16 +334,37 @@ pub(crate) fn live_or(flag: LiveFlag, env_default: bool) -> bool {
     }
 }
 
-/// Live-overridable default-OFF switch: checks `@<key>` in `skip.txt` first,
-/// then cached `VICTORY_<ENV>` env var (default OFF).
+/// Full live switch resolution with precedence:
+/// 1. Explicit per-flag `@<key>=0|1` in `skip.txt`
+/// 2. Explicit per-flag `VICTORY_<ENV>=0|1` env var (`Some(bool)`)
+/// 3. v0.2.8 fps-wave default-ON pack (`flag.default_on() && fps_wave_on()`),
+///    where `fps_wave_on()` respects `@fps_wave=0|1` then `VICTORY_FPS_WAVE=0`
+/// 4. `false` for flags outside the defaults pack.
+#[cfg(windows)]
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn resolve_live(flag: LiveFlag, env_ov: Option<bool>) -> bool {
+    match LIVE_FLAGS[flag as usize].load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => match env_ov {
+            Some(on) => on,
+            None => flag.default_on() && fps_wave_on(),
+        },
+    }
+}
+
+/// Live-overridable switch: checks `@<key>` in `skip.txt` first, then cached
+/// `VICTORY_<ENV>` env var if set, then v0.2.8 fps-wave default-ON pack
+/// (guarded by `VICTORY_FPS_WAVE=0` / `@fps_wave=0`), else OFF.
 #[cfg(windows)]
 #[macro_export]
 #[doc(hidden)]
 macro_rules! live_off {
     ($flag:expr, $env:literal) => {{
-        static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let env_on = *ENV.get_or_init(|| $crate::switch::on($env));
-        $crate::switch::live_or($flag, env_on)
+        static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let env_ov = *ENV.get_or_init(|| $crate::switch::env_override($env));
+        $crate::switch::resolve_live($flag, env_ov)
     }};
 }
 
@@ -274,21 +426,64 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn live_flags_parse_and_override() {
-        super::read_live(
+        use super::{LIVE_KEYS, LiveFlag, live_or, read_live, resolve_live};
+
+        // Verify exact v0.2.8 defaults pack membership (28 CPU + 5 GPU = 33).
+        let default_on_count = LIVE_KEYS.iter().filter(|&&(_, f)| f.default_on()).count();
+        assert_eq!(default_on_count, 33);
+        for stay_off in [
+            LiveFlag::MeshPacked,
+            LiveFlag::MeshMultiEi,
+            LiveFlag::HelperPriority,
+            LiveFlag::PortAllHeaps,
+            LiveFlag::FrameViewCache,
+            LiveFlag::TableContentDedup,
+        ] {
+            assert!(!stay_off.default_on(), "{stay_off:?} must stay default OFF");
+        }
+
+        // Legacy live_or behavior + per-flag overrides.
+        read_live(
             "@watch_words=1\n@placed_mirror=0\n@lockfree_pools=1\n@shadow_fast_locks=1\n@views_fast_key=1\n@pso_fast_wait=1\n@drop_noop_refresh=1\n@depth_twin_uav=1\n",
         );
-        assert!(super::live_or(super::LiveFlag::WatchWords, false));
-        assert!(!super::live_or(super::LiveFlag::PlacedMirror, true));
-        assert!(!super::live_or(super::LiveFlag::TakeUnlocked, false));
-        assert!(super::live_or(super::LiveFlag::LockfreePools, false));
-        assert!(super::live_or(super::LiveFlag::ShadowFastLocks, false));
-        assert!(super::live_or(super::LiveFlag::ViewsFastKey, false));
-        assert!(super::live_or(super::LiveFlag::PsoFastWait, false));
-        assert!(super::live_or(super::LiveFlag::DropNoopRefresh, false));
-        assert!(super::live_or(super::LiveFlag::DepthTwinUav, false));
-        super::read_live("");
-        assert!(!super::live_or(super::LiveFlag::WatchWords, false));
-        assert!(!super::live_or(super::LiveFlag::LockfreePools, false));
-        assert!(!super::live_or(super::LiveFlag::PsoFastWait, false));
+        assert!(live_or(LiveFlag::WatchWords, false));
+        assert!(!live_or(LiveFlag::PlacedMirror, true));
+        assert!(!live_or(LiveFlag::TakeUnlocked, false));
+        assert!(live_or(LiveFlag::LockfreePools, false));
+        assert!(live_or(LiveFlag::ShadowFastLocks, false));
+        assert!(live_or(LiveFlag::ViewsFastKey, false));
+        assert!(live_or(LiveFlag::PsoFastWait, false));
+        assert!(live_or(LiveFlag::DropNoopRefresh, false));
+        assert!(live_or(LiveFlag::DepthTwinUav, false));
+
+        // Master kill switch `@fps_wave=0`: turns all 33 defaults OFF, while
+        // explicit per-flag `@name=1` or env `Some(true)` still wins.
+        read_live("@fps_wave=0\n@cbv_dedup=1\n");
+        assert!(!resolve_live(LiveFlag::WatchWords, None));
+        assert!(!resolve_live(LiveFlag::PreciseBarriers, None));
+        assert!(!resolve_live(LiveFlag::PortGuard, None));
+        assert!(resolve_live(LiveFlag::CbvDedup, None));
+        assert!(resolve_live(LiveFlag::TakeUnlocked, Some(true)));
+        assert!(!resolve_live(LiveFlag::MeshPacked, None));
+
+        // Master switch ON (`@fps_wave=1`): turns all 33 defaults ON, while
+        // explicit `@name=0` or env `Some(false)` turns an individual flag OFF,
+        // and non-default flags stay OFF.
+        read_live("@fps_wave=1\n@cbv_dedup=0\n");
+        assert!(resolve_live(LiveFlag::WatchWords, None));
+        assert!(resolve_live(LiveFlag::PreciseBarriers, None));
+        assert!(resolve_live(LiveFlag::PortGuard, None));
+        assert!(!resolve_live(LiveFlag::CbvDedup, None));
+        assert!(!resolve_live(LiveFlag::TakeUnlocked, Some(false)));
+        assert!(!resolve_live(LiveFlag::MeshPacked, None));
+        assert!(!resolve_live(LiveFlag::MeshMultiEi, None));
+        assert!(!resolve_live(LiveFlag::FrameViewCache, None));
+        assert!(!resolve_live(LiveFlag::TableContentDedup, None));
+
+        // Reset clean state.
+        read_live("");
+        assert!(!live_or(LiveFlag::WatchWords, false));
+        assert!(!live_or(LiveFlag::LockfreePools, false));
+        assert!(!live_or(LiveFlag::PsoFastWait, false));
     }
 }

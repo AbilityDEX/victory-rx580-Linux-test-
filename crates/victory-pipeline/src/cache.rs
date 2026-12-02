@@ -28,11 +28,40 @@ impl CacheKey {
     }
 }
 
+/// Whether the v0.2.8 fps-wave defaults pack is enabled at startup (default ON
+/// unless `VICTORY_FPS_WAVE=0` or `@fps_wave=0` in `VICTORY_SKIP_FILE`).
+fn fps_wave_default_on() -> bool {
+    let env_on = std::env::var_os("VICTORY_FPS_WAVE").is_none_or(|v| v != "0");
+    let Some(path) = std::env::var_os("VICTORY_SKIP_FILE").filter(|v| !v.is_empty()) else {
+        return env_on;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return env_on;
+    };
+    let mut live: Option<bool> = None;
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix('@') else { continue };
+        let Some((k, v)) = rest.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case("fps_wave") {
+            match v.trim() {
+                "1" | "on" | "true" => live = Some(true),
+                "0" | "off" | "false" => live = Some(false),
+                _ => {}
+            }
+        }
+    }
+    live.unwrap_or(env_on)
+}
+
 /// Whether concurrent cache misses on the same key share one in-flight conversion
-/// (`VICTORY_FLIGHT_DEDUP=1`, default OFF).
+/// (default ON in v0.2.8 unless `VICTORY_FLIGHT_DEDUP=0`, `VICTORY_FPS_WAVE=0`,
+/// or `@fps_wave=0`).
 fn flight_dedup_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FLIGHT_DEDUP").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_FLIGHT_DEDUP") {
+        Some(v) => v != "0",
+        None => fps_wave_default_on(),
+    })
 }
 
 // Only in-flight keys occupy the registry. A hit never takes this lock.

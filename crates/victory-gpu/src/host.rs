@@ -1180,6 +1180,7 @@ fn conservative_raster_tier(device: &ID3D12Device) -> i32 {
 }
 
 fn create() -> windows::core::Result<Host> {
+    crate::switch::log_startup_defaults();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.

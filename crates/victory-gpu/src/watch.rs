@@ -1864,10 +1864,15 @@ pub(crate) fn port_guard() -> bool {
     if PORT_GUARD_IN_TEST.get() {
         return true;
     }
-    // Read here: the switch of renderer port #6 (live-togglable via `@port_guard=0|1`).
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let env_on = *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"));
-    crate::switch::live_or(crate::switch::LiveFlag::PortGuard, env_on)
+    // Read here: the switch of renderer port #6 (v0.2.8 default ON unless
+    // `VICTORY_FPS_WAVE=0` / `@fps_wave=0`; live-togglable via `@port_guard=0|1`).
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env_ov = *ENV.get_or_init(|| {
+        std::env::var("VICTORY_PORT_GUARD")
+            .ok()
+            .map(|v| v.trim() == "1")
+    });
+    crate::switch::resolve_live(crate::switch::LiveFlag::PortGuard, env_ov)
 }
 
 /// With renderer port #6: whether a submission's look at which refreshes
@@ -4088,6 +4093,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
