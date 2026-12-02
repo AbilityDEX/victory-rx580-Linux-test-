@@ -4408,6 +4408,37 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     true
 }
 
+/// Whether exact per-fence / per-value waits are active (`@exact_fence_wait=1`
+/// or `VICTORY_EXACT_FENCE_WAIT=1`, default OFF; credit Wyrchik).
+///
+/// When ON (with `relay()`), blocking fence waits (`SetEventOnCompletion(v, NULL)`),
+/// memory-value waits (`late_met`), and `VICTORY_BVH_SIZES_WAIT=1` waits wake as
+/// soon as the target fence/value/submission lands instead of draining all newer
+/// unrelated GPU flights behind `host.submitted.lock()`.
+#[inline(always)]
+pub(crate) fn exact_fence_wait_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::ExactFenceWait, "VICTORY_EXACT_FENCE_WAIT")
+}
+
+/// Exact wait counters since the last frame-rate line:
+/// `[0]` fence early wakeups, `[1]` value early wakeups, `[2]` newer flights skipped.
+static EXACT_WAIT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether any in-flight landing or queued item in `line` may write `[addr, end)`.
+fn line_may_write(line: &Line, addr: usize, end: usize) -> bool {
+    if touches(&line.written, addr, end) {
+        return true;
+    }
+    line.in_hand
+        .iter()
+        .map(|&(at, _, n)| (at, n))
+        .chain(line.line.iter().filter_map(|item| match item {
+            Late::Write(at, _, n) => Some((*at, *n)),
+            _ => None,
+        }))
+        .any(|(at, n)| at < end && addr < at.saturating_add(n))
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
 /// bottom-of-pipe write of a value that meets it says yes without a wait
@@ -4418,6 +4449,32 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
     if let Some(met) = late_met_known(wait) {
         return met;
+    }
+    if exact_fence_wait_on() && late() && relay() {
+        let (addr, bytes) = wait.place();
+        let end = addr.saturating_add(bytes);
+        let early = std::cell::Cell::new(false);
+        let skipped = std::cell::Cell::new(0usize);
+        relay_wait(WHY_VALUE, |line| {
+            let drained = line.line.is_empty() && !line.settling;
+            if drained {
+                return true;
+            }
+            if wait.met() || !line_may_write(line, addr, end) {
+                let rem = line.line.iter().filter(|l| matches!(l, Late::Run(_))).count();
+                if rem > 0 || line.settling {
+                    early.set(true);
+                    skipped.set(rem);
+                }
+                return true;
+            }
+            false
+        });
+        if early.get() {
+            EXACT_WAIT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            EXACT_WAIT_STATS[2].fetch_add(skipped.get() as u64, Ordering::Relaxed);
+        }
+        return wait.met();
     }
     settle_now(WHY_VALUE);
     wait.met()
@@ -4475,7 +4532,39 @@ pub(crate) fn settle_now(why: usize) {
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
+#[allow(dead_code)]
 pub(crate) fn settle_for_fence() {
+    settle_now(WHY_FENCE);
+}
+
+/// Waits for `fence` to reach `value` (blocking `SetEventOnCompletion(value, NULL)`).
+/// With `@exact_fence_wait=1` and `relay()`, wakes as soon as `fence >= value`
+/// without holding `host.submitted` or draining newer unrelated GPU flights.
+pub(crate) fn settle_for_fence_value(fence: crate::object::This, value: u64) {
+    if exact_fence_wait_on() && late() && relay() {
+        let early = std::cell::Cell::new(false);
+        let skipped = std::cell::Cell::new(0usize);
+        relay_wait(WHY_FENCE, |line| {
+            let drained = line.line.is_empty() && !line.settling;
+            if drained {
+                return true;
+            }
+            if crate::fence::completed(fence) >= value {
+                let rem = line.line.iter().filter(|l| matches!(l, Late::Run(_))).count();
+                if rem > 0 || line.settling {
+                    early.set(true);
+                    skipped.set(rem);
+                }
+                return true;
+            }
+            false
+        });
+        if early.get() {
+            EXACT_WAIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            EXACT_WAIT_STATS[2].fetch_add(skipped.get() as u64, Ordering::Relaxed);
+        }
+        return;
+    }
     settle_now(WHY_FENCE);
 }
 
@@ -4892,6 +4981,16 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        if exact_fence_wait_on() {
+            let ef = EXACT_WAIT_STATS[0].swap(0, Ordering::Relaxed);
+            let ev = EXACT_WAIT_STATS[1].swap(0, Ordering::Relaxed);
+            let skipped = EXACT_WAIT_STATS[2].swap(0, Ordering::Relaxed);
+            if ef > 0 || ev > 0 {
+                tracing::info!(
+                    "exact_fence_wait (@exact_fence_wait=1): {ef} fence + {ev} value early wakeups ({skipped} newer flights skipped)"
+                );
+            }
+        }
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -6928,6 +7027,7 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let this_fence = *submitted;
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -6939,7 +7039,7 @@ impl Host {
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
             *flying += order.len();
-            *target = *submitted;
+            *target = this_fence;
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -6962,6 +7062,10 @@ impl Host {
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
+        } else if sizes && exact_fence_wait_on() && relay() {
+            relay_wait(WHY_READ, |line| {
+                !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.fence <= this_fence))
+            });
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {

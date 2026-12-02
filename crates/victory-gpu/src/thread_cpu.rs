@@ -164,7 +164,11 @@ fn helper_role(name: &str) -> &str {
         "meter"
     } else if n == "victory-ask-early" {
         "ask-early"
+    } else if n == "victory XMA decoder" || n.starts_with("victory XMA") {
+        "xma"
     } else if let Some(rest) = n.strip_prefix("victory-") {
+        rest
+    } else if let Some(rest) = n.strip_prefix("victory ") {
         rest
     } else if !n.is_empty() {
         n
@@ -226,7 +230,7 @@ fn classify_thread(name: &str, module_lc: &str) -> Group {
     {
         return Group::Helpers;
     }
-    if n.starts_with("victory-") {
+    if n.starts_with("victory-") || n.starts_with("victory ") {
         return Group::Helpers;
     }
     // Threads started in driver or Windows system DLLs (unless explicitly named by title).
@@ -482,6 +486,7 @@ mod tests {
         assert_eq!(classify_thread("victory-under-1", "victory.exe"), Group::Helpers);
         assert_eq!(classify_thread("victory-aside", "victory.exe"), Group::Helpers);
         assert_eq!(classify_thread("victory-meter", "victory.exe"), Group::Helpers);
+        assert_eq!(classify_thread("victory XMA decoder", "victory.exe"), Group::Helpers);
         assert_eq!(classify_thread("dstorage 1", "victory.exe"), Group::Helpers);
         assert_eq!(classify_thread("land-1", "victory.exe"), Group::Helpers);
         assert_eq!(classify_thread("mapping 0", "victory.exe"), Group::Helpers);
@@ -496,6 +501,7 @@ mod tests {
         assert_eq!(helper_role("victory-views-2"), "views");
         assert_eq!(helper_role("victory-records-0"), "records");
         assert_eq!(helper_role("victory-aside"), "aside");
+        assert_eq!(helper_role("victory XMA decoder"), "xma");
         assert_eq!(helper_role("dstorage 3"), "dstorage");
     }
 

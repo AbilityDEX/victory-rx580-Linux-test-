@@ -90,10 +90,12 @@ pub(crate) enum LiveFlag {
     // Task 19 (State::tables structural wins):
     FrameViewCache = 44,
     TableContentDedup = 45,
+    // Task 22 (Wyrchik tips — exact fence/value waits):
+    ExactFenceWait = 46,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 46;
+const LIVE_COUNT: usize = 47;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -143,6 +145,7 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("mesh_multi_ei", LiveFlag::MeshMultiEi),
     ("frame_view_cache", LiveFlag::FrameViewCache),
     ("table_content_dedup", LiveFlag::TableContentDedup),
+    ("exact_fence_wait", LiveFlag::ExactFenceWait),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.
@@ -666,6 +669,7 @@ mod tests {
             LiveFlag::PortAllHeaps,
             LiveFlag::FrameViewCache,
             LiveFlag::TableContentDedup,
+            LiveFlag::ExactFenceWait,
         ] {
             assert!(!stay_off.default_on(), "{stay_off:?} must stay default OFF");
         }
