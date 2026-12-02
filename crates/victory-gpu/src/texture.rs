@@ -177,6 +177,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
+    // Host copies with other levels than each other's: filled from title
+    // memory instead (`crate::resource::drop_levels`, `cool_fox` `f1150511`).
+    if crate::resource::dropped(placed) != crate::resource::dropped(source) {
+        return false;
+    }
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -421,11 +426,22 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Wyrchik RAM audit item #6: sum of `capacity()` across all live per-thread `READ` buffers.
+static READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct ReadBuf(Vec<u8>);
+
+impl Drop for ReadBuf {
+    fn drop(&mut self) {
+        READ_BYTES.fetch_sub(self.0.capacity() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 thread_local! {
     /// Room to read a texture's memory into: one buffer per submitting
     /// thread. Each texture kept its own, a second copy in memory of every
     /// write-watched or partly mapped texture ever sampled, for the run.
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static READ: std::cell::RefCell<ReadBuf> = const { std::cell::RefCell::new(ReadBuf(Vec::new())) };
 }
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
@@ -433,11 +449,38 @@ thread_local! {
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
+        if read.0.len() < size {
+            let before = read.0.capacity();
+            read.0.resize(size, 0);
+            let after = read.0.capacity();
+            if after > before {
+                READ_BYTES.fetch_add((after - before) as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        f(&mut read[..size])
+        f(&mut read.0[..size])
     })
+}
+
+/// Wyrchik RAM audit items #5 & #6:
+/// `(staged_count, staged_bytes, idle_10s_count, idle_10s_bytes, read_buf_bytes)`.
+pub(crate) fn ram_census_stats() -> (u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let staged_count = STAGED[0].load(Relaxed);
+    let staged_bytes = STAGED[1].load(Relaxed);
+    let mut idle_count = 0u64;
+    let mut idle_bytes = 0u64;
+    if let Ok(guard) = STAGING.try_lock()
+        && let Some(map) = guard.as_ref()
+    {
+        for s in map.values() {
+            let used = s.used.load(Relaxed);
+            if s.uploaded.load(Relaxed) && crate::host::long_ago(used, 10_000, 60) {
+                idle_count += 1;
+                idle_bytes += s.bytes;
+            }
+        }
+    }
+    (staged_count, staged_bytes, idle_count, idle_bytes, READ_BYTES.load(Relaxed))
 }
 
 /// Whether a texture all of whose memory is mapped is read through the

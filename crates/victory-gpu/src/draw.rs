@@ -4017,9 +4017,13 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // Its host copy was let go to be made again in another block
+            // (`crate::resource::compact`, `VICTORY_TEXTURE_COMPACT=1`).
+            let moved = host.texture_slot_moved(index);
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                let has_its_texture = moved
+                    || reupload_when_full()
+                        && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
                     refused += 1;
                     if full_card_pass() {
@@ -4054,8 +4058,9 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let shows_other = !baking
-                && crate::resource::held_only()
-                && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
+                && (moved
+                    || crate::resource::held_only()
+                        && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let safe_show = crate::resource::safe_texture_show();
@@ -4101,7 +4106,12 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
+                    if moved {
+                        host.texture_slot_flip(list, index, handle);
+                        host.texture_slot_moved_done(index);
+                    } else {
+                        let _ = host.mirror(index, handle, true);
+                    }
                 }
                 // Its bytes are in, or on the way there in a list before.
                 let pending = crate::resource::texture_upload_pending_after(resource);
@@ -4172,6 +4182,9 @@ impl State {
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
+                if moved {
+                    host.texture_slot_moved_done(index);
+                }
             }
             if late && let Some(handle) = heap.handle(index) {
                 host.texture_slot_show_after(list, index, handle);

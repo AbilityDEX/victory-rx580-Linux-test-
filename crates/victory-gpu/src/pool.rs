@@ -115,10 +115,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             0
         } else if pressure {
             1
+        } else if crate::residency::staging_limits_on() && crate::residency::limited_host_ram() {
+            // `cool_fox` #150 (`2c7a83fd`, `VICTORY_STAGING_LIMITS=1`): 32 GB RAM or less -> at most 2 spare blocks.
+            2
         } else {
             limit.min(staging_kept())
         };
+        let before = pool.blocks();
         pool.reclaim(tick, staging_limit, true);
+        if crate::residency::staging_limits_on() {
+            let trimmed = before.saturating_sub(pool.blocks()) as u64;
+            if trimmed > 0 {
+                crate::residency::note_staging_limit_trim(trimmed, trimmed.saturating_mul(pool.block));
+            }
+        }
     }
     if let Ok(mut pool) = EXACT_BUFFERS.try_lock() {
         let exact_limit = if crate::residency::critical_commit() {
@@ -278,6 +288,13 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Being emptied (`VICTORY_TEXTURE_COMPACT=1`, `Pool::drain`): nothing new
+    /// is cut from it, and it goes back to the card as soon as it is empty.
+    drain: bool,
+    /// When it began to be emptied (ms), and until when it is not chosen
+    /// again after it did not empty in time.
+    drain_at: u64,
+    drain_not_before: u64,
 }
 
 struct Pool<B> {
@@ -370,7 +387,7 @@ impl<B: Clone> Pool<B> {
                 .enumerate()
                 .filter_map(|(i, b)| {
                     let b = b.as_ref()?;
-                    (ripe.is(b) && b.free_bytes >= len && b.free_bytes <= max_free)
+                    (!b.drain && ripe.is(b) && b.free_bytes >= len && b.free_bytes <= max_free)
                         .then_some((if self.fullest || self.drain_sparse { b.free_bytes } else { i as u64 }, i))
                 })
                 .collect();
@@ -401,7 +418,7 @@ impl<B: Clone> Pool<B> {
                 .enumerate()
                 .filter_map(|(i, b)| {
                     let b = b.as_ref()?;
-                    (ripe.is(b) && b.free_bytes >= len && b.free_bytes <= max_free)
+                    (!b.drain && ripe.is(b) && b.free_bytes >= len && b.free_bytes <= max_free)
                         .then_some((b.free_bytes, i))
                 })
                 .collect();
@@ -410,6 +427,7 @@ impl<B: Clone> Pool<B> {
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
+                    && !block.drain
                     && ripe.is(block)
                     && let Some(start) = block.free.take(len, align, false)
                 {
@@ -420,8 +438,12 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && ripe.ahead > 0 && !self.drain_sparse {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| !b.drain)?.made, i)))
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align, tight)?)));
         }
@@ -484,6 +506,9 @@ impl<B: Clone> Pool<B> {
             used_to: 0,
             made,
             since: crate::host::now_ms(),
+            drain: false,
+            drain_at: 0,
+            drain_not_before: 0,
         });
         i
     }
@@ -513,6 +538,15 @@ impl<B: Clone> Pool<B> {
                 any |= block.free.whole(block_bytes);
             }
         }
+        // A block that was being emptied (`VICTORY_TEXTURE_COMPACT=1`) and is
+        // now empty goes back to the card immediately.
+        for block in &mut self.blocks {
+            if block.as_ref().is_some_and(|b| b.drain && b.free.whole(block_bytes)) {
+                *block = None;
+                DRAINED[0].fetch_add(1, Ordering::Relaxed);
+                DRAINED[2].fetch_add(block_bytes, Ordering::Relaxed);
+            }
+        }
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         if sweep || any || most < self.spare {
@@ -532,7 +566,68 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Picks blocks to empty, the ones with the least in them first, and says
+    /// which are being emptied (`cool_fox` `78ceb765`, `VICTORY_TEXTURE_COMPACT=1`).
+    fn drain(&mut self, now: u64, most: u64, least: u64, pinned: &std::collections::HashSet<usize>) -> Vec<usize> {
+        let size = self.block;
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            let Some(block) = block else { continue };
+            if block.drain && pinned.contains(&i) {
+                block.drain = false;
+            }
+            if block.drain && now.saturating_sub(block.drain_at) > DRAIN_GIVE_UP_MS {
+                block.drain = false;
+                block.drain_not_before = now + DRAIN_LEFT_ALONE_MS;
+                DRAINED[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut used: Vec<(usize, u64, bool, bool)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                b.as_ref()
+                    .filter(|b| !b.free.whole(size))
+                    .map(|b| (i, size.saturating_sub(b.free_bytes), b.drain, now >= b.drain_not_before && !pinned.contains(&i)))
+            })
+            .collect();
+        let free: u64 = used.iter().map(|b| size - b.1).sum();
+        let mut out: Vec<usize> = used.iter().filter(|b| b.2).map(|b| b.0).collect();
+        if free < least {
+            return out;
+        }
+        let mut taken = out.len() as u64 * size;
+        let mut moving: u64 = used.iter().filter(|b| b.2).map(|b| b.1).sum();
+        let mut room: u64 = used.iter().filter(|b| !b.2).map(|b| size - b.1).sum::<u64>() / 2;
+        used.sort_unstable_by_key(|b| (b.1, std::cmp::Reverse(b.0)));
+        for &(i, bytes, drain, may) in &used {
+            if drain || !may {
+                continue;
+            }
+            let left = room.saturating_sub((size - bytes) / 2);
+            if taken + size > most || moving + bytes > left {
+                break;
+            }
+            taken += size;
+            moving += bytes;
+            room = left;
+            if let Some(block) = self.blocks[i].as_mut() {
+                block.drain = true;
+                block.drain_at = now;
+                out.push(i);
+            }
+        }
+        out
+    }
 }
+
+const DRAIN_GIVE_UP_MS: u64 = 15_000;
+const DRAIN_LEFT_ALONE_MS: u64 = 120_000;
+
+/// Texture blocks emptied and given back to the card ([`drain_blocks`]),
+/// blocks it gave up emptying, and total bytes returned to the card.
+pub(crate) static DRAINED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
@@ -582,6 +677,35 @@ pub(crate) fn texture_room() -> u64 {
 pub(crate) fn memory() -> [u64; 2] {
     let block_mb = block_bytes() >> 20;
     [lock(&TEXTURES).blocks() as u64 * block_mb, lock(&STAGING).blocks() as u64 * block_mb]
+}
+
+/// Bytes of live resident 16 MiB exact-buffer pool heaps (`EXACT_BUFFERS`).
+pub(crate) fn exact_pool_bytes() -> u64 {
+    lock(&EXACT_BUFFERS).blocks() as u64 * EXACT_BLOCK
+}
+
+/// [`Pool::drain`] of the texture blocks (`VICTORY_TEXTURE_COMPACT=1`).
+pub(crate) fn drain_blocks(most: u64, least: u64, pinned: &std::collections::HashSet<usize>) -> Vec<usize> {
+    let mut pool = lock(&TEXTURES);
+    let now = now();
+    pool.rested(now);
+    pool.drain(now, most, least, pinned)
+}
+
+/// No texture block is being emptied any more: they take textures again.
+pub(crate) fn drain_stop() {
+    for block in lock(&TEXTURES).blocks.iter_mut().flatten() {
+        block.drain = false;
+    }
+}
+
+/// The place in the texture pool of the block `texture` lies in; `None`: in none.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    PLACED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(texture.as_raw() as usize))
+        .copied()
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -873,6 +997,14 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// Wyrchik RAM audit item #11: `SetPrivateDataInterface` failures in
+/// `give_back_with` / `give_back_exact` (count and permanently pinned bytes).
+static RECLAIM_FAIL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn reclaim_fail_stats() -> [u64; 2] {
+    [RECLAIM_FAIL[0].load(Ordering::Relaxed), RECLAIM_FAIL[1].load(Ordering::Relaxed)]
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
@@ -890,6 +1022,8 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
         if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
+            RECLAIM_FAIL[0].fetch_add(1, Ordering::Relaxed);
+            RECLAIM_FAIL[1].fetch_add(piece.len, Ordering::Relaxed);
             std::mem::forget(object);
         } else {
             PLACED.write().unwrap_or_else(|e| e.into_inner()).insert(raw, piece.block);
@@ -1042,6 +1176,8 @@ fn give_back_exact(buffer: &ID3D12Resource, piece: Piece) {
     unsafe {
         let object = IUnknown::from_raw(made.cast());
         if buffer.SetPrivateDataInterface(&KEY, &object).is_err() {
+            RECLAIM_FAIL[0].fetch_add(1, Ordering::Relaxed);
+            RECLAIM_FAIL[1].fetch_add(piece.len, Ordering::Relaxed);
             std::mem::forget(object);
         }
     }
@@ -1527,5 +1663,53 @@ mod tests {
         pool.give(p1b, REST + 2);
         pool.reclaim(2 * REST + 3, 0, true);
         assert_eq!(pool.blocks(), 1, "emptied sparse block returned immediately with 0 spares");
+    }
+
+    #[test]
+    fn the_emptiest_blocks_are_emptied_and_given_back() {
+        fn make_pool() -> (Pool<u32>, Vec<Vec<Piece>>) {
+            let mut pool: Pool<u32> = Pool::new(1);
+            let quarter = pool.block / 4;
+            let mut made = 0;
+            let mut pieces: Vec<Vec<Piece>> = (0..4).map(|_| Vec::new()).collect();
+            for _ in 0..16 {
+                let piece = pool
+                    .take(quarter, 1, 0, || {
+                        made += 1;
+                        Some(made)
+                    })
+                    .unwrap()
+                    .0;
+                pieces[piece.block].push(piece);
+            }
+            assert_eq!(pool.blocks(), 4);
+            for block in 1..4 {
+                for extra in pieces[block].split_off(1) {
+                    let b = pool.blocks[extra.block].as_mut().unwrap();
+                    b.free.give(extra.start, extra.len);
+                    b.free_bytes += extra.len;
+                }
+            }
+            (pool, pieces)
+        }
+        let none = std::collections::HashSet::new();
+        let (mut p, mut pieces) = make_pool();
+        let size = p.block;
+        assert!(p.drain(1000, size, 16 * size, &none).is_empty());
+        assert_eq!(p.drain(1000, size, 0, &none), [3]);
+        assert_eq!(p.drain(1000, 4 * size, 0, &none), [3]);
+        let (piece, ..) = p.take(size / 4, 1, 1000, || None).unwrap();
+        assert_eq!(piece.block, 1);
+        p.give(pieces[3].pop().unwrap(), 1000);
+        p.reclaim(1000 + REST + 1, 8, true);
+        assert!(p.blocks[3].is_none());
+
+        let (mut p, _) = make_pool();
+        assert_eq!(p.drain(1000, size, 0, &std::collections::HashSet::from([3])), [2]);
+        let late = 1000 + DRAIN_GIVE_UP_MS + 1;
+        assert_eq!(p.drain(late, size, 0, &none), [3]);
+        assert!(!p.blocks[2].as_ref().unwrap().drain);
+        assert_eq!(p.drain(late + 1, size, 0, &std::collections::HashSet::from([3])), [1]);
+        assert!(!p.blocks[3].as_ref().unwrap().drain);
     }
 }

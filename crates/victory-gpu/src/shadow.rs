@@ -453,6 +453,38 @@ fn card_all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
 }
 
+/// Whether a title buffer's copy goes to the card's memory although the card
+/// is over the line the others stop at, while the copies made stay within
+/// their limit (`VICTORY_CARD_BUFFERS_OVER_LINE=1`; default OFF until A/B'd).
+/// Ported from `cool_fox` `fb561487`.
+fn card_whatever_the_use(size: u64, most: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS_OVER_LINE").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let over = CARD_BYTES[0].load(Ordering::Relaxed) + size <= most;
+    if over {
+        let n = CARD_OVER_LINE[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = CARD_OVER_LINE[1].fetch_add(size, Ordering::Relaxed) + size;
+        if n == 1 || n.is_power_of_two() {
+            tracing::info!(
+                "card copies of title buffers made with the card over its line (VICTORY_CARD_BUFFERS_OVER_LINE=1): {n} so far, {} MB",
+                bytes >> 20
+            );
+        }
+    }
+    over
+}
+
+/// Copies made by [`card_whatever_the_use`] since the start, and their bytes.
+static CARD_OVER_LINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Bytes of title-buffer card copies admitted over the VRAM line
+/// (`VICTORY_CARD_BUFFERS_OVER_LINE=1`), for the RAM/VRAM census.
+pub(crate) fn card_over_line_bytes() -> u64 {
+    CARD_OVER_LINE[1].load(Ordering::Relaxed)
+}
+
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64, bytes: u64) -> Option<ID3D12Resource> {
     if !cards() {
@@ -485,6 +517,7 @@ fn card_room_for(size: u64, bytes: u64) -> Option<ID3D12Resource> {
             };
             used + size > limit
         }
+        && !card_whatever_the_use(size, most)
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -7484,6 +7517,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
         map.insert((address, len), (shadow.clone(), now));
+        evict_exact_over_cap(map, exact_cap_bytes());
         EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
         OWN_MADE.fetch_add(1, Ordering::Relaxed);
         return Some(shadow);
@@ -7537,10 +7571,119 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         });
     }
     map.insert((address, len), (candidate.clone(), now));
+    let cap = exact_cap_bytes();
+    if cap > 0 && miss.is_multiple_of(64) {
+        evict_exact_over_cap(map, cap);
+    }
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     EXACT_POOL_STATS[usize::from(!from_pool)].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(candidate)
+}
+
+/// Optional byte cap on the `EXACT` cache (`VICTORY_EXACT_CAP_MB`, default `0` =
+/// uncapped until A/B'd). When set, evicts the oldest unreferenced exact copies
+/// whenever total cached bytes exceed the cap, down to 75 % of the cap.
+/// Addresses Wyrchik RAM audit item #2 (including T26 `MANY_POOLED=4096`).
+fn exact_cap_bytes() -> u64 {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_EXACT_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb << 20)
+    })
+}
+
+/// Exact-cache entries and bytes evicted by `VICTORY_EXACT_CAP_MB`.
+static EXACT_CAP_EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn evict_exact_over_cap(map: &mut BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, cap: u64) {
+    if cap == 0 {
+        return;
+    }
+    let total: u64 = map.keys().map(|&(_, len)| len.next_multiple_of(256)).sum();
+    if total <= cap {
+        return;
+    }
+    let target = cap * 3 / 4;
+    let mut victims: Vec<(u64, (u64, u64), u64)> = map
+        .iter()
+        .filter(|(_, (shadow, _))| {
+            Arc::strong_count(shadow) == 1 && crate::host::references(&shadow.buffer) <= 1
+        })
+        .map(|(&key, &(_, used))| (used, key, key.1.next_multiple_of(256)))
+        .collect();
+    victims.sort_unstable_by_key(|&(used, _, _)| used);
+    let mut cur = total;
+    let (mut count, mut bytes) = (0u64, 0u64);
+    for (_, key, sz) in victims {
+        if cur <= target {
+            break;
+        }
+        if map.remove(&key).is_some() {
+            cur = cur.saturating_sub(sz);
+            count += 1;
+            bytes += sz;
+        }
+    }
+    if count > 0 {
+        EXACT_CAP_EVICTED[0].fetch_add(count, Ordering::Relaxed);
+        EXACT_CAP_EVICTED[1].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Wyrchik RAM audit items #2 & #4 snapshot for `ram_census`.
+pub(crate) struct ShadowRamStats {
+    pub(crate) loose_count: usize,
+    pub(crate) loose_bytes: u64,
+    pub(crate) loose_4m_count: usize,
+    pub(crate) loose_4m_bytes: u64,
+    pub(crate) exact_count: usize,
+    pub(crate) exact_bytes: u64,
+    pub(crate) exact_cap_evicted_bytes: u64,
+    pub(crate) snapshot_count: usize,
+    pub(crate) snapshot_bytes: u64,
+}
+
+pub(crate) fn ram_census_stats() -> ShadowRamStats {
+    let (loose_count, loose_bytes, loose_4m_count, loose_4m_bytes) = if let Ok(loose) = LOOSE.try_read() {
+        let mut lb = 0u64;
+        let mut c4 = 0usize;
+        let mut b4 = 0u64;
+        for &(_, len) in loose.keys() {
+            lb += len;
+            if len >= WINDOW {
+                c4 += 1;
+                b4 += len;
+            }
+        }
+        (loose.len(), lb, c4, b4)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let (exact_count, exact_bytes) = if let Ok(guard) = EXACT.try_lock() {
+        let map = &guard.1;
+        (map.len(), map.keys().map(|&(_, len)| len.next_multiple_of(256)).sum())
+    } else {
+        (0, 0)
+    };
+    let (snapshot_count, snapshot_bytes) = if let Ok(pool) = POOL.try_lock() {
+        (pool.len(), pool.iter().map(|v| v.capacity() as u64).sum())
+    } else {
+        (0, 0)
+    };
+    ShadowRamStats {
+        loose_count,
+        loose_bytes,
+        loose_4m_count,
+        loose_4m_bytes,
+        exact_count,
+        exact_bytes,
+        exact_cap_evicted_bytes: EXACT_CAP_EVICTED[1].load(Ordering::Relaxed),
+        snapshot_count,
+        snapshot_bytes,
+    }
 }
 
 /// Copies of single views' bytes made since the start.
@@ -7803,5 +7946,27 @@ mod span_mru_tests {
             }
         }
         assert!(!span_mru_matches(0x6000, 0x6000, 0x9000, 0x6000, 0x8000));
+    }
+
+    #[test]
+    fn exact_cap_evicts_oldest_unreferenced_entries() {
+        use super::{Arc, Shadow, evict_exact_over_cap, host};
+        let Some(h) = host() else { return };
+        let mut map: BTreeMap<(u64, u64), (Arc<Shadow>, u64)> = BTreeMap::new();
+        for i in 0..8u64 {
+            let len = 1 << 20; // 1 MiB each
+            let (buf, data) = h.shared_buffer(len).expect("shared buffer");
+            let gpu = unsafe { buf.GetGPUVirtualAddress() };
+            let sh = Arc::new(Shadow::new(buf, data, gpu, 0x1_0000_0000 + i * len, len));
+            map.insert((0x1_0000_0000 + i * len, len), (sh, i + 1));
+        }
+        // Keep entry 0 pinned externally; cap at 4 MiB -> evicts oldest unreferenced down to <= 3 MiB.
+        let _pinned = map.get(&(0x1_0000_0000, 1 << 20)).unwrap().0.clone();
+        evict_exact_over_cap(&mut map, 4 << 20);
+        let remaining: u64 = map.keys().map(|&(_, l)| l).sum();
+        assert!(remaining <= (3 << 20), "remaining={remaining}");
+        assert!(map.contains_key(&(0x1_0000_0000, 1 << 20)), "pinned entry must stay");
+        assert!(map.contains_key(&(0x1_0000_0000 + 7 * (1 << 20), 1 << 20)), "newest entry must stay");
+        assert!(!map.contains_key(&(0x1_0000_0000 + (1 << 20), 1 << 20)), "oldest unreferenced entry evicted");
     }
 }

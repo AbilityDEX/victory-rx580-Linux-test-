@@ -211,6 +211,21 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Wyrchik RAM audit item #10: by-address 64 MiB arenas.
+/// Returns `(arenas_total, arenas_empty, arenas_bytes, used_pages_bytes)`.
+pub(crate) fn ram_census_stats() -> (usize, usize, u64, u64) {
+    let Ok(guard) = MEMORY.try_lock() else {
+        return (0, 0, 0, 0);
+    };
+    let Some(mem) = guard.as_ref() else {
+        return (0, 0, 0, 0);
+    };
+    let total = mem.arenas.len();
+    let used_copies: std::collections::HashSet<usize> = mem.pages.values().map(|h| h.copy).collect();
+    let empty = mem.arenas.iter().filter(|&&(copy, _)| !used_copies.contains(&copy)).count();
+    (total, empty, total as u64 * ARENA, mem.pages.len() as u64 * PAGE)
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,

@@ -707,6 +707,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::resource::compact();
     crate::descriptor::host::bump_view_cache_epoch();
 }
 
@@ -1996,6 +1997,14 @@ fn take_allocator(device: &ID3D12Device) -> windows::core::Result<std::sync::Arc
 pub(crate) fn pooled_allocators() -> (usize, usize) {
     let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     (slots.len(), slots.iter().filter(|s| std::sync::Arc::strong_count(s) == 1).count())
+}
+
+pub(crate) fn send_ram_census_stats() -> (usize, u64, u64) {
+    send::ram_census_stats()
+}
+
+pub(crate) fn panel_forgotten_stats() -> [u64; 2] {
+    panel::forgotten_stats()
 }
 
 /// Starts a recording in `held`'s allocator: without the pool the list's own,
@@ -5093,6 +5102,7 @@ fn late_line(frames: f64) {
     crate::land::log(frames);
     crate::land::coalesce_line(frames);
     crate::copy_census::log(frames);
+    crate::ram_census::log(frames);
     crate::texture::fill_ahead_line(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();

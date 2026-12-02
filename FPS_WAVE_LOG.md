@@ -258,3 +258,25 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
 - **Verification**:
   - `cargo test -j 5 -p victory-gpu --lib` (all `Spans` tests + `disjoint_sub_4k_placed_textures_do_not_make_each_other_stale` + real-GPU RX 580 `placed_texture1d_and_sw256b_build_and_stage_on_host`): **10/10 passed** (0 new warnings).
   - Release `victory.exe`: `13,573,632` bytes, SHA256 `0F7999179E4F8154FE6A1012527341C2D8B4FEB60E4C1438750DDEADA79181BC`.
+
+
+### Task 27 (Phase 1 + Addendum) — Wyrchik 13-Item RAM Census (`VICTORY_RAM_CENSUS=1`), `VICTORY_EXACT_CAP_MB` & 4 Default-OFF `cool_fox` VRAM Switches
+- **Scope**:
+  - Audited all 13 items from Wyrchik's RAM audit in the live `victory-simo-fpswave` tree (all 13 confirmed present; noted that T26's `MANY_POOLED=4096` / `LATELY_POOLED=16384` on wave32/NVIDIA hosts can retain `4,096 × 64 KiB = ~256 MiB` or more in `EXACT` / 16 MiB resident slabs without a byte cap).
+  - Added a single-line periodic RAM + VRAM census (`VICTORY_RAM_CENSUS=1`, `VICTORY_RAM_CENSUS_SEC`, default OFF, zero overhead when off) measuring all 13 Wyrchik RAM items alongside process Private/WS, DXGI VRAM/shared, and the 4 newly ported `cool_fox` VRAM switches so one RX 580 run identifies every item > ~100 MB before enabling any RAM fix switch.
+  - Ported all 4 requested `cool_fox` VRAM commits by hand, each behind its own **default-OFF** switch until A/B'd, with live MB telemetry in the census line. Zero shader-translator or cache-version changes.
+- **Changes**:
+  1. **RAM + VRAM Census (`crates/victory-gpu/src/ram_census.rs`, `lib.rs`, `host.rs`, `host/send.rs`, `host/panel.rs`, `shadow.rs`, `texture.rs`, `memory.rs`, `pool.rs`, `port_descriptors.rs`, `pipeline.rs`, `crates/victory-hle/src/modules/xmem.rs`)**:
+     - Emits one structured `RAM/VRAM census` line every 10 s when `VICTORY_RAM_CENSUS=1`: `[1]` allocator pool (`total`/`free`), `[2]` loose windows (total + `>= 4 MiB` root-view windows) + `EXACT` cache bytes / 16 MiB slab pool / cap-evicted bytes, `[3]` `SEND_OWN` live + spare buffer bytes, `[4]` snapshot `POOL` capacity bytes, `[5]` texture staging live + pool + idle >10s bytes, `[6]` per-thread `READ` buffer capacity sum, `[7]` shader containers + translated DXIL + PSO library blob, `[8]` `xmem.rs` freed-but-still-committed section pages vs total committed, `[9]` `MEM_RESET` skipped due to live alias vs done vs no-window, `[10]` by-address 64 MiB arenas (`total`/`empty`/`used`), `[11]` `pool.rs` `SetPrivateDataInterface` failures, `[12]` `panel.rs` `std::mem::forget` HUD buffers, `[13]` `port_descriptors.rs` `Box::leak` bytes, plus `vram_sw` live MB saved/admitted for all 4 `cool_fox` VRAM switches.
+  2. **Exact-cache byte cap (`crates/victory-gpu/src/shadow.rs`)**:
+     - Added `VICTORY_EXACT_CAP_MB=<MB>` (default `0` = uncapped until A/B'd) to evict oldest unreferenced `EXACT` cache entries down to 75% of the cap when total cached bytes exceed the limit (addresses Wyrchik #2 + T26 wave32 retention on 16 GB NVIDIA PCs).
+  3. **4 `cool_fox` VRAM switches (all default OFF until A/B'd)**:
+     - `VICTORY_TEXTURE_COMPACT=1` (`cool_fox` `78ceb765`; `pool.rs`, `resource.rs`, `descriptor/host.rs`, `draw.rs`, `host.rs`): drains sparsest texture pool blocks when `used > budget` and returns empty blocks to DXGI (`block_of` via `PLACED` map); tracks freed blocks/MB and compacted MB.
+     - `VICTORY_TEXTURE_DROP_MIPS=N` (`0..=4`, default `0`; `cool_fox` PR #153 `f1150511`; `resource.rs`, `list.rs`, `descriptor/host.rs`, `texture.rs`): drops top `N` mips on `>= 512` 2D single-slice title-filled textures via unified `copy.base` + `list.rs` subresource remapping (`copy_levels`, `copy_texture_region`, `read_back`) + `from_base` cube/cube-array clamping; tracks exact live VRAM MB saved via `HostTexture::drop_saved`.
+     - `VICTORY_CARD_BUFFERS_OVER_LINE=1` (`cool_fox` `fb561487`; `shadow.rs`): lets title-buffer card copies within `card_limits` proceed even when VRAM is over the 80%/97% line; tracks MB admitted over line.
+     - `VICTORY_STAGING_LIMITS=1` (`cool_fox` PR #150 `2c7a83fd`; `pool.rs`, `residency.rs`, `resource.rs`): caps staging spare blocks at 2 on `<= 32 GB` RAM hosts, halts new staging blocks under host pressure outside bakes, and drops VRAM keep-limit on idle textures under host pressure; tracks trimmed blocks/MB and blocked growths.
+- **Credits**: Wyrchik (13-item RAM audit) and `DoubleGhosty/cool_fox` (`codec-d/cool_fox` contributors: `DoubleGhosty`, `miaohaixiang1-netizen`, `NoLogicAlan`, contributors).
+- **Verification**:
+  - `cargo test -j 5 -p victory-gpu --lib -- ram_census::tests pool::tests drop_levels_respects_size_alignment_and_cap exact_cap_evicts_oldest_unreferenced_entries residency`: **21/21 passed** (0 new warnings).
+  - `cargo test -j 5 -p victory-hle --lib -- xmem`: **18/18 passed** (1 ignored bench, 0 warnings).
+  - Release `victory.exe`: `13,626,880` bytes, SHA256 `02134008F4927CF485CABC2235163B918BEE7C528D8146644C683B2F22E62360`.

@@ -120,16 +120,49 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     has_upload_reserve(sample_commit(now), bake)
 }
 
+/// Whether `cool_fox` #150 (`2c7a83fd`) staging limits are active
+/// (`VICTORY_STAGING_LIMITS=1`; default OFF until A/B'd):
+/// caps staging spare blocks at 2 on `<= 32 GB` RAM hosts, halts new staging
+/// blocks under host memory pressure outside the bake, and lets idle textures
+/// go without a VRAM keep-limit under host pressure.
+pub(crate) fn staging_limits_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGING_LIMITS").is_some_and(|v| v == "1"))
+}
+
+/// Telemetry for `VICTORY_STAGING_LIMITS=1`: `[growth_blocked, blocks_trimmed, bytes_trimmed]`.
+static STAGING_LIMIT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn note_staging_limit_trim(blocks: u64, bytes: u64) {
+    if blocks > 0 {
+        STAGING_LIMIT_STATS[1].fetch_add(blocks, Ordering::Relaxed);
+        STAGING_LIMIT_STATS[2].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn staging_limit_stats() -> [u64; 3] {
+    [
+        STAGING_LIMIT_STATS[0].load(Ordering::Relaxed),
+        STAGING_LIMIT_STATS[1].load(Ordering::Relaxed),
+        STAGING_LIMIT_STATS[2].load(Ordering::Relaxed),
+    ]
+}
+
 /// Whether the staging allocator may commit a brand-new OS upload buffer
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     let reserve = physical_reserve();
-    if !on() && reserve == 0 {
+    let limits = staging_limits_on();
+    if !on() && reserve == 0 && !limits {
         return true;
     }
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+        return false;
+    }
+    if limits && pressured() && !bake {
+        STAGING_LIMIT_STATS[0].fetch_add(1, Ordering::Relaxed);
         return false;
     }
     let commit = sample_commit(now);

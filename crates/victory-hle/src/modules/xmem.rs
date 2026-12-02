@@ -474,6 +474,8 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Pages freed from `PAGES` while their `committed` bit was set (Wyrchik #8).
+    freed_committed: AtomicUsize,
 }
 
 impl Section {
@@ -516,9 +518,14 @@ impl Section {
             if !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
+            let mut newly = 0u64;
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                let bit = 1u64 << (p % 64);
+                if self.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                    newly += 1;
+                }
             }
+            victory_gpu::ram_census::note_xmem_commit(newly);
             page += run;
         }
         Some(base + index * PAGE)
@@ -544,10 +551,14 @@ impl Section {
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
+        let mut newly = 0u64;
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                newly += 1;
+            }
         }
+        victory_gpu::ram_census::note_xmem_commit(newly);
         true
     }
 }
@@ -560,6 +571,13 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        let committed: u64 = self
+            .committed
+            .iter()
+            .map(|w| u64::from(w.load(Ordering::Relaxed).count_ones()))
+            .sum();
+        let freed = self.freed_committed.load(Ordering::Relaxed) as u64;
+        victory_gpu::ram_census::note_xmem_section_closed(committed, freed);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -796,6 +814,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             pages: here,
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            freed_committed: AtomicUsize::new(0),
         }));
     }
     tracing::debug!(
@@ -852,21 +871,41 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // page file at scene changes (RAZDA4A-XEN 7e9c3b90, via VIctory-LITE e66dcc25).
     // Only pages no view shows any more and that were committed.
     // `VICTORY_FREE_RESET=0` leaves them as before.
-    if !gone.is_empty() && !on_wine() && free_reset() {
-        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    if !gone.is_empty() {
+        let do_reset = !on_wine() && free_reset();
+        let shown = do_reset.then(|| SHOWN.read().unwrap_or_else(|e| e.into_inner()));
+        let (mut freed_comm, mut reset_done, mut skip_alias, mut skip_nowin) = (0u64, 0u64, 0u64, 0u64);
         for slice in &gone {
-            if let Some(&base) = slice.section.window.get()
-                && base != 0
-                && shown.at(slice).is_empty()
-                && (slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64) & 1) != 0
-            {
-                // SAFETY: the page left `table.pages` and no view shows it;
-                // MEM_RESET only tells Windows its bytes are not needed.
-                unsafe {
-                    VirtualAlloc((base + slice.index * PAGE) as *const c_void, PAGE, MEM_RESET, PAGE_READWRITE);
-                }
+            let is_committed =
+                (slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64) & 1) != 0;
+            if !is_committed {
+                continue;
             }
+            slice.section.freed_committed.fetch_add(1, Ordering::Relaxed);
+            freed_comm += 1;
+            let Some(shown) = shown.as_ref() else {
+                continue;
+            };
+            let base = slice.section.window.get().copied().unwrap_or(0);
+            if base == 0 {
+                skip_nowin += 1;
+                continue;
+            }
+            if !shown.at(slice).is_empty() {
+                skip_alias += 1;
+                continue;
+            }
+            // SAFETY: the page left `table.pages` and no view shows it;
+            // MEM_RESET only tells Windows its bytes are not needed.
+            unsafe {
+                VirtualAlloc((base + slice.index * PAGE) as *const c_void, PAGE, MEM_RESET, PAGE_READWRITE);
+            }
+            reset_done += 1;
         }
+        victory_gpu::ram_census::note_xmem_freed_committed(freed_comm);
+        victory_gpu::ram_census::note_xmem_reset_done(reset_done);
+        victory_gpu::ram_census::note_xmem_reset_skip_alias(skip_alias);
+        victory_gpu::ram_census::note_xmem_reset_skip_nowin(skip_nowin);
     }
     drop(gone);
     1

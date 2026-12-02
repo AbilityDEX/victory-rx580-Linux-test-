@@ -30,6 +30,7 @@ mod compose;
 pub mod console;
 #[cfg(windows)]
 mod copy_census;
+pub mod ram_census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
