@@ -59,6 +59,8 @@ fn refresh_in_runs() -> bool {
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -146,12 +148,56 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::hdr_clamp() {
             bytes.extend_from_slice(b"VICTORY_HDR_CLAMP=1");
         }
+        // `VICTORY_TABLE_SLOT_WORDS=1` (frozen faces, Drumroll): 16-bit typed
+        // accesses through tables ask for their view's format kind. Only when
+        // on, as above.
+        if victory_shader::emit::table_slot_words() {
+            bytes.extend_from_slice(b"VICTORY_TABLE_SLOT_WORDS=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
+    let host_cfg = victory_shader::emit::host_settings();
+    for value in host_cfg {
         hash.update(&value.to_le_bytes());
+    }
+    // Invalidate pre-fix wave32 compute & emulated-mesh translations on
+    // WaveLaneCountMax=32 hosts (NVIDIA) without touching AMD (`host_cfg[0] == 64`)
+    // cache keys or versions. `WAVE32_MS_V2` is mixed only when `emulate_mesh`
+    // (`host_cfg[5] != 0`) is active, so native-mesh NVIDIA caches stay hot too.
+    if host_cfg[0] == 32 {
+        hash.update(b"WAVE32_CS_V4");
+        if host_cfg[5] != 0 {
+            hash.update(b"WAVE32_MS_V2");
+        }
+        for name in [
+            "VICTORY_PAIR_MEET",
+            "VICTORY_PAIR_MEET_SKIP",
+            "VICTORY_LDS_LOCKSTEP",
+            "VICTORY_WAVE_RETIRE",
+            "VICTORY_EXACT64",
+            "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
+            "VICTORY_WAVE_FOLDED",
+            "VICTORY_MINMAX_NONZERO",
+            "VICTORY_MED3_CLAMP",
+            "VICTORY_WAVE_STRICT_DIGESTS",
+            "VICTORY_WAVE_NOLOCAL_DIGESTS",
+            "VICTORY_WAVE_IDIOM_FIRST",
+        ] {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
+    }
+    // Emulated mesh shaders run in waves of 32 on hosts of at most 32 lanes
+    // (v0.2.8): only their key changes, so AMD caches stay as they are and a
+    // 32-lane host never gets its old refused WaveSize(64) translations back.
+    if host_cfg[0] == 32 && victory_shader::emit::emulate_mesh() {
+        hash.update(b"emulated mesh: waves of 32 on 32-lane hosts");
     }
     *hash.finalize().as_bytes()
 }
@@ -183,7 +229,11 @@ fn key_for(container: &[u8]) -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &key_for(container), container, translate, true)?,
         None => translate(container)?,
@@ -195,7 +245,11 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &key_for(container), container, translate, refresh_in_runs()),
         None => translate(container),

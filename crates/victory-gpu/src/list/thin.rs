@@ -248,7 +248,23 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            let pp_start = crate::prep_parts::start();
+            let pp_cpu = crate::prep_parts::thread_cpu_start();
+            let pp_sub_before = crate::prep_parts::rec_sub_ticks();
+            let _in_rec = crate::prep_parts::enter_rec();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            drop(_in_rec);
+            if pp_start != 0 {
+                let pp_now = crate::prep_parts::start();
+                let chunk_ticks = pp_now.saturating_sub(pp_start);
+                crate::prep_parts::add_rec_cpu_wall(chunk_ticks, pp_cpu);
+                let sub_ticks = crate::prep_parts::rec_sub_ticks().wrapping_sub(pp_sub_before);
+                crate::prep_parts::add_ticks(
+                    crate::prep_parts::Part::RecState,
+                    chunk_ticks.saturating_sub(sub_ticks),
+                );
+                crate::prep_parts::flush_local();
+            }
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -305,7 +321,8 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let default = crate::cores::cpu_profile().map_or(8usize, |p| p.thin);
+    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -577,8 +594,22 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    let need = if super::precise_barriers() {
+        super::barrier_groups_need_uav(count, groups) as u64
+    } else {
+        super::BarrierNeed::WarOrUnknown as u64
+    };
+    #[cfg(not(windows))]
+    let need = {
+        let _ = groups;
+        2u64
+    };
+    front(this).put(BARRIER_GROUPS, &[u64::from(count) | (need << 32)]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -732,12 +763,28 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
+        if op == Plain::SYNC as u64 {
+            let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecBarriers);
+            if run_plain(op, list, w) {
+                continue;
+            }
+        } else if op == Plain::COPY_BUFFER as u64
+            || op == Plain::COPY_RESOURCE as u64
+            || op == Plain::COPY_RESOURCE_X as u64
+            || op == Plain::COPY_MEMORY as u64
+            || op == Plain::RESOLVE as u64
+        {
+            let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecCopies);
+            if run_plain(op, list, w) {
+                continue;
+            }
+        } else if run_plain(op, list, w) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecReset);
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
@@ -747,9 +794,23 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 closed = true;
             }
             BARRIER => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecBarriers);
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecBarriers);
+                #[cfg(windows)]
+                {
+                    let need = match w[0] >> 32 {
+                        0 => super::BarrierNeed::None,
+                        1 => super::BarrierNeed::RawOrWaw,
+                        _ => super::BarrierNeed::WarOrUnknown,
+                    };
+                    super::barrier_groups_with_need(list, w[0] as u32, need);
+                }
+                #[cfg(not(windows))]
+                super::barrier_groups(list, w[0] as u32, std::ptr::null());
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -766,6 +827,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 state::vertex_buffers(list, w[0] as u32, (w[0] >> 32) as u32, views);
             }
             TARGETS => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecTargets);
                 let mut handles = [0u64; 8];
                 let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
                 for (k, h) in handles.iter_mut().enumerate().take(n) {
@@ -777,6 +839,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 state::targets(list, n as u32, handles.as_ptr(), 0, &depth);
             }
             CLEAR_RTV => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecCopies);
                 super::clear_rtv(
                     list,
                     w[1..].as_ptr() as u64,
@@ -786,6 +849,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             CLEAR_DSV => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecCopies);
                 super::clear_dsv(
                     list,
                     w[3..].as_ptr() as u64,
@@ -797,6 +861,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             COPY_TEXTURE => {
+                let _pp = crate::prep_parts::Scope::state_sub(crate::prep_parts::Part::RecCopies);
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
                 super::copy_texture_region(

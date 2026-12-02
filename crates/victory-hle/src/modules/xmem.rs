@@ -67,6 +67,64 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// The console's protection bits of GPU access (`PAGE_GRAPHICS_*`, 0x800 to
+/// 0x40000).
+const GRAPHICS_PROTECTION: u32 = 0x7_f800;
+
+/// Whether memory the title asks for with XMem flags `flags` and protection
+/// `protect` can never be reached by the card: the flags' low two bits say
+/// `XMEM_CPU` (1; `XMEM_GRAPHICS` is 3, `XMEM_GRAPHICS_32BIT_ADDRESS` 7) and
+/// no GPU protection bit is asked.
+fn processor_only(flags: u64, protect: u32) -> bool {
+    flags & GRAPHICS == 1 && protect & GRAPHICS_PROTECTION == 0
+}
+
+/// Parses `@<name>=0|1` from `VICTORY_SKIP_FILE` once at startup.
+fn skip_file_flag(name: &str) -> Option<bool> {
+    let path = std::env::var_os("VICTORY_SKIP_FILE").filter(|v| !v.is_empty())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut live: Option<bool> = None;
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix('@') else { continue };
+        let Some((k, v)) = rest.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case(name) {
+            match v.trim() {
+                "1" | "on" | "true" => live = Some(true),
+                "0" | "off" | "false" => live = Some(false),
+                _ => {}
+            }
+        }
+    }
+    live
+}
+
+/// Whether the v0.2.8 fps-wave HOST defaults group is enabled at startup.
+/// Precedence: `@fps_wave_host` > `VICTORY_FPS_WAVE_HOST` > `@fps_wave` >
+/// `VICTORY_FPS_WAVE` > default ON.
+fn fps_wave_host_default_on() -> bool {
+    if let Some(live) = skip_file_flag("fps_wave_host") {
+        return live;
+    }
+    if let Some(v) = std::env::var_os("VICTORY_FPS_WAVE_HOST") {
+        return v != "0";
+    }
+    if let Some(live) = skip_file_flag("fps_wave") {
+        return live;
+    }
+    std::env::var_os("VICTORY_FPS_WAVE").is_none_or(|v| v != "0")
+}
+
+/// `VICTORY_UNWATCHED_CPU` (default ON in v0.2.8 unless `VICTORY_UNWATCHED_CPU=0`,
+/// `VICTORY_FPS_WAVE_HOST=0`, or `VICTORY_FPS_WAVE=0`): processor-only memory
+/// ([`processor_only`]) is allocated without `MEM_WRITE_WATCH`, avoiding
+/// kernel write-watch page tracking overhead on CPU-only title heaps.
+fn unwatched_cpu() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_UNWATCHED_CPU") {
+        Some(v) => v != "0",
+        None => fps_wave_host_default_on(),
+    })
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -128,13 +186,19 @@ pub extern "system" fn XMemVirtualAlloc(
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
+    let mut unwatched = false;
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
+        // watched (their physical-page views are copied whole). Memory the
+        // card never reaches need not be (`VICTORY_UNWATCHED_CPU=1`).
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            kind |= MEM_WRITE_WATCH;
+            if unwatched_cpu() && processor_only(flags, asked) {
+                unwatched = true;
+            } else {
+                kind |= MEM_WRITE_WATCH;
+            }
         }
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
@@ -179,6 +243,15 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && unwatched {
+        tracing::info!(
+            at = format_args!("{at:p}"),
+            size,
+            flags = format_args!("{flags:#x}"),
+            protect = format_args!("{asked:#x}"),
+            "processor-only title memory allocated without write watch (VICTORY_UNWATCHED_CPU=1)"
+        );
     }
     if !at.is_null() {
         victory_gpu::title_memory_protection(at as usize, size, asked);
@@ -401,6 +474,8 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Pages freed from `PAGES` while their `committed` bit was set (Wyrchik #8).
+    freed_committed: AtomicUsize,
 }
 
 impl Section {
@@ -443,9 +518,14 @@ impl Section {
             if !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
+            let mut newly = 0u64;
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                let bit = 1u64 << (p % 64);
+                if self.committed[p / 64].fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                    newly += 1;
+                }
             }
+            victory_gpu::ram_census::note_xmem_commit(newly);
             page += run;
         }
         Some(base + index * PAGE)
@@ -471,10 +551,14 @@ impl Section {
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
+        let mut newly = 0u64;
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                newly += 1;
+            }
         }
+        victory_gpu::ram_census::note_xmem_commit(newly);
         true
     }
 }
@@ -487,6 +571,13 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        let committed: u64 = self
+            .committed
+            .iter()
+            .map(|w| u64::from(w.load(Ordering::Relaxed).count_ones()))
+            .sum();
+        let freed = self.freed_committed.load(Ordering::Relaxed) as u64;
+        victory_gpu::ram_census::note_xmem_section_closed(committed, freed);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -640,6 +731,39 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Maximum pages per Windows section for `XMemAllocatePhysicalPages`
+/// (`VICTORY_SECTION_MB=<MiB>`; env-only, default `0` = single section).
+/// Splitting the title's 6.1 GiB physical pool into 16 MiB sections avoids
+/// Windows kernel view-list walks under the section lock (upstream measured
+/// 111.6 -> 94.4 ms/frame while walking). When `VICTORY_PORT_CONSTANTS=1` is
+/// also set, allocations <= 256 MiB (covering the 185 MiB 32-bit graphics heap)
+/// stay in a single section so Renderer Port #1 still opens it in place.
+fn section_pages(total_pages: usize) -> usize {
+    const MIB: usize = 1 << 20;
+    static CONFIG: LazyLock<(usize, bool)> = LazyLock::new(|| {
+        let per = std::env::var("VICTORY_SECTION_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(0, |mb| mb.saturating_mul(MIB / PAGE));
+        if per == 0 || on_wine() {
+            return (usize::MAX, false);
+        }
+        let port = port_on();
+        tracing::info!(
+            mb = per * PAGE / MIB,
+            keep_small_for_port = port,
+            "physical pages split into bounded sections (VICTORY_SECTION_MB)"
+        );
+        (per, port)
+    });
+    let (per, port) = *CONFIG;
+    if per == usize::MAX || (port && total_pages.saturating_mul(PAGE) <= 256 * MIB) {
+        usize::MAX
+    } else {
+        per
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -651,55 +775,66 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    if n.checked_mul(PAGE).is_none_or(|s| s == 0) {
         return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+    }
+    // Pagefile-backed sections of `n` pages in all (`section_pages` each at
+    // most), their pages committed when first mapped or written (`commit`):
+    // the title asks for 6.1 GiB at once, which a busy host often cannot
+    // commit (error 1450).
+    let per = section_pages(n).clamp(1, n);
+    let mut sections: Vec<Arc<Section>> = Vec::with_capacity(n.div_ceil(per));
+    for first in (0..n).step_by(per) {
+        let here = per.min(n - first);
+        let size = here * PAGE;
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                // Under Wine a committed section is a sparse file, free until
+                // touched, and committing a reserved one page by page costs a
+                // wineserver request each that scans every range committed so
+                // far: commit it whole there.
+                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        sections.push(Arc::new(Section {
+            handle,
+            pages: here,
+            window: std::sync::OnceLock::new(),
+            committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            freed_committed: AtomicUsize::new(0),
+        }));
     }
     tracing::debug!(
         n,
+        sections = sections.len(),
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
+    for section in &sections {
+        victory_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+    }
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
     for index in 0..n {
         let slice = Slice {
-            section: section.clone(),
-            index,
+            section: sections[index / per].clone(),
+            index: index % per,
         };
         table.pages.insert(first + index * FRAMES, slice);
     }
@@ -723,6 +858,9 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
+    // The GPU's page-mapping copies asked for before may map these pages
+    // (`VICTORY_PAGE_MAP_ASIDE`).
+    victory_gpu::queue::pages_aside_settled();
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
     let mut table = page_table_mut();
@@ -733,21 +871,41 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // page file at scene changes (RAZDA4A-XEN 7e9c3b90, via VIctory-LITE e66dcc25).
     // Only pages no view shows any more and that were committed.
     // `VICTORY_FREE_RESET=0` leaves them as before.
-    if !gone.is_empty() && !on_wine() && free_reset() {
-        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    if !gone.is_empty() {
+        let do_reset = !on_wine() && free_reset();
+        let shown = do_reset.then(|| SHOWN.read().unwrap_or_else(|e| e.into_inner()));
+        let (mut freed_comm, mut reset_done, mut skip_alias, mut skip_nowin) = (0u64, 0u64, 0u64, 0u64);
         for slice in &gone {
-            if let Some(&base) = slice.section.window.get()
-                && base != 0
-                && shown.at(slice).is_empty()
-                && (slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64) & 1) != 0
-            {
-                // SAFETY: the page left `table.pages` and no view shows it;
-                // MEM_RESET only tells Windows its bytes are not needed.
-                unsafe {
-                    VirtualAlloc((base + slice.index * PAGE) as *const c_void, PAGE, MEM_RESET, PAGE_READWRITE);
-                }
+            let is_committed =
+                (slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64) & 1) != 0;
+            if !is_committed {
+                continue;
             }
+            slice.section.freed_committed.fetch_add(1, Ordering::Relaxed);
+            freed_comm += 1;
+            let Some(shown) = shown.as_ref() else {
+                continue;
+            };
+            let base = slice.section.window.get().copied().unwrap_or(0);
+            if base == 0 {
+                skip_nowin += 1;
+                continue;
+            }
+            if !shown.at(slice).is_empty() {
+                skip_alias += 1;
+                continue;
+            }
+            // SAFETY: the page left `table.pages` and no view shows it;
+            // MEM_RESET only tells Windows its bytes are not needed.
+            unsafe {
+                VirtualAlloc((base + slice.index * PAGE) as *const c_void, PAGE, MEM_RESET, PAGE_READWRITE);
+            }
+            reset_done += 1;
         }
+        victory_gpu::ram_census::note_xmem_freed_committed(freed_comm);
+        victory_gpu::ram_census::note_xmem_reset_done(reset_done);
+        victory_gpu::ram_census::note_xmem_reset_skip_alias(skip_alias);
+        victory_gpu::ram_census::note_xmem_reset_skip_nowin(skip_nowin);
     }
     drop(gone);
     1
@@ -1112,10 +1270,24 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
-/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`, `VICTORY_PORT_ALL_HEAPS=1|2`,
+/// `VICTORY_PORT_REGIONS=...`, or `VICTORY_PORT_SMALL_MB=...`;
+/// the GPU side's half is `victory_gpu`'s `port`): read here for xmem's part,
+/// [`arrange`] and [`section_pages`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("VICTORY_PORT_ALL_HEAPS")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| matches!(v, "1" | "2" | "all" | "ALL"))
+            || std::env::var("VICTORY_PORT_REGIONS").is_ok_and(|v| !v.trim().is_empty())
+            || std::env::var("VICTORY_PORT_SMALL_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .is_some_and(|mb| mb > 0.0)
+    });
     *ON
 }
 
@@ -1226,6 +1398,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // The GPU's page-mapping copies asked for before may map over or from
+    // these addresses (`VICTORY_PAGE_MAP_ASIDE`): after them.
+    victory_gpu::queue::pages_aside_settled_over(&[(base as u64, (base + n * PAGE) as u64)]);
     if port_on()
         && let Some(pages) = &pages
     {
@@ -1293,6 +1468,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
         if wanted.iter().all(|w| w.0 % PAGE == 0) {
+            let spans: Vec<(u64, u64)> = wanted.iter().map(|w| (w.0 as u64, (w.0 + PAGE) as u64)).collect();
+            victory_gpu::queue::pages_aside_settled_over(&spans);
             return scatter(&wanted).into();
         }
     }
@@ -1462,9 +1639,19 @@ const WIDE: usize = 16;
 /// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
 fn asked_threads() -> Option<usize> {
     static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
+        let default = {
+            #[cfg(windows)]
+            {
+                victory_gpu::cpu_profile().map_or(8usize, |p| p.map)
+            }
+            #[cfg(not(windows))]
+            {
+                8usize
+            }
+        };
         match std::env::var("VICTORY_MAP_THREADS") {
             Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
+            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).clamp(1, 32)),
         }
     });
     *ASKED
@@ -2015,6 +2202,12 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // After the GPU's page-mapping copies asked for before, which may map
+    // from or over this memory (`VICTORY_PAGE_MAP_ASIDE`).
+    match size {
+        0 => victory_gpu::queue::pages_aside_settled(),
+        _ => victory_gpu::queue::pages_aside_settled_over(&[(address as u64, address as u64 + size as u64)]),
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
@@ -2716,5 +2909,17 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn only_memory_the_card_never_reaches_is_processor_only() {
+        assert!(processor_only(0x181, 0x4));
+        assert!(!processor_only(0x183, 0x22004));
+        assert!(!processor_only(0x283, 0x2004));
+        assert!(!processor_only(0x283, 0x2404));
+        assert!(!processor_only(0x7, 0x2004));
+        assert!(!processor_only(0x1, 0x1004));
+        assert!(!processor_only(0x0, 0x4));
+        assert!(processor_only(0x4672_6564_0000_0181, 0x4));
     }
 }

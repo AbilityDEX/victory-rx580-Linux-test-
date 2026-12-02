@@ -320,9 +320,25 @@ struct Files {
     io: Io,
 }
 
+fn worker_count() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let asked = std::env::var("VICTORY_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        asked
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                if let Some(p) = victory_gpu::cpu_profile() {
+                    return p.dstorage;
+                }
+                std::thread::available_parallelism().map_or(4, |n| n.get())
+            })
+            .clamp(1, 32)
+    })
+}
+
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -628,7 +644,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

@@ -177,6 +177,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
+    // Host copies with other levels than each other's: filled from title
+    // memory instead (`crate::resource::drop_levels`, `cool_fox` `f1150511`).
+    if crate::resource::dropped(placed) != crate::resource::dropped(source) {
+        return false;
+    }
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -421,11 +426,22 @@ fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Wyrchik RAM audit item #6: sum of `capacity()` across all live per-thread `READ` buffers.
+static READ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct ReadBuf(Vec<u8>);
+
+impl Drop for ReadBuf {
+    fn drop(&mut self) {
+        READ_BYTES.fetch_sub(self.0.capacity() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 thread_local! {
     /// Room to read a texture's memory into: one buffer per submitting
     /// thread. Each texture kept its own, a second copy in memory of every
     /// write-watched or partly mapped texture ever sampled, for the run.
-    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static READ: std::cell::RefCell<ReadBuf> = const { std::cell::RefCell::new(ReadBuf(Vec::new())) };
 }
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
@@ -433,11 +449,38 @@ thread_local! {
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        if read.len() < size {
-            read.resize(size, 0);
+        if read.0.len() < size {
+            let before = read.0.capacity();
+            read.0.resize(size, 0);
+            let after = read.0.capacity();
+            if after > before {
+                READ_BYTES.fetch_add((after - before) as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        f(&mut read[..size])
+        f(&mut read.0[..size])
     })
+}
+
+/// Wyrchik RAM audit items #5 & #6:
+/// `(staged_count, staged_bytes, idle_10s_count, idle_10s_bytes, read_buf_bytes)`.
+pub(crate) fn ram_census_stats() -> (u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let staged_count = STAGED[0].load(Relaxed);
+    let staged_bytes = STAGED[1].load(Relaxed);
+    let mut idle_count = 0u64;
+    let mut idle_bytes = 0u64;
+    if let Ok(guard) = STAGING.try_lock()
+        && let Some(map) = guard.as_ref()
+    {
+        for s in map.values() {
+            let used = s.used.load(Relaxed);
+            if s.uploaded.load(Relaxed) && crate::host::long_ago(used, 10_000, 60) {
+                idle_count += 1;
+                idle_bytes += s.bytes;
+            }
+        }
+    }
+    (staged_count, staged_bytes, idle_count, idle_bytes, READ_BYTES.load(Relaxed))
 }
 
 /// Whether a texture all of whose memory is mapped is read through the
@@ -673,6 +716,127 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether the first filling of a staging buffer that the pass over textures
+/// picked by index made for one upload ([`once`]) is begun by two worker
+/// threads of ours as soon as the upload is recorded, instead of waiting for
+/// the submitting thread (`VICTORY_FILL_AHEAD=1`; default OFF).
+///
+/// Ported from `SandBar-developer/VIctory-SandBar` commit `b9777cbf` (Lyrnc):
+/// pure CPU/host staging overlap that requires no Win11 GPU upload heaps.
+fn fill_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// Staging buffers waiting for [`fill_ahead`]'s threads.
+static FILLS: (Mutex<std::collections::VecDeque<Arc<Staging>>>, std::sync::Condvar) =
+    (Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new());
+
+/// At most this many wait for [`fill_ahead`]'s threads; past it, the
+/// submission fills them, as before.
+const FILLS_MOST: usize = 512;
+
+/// [`fill_ahead`]'s worker thread count.
+const FILL_THREADS: usize = 2;
+
+/// Since the last frame-rate line ([`fill_ahead`]):
+/// `[0]` sent, `[1]` filled by workers, `[2]` already filled / empty,
+/// `[3]` queue full, `[4]` bytes read by workers, `[5]` worker microseconds.
+static FILLED_AHEAD: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// [`fill_ahead_on`]: `staging`, made for one upload of a texture picked by
+/// index and not uploaded yet, is handed to a background fill worker.
+fn fill_ahead(staging: &Arc<Staging>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !fill_ahead_on()
+        || !fill_ahead_takes(
+            staging.once.load(Relaxed),
+            staging.uploaded.load(Relaxed),
+            staging.on_demand,
+        )
+    {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        for n in 0..FILL_THREADS {
+            if let Err(e) = std::thread::Builder::new().name(format!("victory-texture-fills-{n}")).spawn(fill_worker) {
+                tracing::warn!(error = %e, "no thread for texture fills ahead");
+            }
+        }
+    });
+    let mut waiting = FILLS.0.lock().unwrap_or_else(|e| e.into_inner());
+    if waiting.len() >= FILLS_MOST {
+        drop(waiting);
+        FILLED_AHEAD[3].fetch_add(1, Relaxed);
+        return;
+    }
+    waiting.push_back(staging.clone());
+    drop(waiting);
+    FILLED_AHEAD[0].fetch_add(1, Relaxed);
+    FILLS.1.notify_one();
+}
+
+/// Whether [`fill_ahead`] takes a staging buffer: made for one upload of a
+/// texture picked by index ([`once`]), not uploaded yet, not of levels on demand.
+fn fill_ahead_takes(once: bool, uploaded: bool, on_demand: bool) -> bool {
+    once && !uploaded && !on_demand
+}
+
+#[cfg(test)]
+mod fill_ahead_tests {
+    use super::fill_ahead_takes;
+
+    #[test]
+    fn only_a_fresh_one_upload_staging_buffer_is_filled_ahead() {
+        assert!(fill_ahead_takes(true, false, false));
+        for bits in 0..8u32 {
+            let [once, uploaded, on_demand] = [0, 1, 2].map(|i| bits >> i & 1 != 0);
+            let fresh = once && !uploaded && !on_demand;
+            assert_eq!(fill_ahead_takes(once, uploaded, on_demand), fresh, "{bits:03b}");
+        }
+    }
+}
+
+/// A worker thread for [`fill_ahead`].
+fn fill_worker() {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        let staging = {
+            let mut waiting = FILLS.0.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(staging) = waiting.pop_front() {
+                    break staging;
+                }
+                waiting = FILLS.1.wait(waiting).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let started = std::time::Instant::now();
+        let read = staging.refresh_now();
+        if read > 0 {
+            FILLED_AHEAD[1].fetch_add(1, Relaxed);
+            FILLED_AHEAD[4].fetch_add(read as u64, Relaxed);
+            FILLED_AHEAD[5].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        } else {
+            FILLED_AHEAD[2].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// [`FILLED_AHEAD`]'s periodic line, per frame (silent when nothing was sent).
+pub(crate) fn fill_ahead_line(frames: f64) {
+    let [sent, filled, found, full, bytes, us] =
+        [0, 1, 2, 3, 4, 5].map(|i| FILLED_AHEAD[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if sent + full <= 0.0 {
+        return;
+    }
+    tracing::info!(
+        "texture fills ahead per frame (VICTORY_FILL_AHEAD=1): {sent:.1} sent, {filled:.1} filled off-submit ({:.2} MB, {:.2} ms), {found:.1} already done, {full:.1} queue-full (cap {FILLS_MOST})",
+        bytes / (1024.0 * 1024.0),
+        us / 1000.0,
+    );
+}
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
 /// lanes of folded multiplications over 64 bytes at a time. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
@@ -795,6 +959,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
+    if picking.is_some() {
+        fill_ahead(&staging);
+    }
     // At submission time, `staging.refresh()` runs first (in parallel via
     // `Batch::refresh_front` or `Batch::refresh_textures`), and only then does
     // `PreludeUpload::finish_refresh` decide whether the list's prelude must
@@ -885,12 +1052,23 @@ impl PreludeUpload {
     /// (the prelude command list). `self.copy.texture` must already be in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
     pub(crate) fn record(&self, host_list: &HostList, cmd_list: &ID3D12GraphicsCommandList) {
+        self.record_with_keep(cmd_list, |b| host_list.keep(b));
+    }
+
+    /// Same as [`Self::record`], but stores any transient prefill upload buffer
+    /// via `keep` so batched preludes can be recorded off the submitting thread
+    /// without borrowing `HostList`.
+    pub(crate) fn record_with_keep(
+        &self,
+        cmd_list: &ID3D12GraphicsCommandList,
+        mut keep: impl FnMut(&ID3D12Resource),
+    ) {
         let texture = &self.copy.texture;
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.
         let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((levels, bytes)) = prefill
-            && prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes)
+            && prefill_levels(&mut keep, cmd_list, &self.copy, levels, &bytes)
         {
             crate::texlate::whole(self.resource);
         }
@@ -926,7 +1104,7 @@ impl PreludeUpload {
 /// state) from `bytes`, laid out as the host lays out those subresources;
 /// its views show them from then on.
 fn prefill_levels(
-    host_list: &HostList,
+    keep: &mut dyn FnMut(&ID3D12Resource),
     cmd_list: &ID3D12GraphicsCommandList,
     copy: &crate::resource::HostTexture,
     levels: u32,
@@ -956,7 +1134,7 @@ fn prefill_levels(
     };
     // SAFETY: the mapping holds `total` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
-    host_list.keep(&buffer);
+    keep(&buffer);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -974,6 +1152,7 @@ fn prefill_levels(
         unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     copy.prefilled.store(levels, Relaxed);
+    crate::descriptor::host::bump_view_cache_epoch();
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }
@@ -1218,6 +1397,7 @@ impl Staging {
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        let _pp = crate::prep_parts::Scope::flushed(crate::prep_parts::Part::TexUpload);
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();

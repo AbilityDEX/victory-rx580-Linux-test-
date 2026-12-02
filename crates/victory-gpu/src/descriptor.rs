@@ -324,6 +324,7 @@ pub(crate) fn begin_sync_heaps_for(stamp: Option<u64>) -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
+            let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends (asked or early).
             struct Over;
@@ -356,6 +357,7 @@ pub(crate) fn begin_sync_heaps_for(stamp: Option<u64>) -> SyncedHeaps {
                 // point knows it must wait for the next round.
                 r.start_round();
                 drop(r);
+                priority.keep();
                 if asked {
                     last = std::time::Instant::now();
                 }
@@ -504,6 +506,7 @@ pub(crate) fn sync_heaps() {
     if !sync_on() {
         return;
     }
+    let _pp = crate::prep_parts::Scope::flushed(crate::prep_parts::Part::HeapSync);
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
@@ -880,6 +883,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    crate::draw::in_place_indirect_line(frames);
     crate::port_descriptors::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
@@ -1501,11 +1505,21 @@ fn words_for(view: View) -> [u32; 2] {
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
+    match VIEWS.try_read() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+            VIEWS.read().unwrap_or_else(|e| e.into_inner())
+        }),
+    }
 }
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
+    match VIEWS.try_write() {
+        Ok(g) => g,
+        Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+            VIEWS.write().unwrap_or_else(|e| e.into_inner())
+        }),
+    }
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1590,6 +1604,7 @@ static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new(
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
+    host::bump_view_cache_epoch();
     MADE_LATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1772,10 +1787,13 @@ pub(crate) fn wait_view_makers() {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
-    WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&resource);
+    {
+        host::bump_view_cache_epoch();
+        WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resource);
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;

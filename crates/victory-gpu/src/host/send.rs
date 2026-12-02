@@ -138,11 +138,23 @@ fn made(host: &Host, source: &str, called: &'static str) -> Option<Pass> {
     }
 }
 
+/// Live bytes across all `send::Memory` allocations (active + spare), for the RAM census.
+static LIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct LiveBytesGuard(u64);
+
+impl Drop for LiveBytesGuard {
+    fn drop(&mut self) {
+        LIVE_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    _live: LiveBytesGuard,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -150,6 +162,15 @@ unsafe impl Send for Memory {}
 
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+
+/// Wyrchik RAM audit item #3: `(spare_count, spare_bytes, live_total_bytes)`.
+pub(crate) fn ram_census_stats() -> (usize, u64, u64) {
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let count = spare.len();
+    let bytes: u64 = spare.iter().map(|m| m.size).sum();
+    drop(spare);
+    (count, bytes, LIVE_BYTES.load(Ordering::Relaxed))
+}
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 /// Optional `VICTORY_SEND_SPARE_MB` overrides the cap; with
@@ -223,10 +244,12 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
+    LIVE_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        _live: LiveBytesGuard(size),
     })
 }
 
@@ -377,6 +400,7 @@ impl Own {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        befores: &[Option<ID3D12Resource>],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
@@ -386,7 +410,7 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        for (((shadow, _), copy), before) in dirty.iter().zip(&self.copies).zip(befores) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
@@ -398,9 +422,8 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
-                && hashed
+                && before.is_some()
                 && (crate::toggled!("VICTORY_COPY_DEST_FIX") || !copy.runs.is_empty() || copy.pairs.1 > 0 || copy.masked.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));

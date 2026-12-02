@@ -625,6 +625,7 @@ fn add_stage_bindings(
             let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
             let ours = if uav {
                 slot == victory_shader::emit::SLOT_FAULTS
+                    || slot == victory_shader::emit::SLOT_WAVE_SCRATCH
             } else {
                 slot == victory_shader::emit::SLOT_STRIDES
                     || slot == victory_shader::emit::SLOT_MEMORY
@@ -752,6 +753,12 @@ impl HostPipeline {
         }
         .is_ok()
             && options.AnisoFilterWithPointMipSupported.as_bool();
+        // Static samplers in the cache's order (`VICTORY_SAMPLER_ORDER`, cool_fox f867ce7).
+        for (s, _) in &stages {
+            if let Some(t) = s.translated() {
+                super::samplers::know(&host.device, &t.host.static_samplers, aniso_point_mip_supported);
+            }
+        }
 
         if let (Some(ms), Some(emu)) = (mesh, emu) {
             let Some(g) = g else {
@@ -953,6 +960,22 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host emulated mesh pipeline");
+            if victory_shader::emit::host_settings()[0] == 32 {
+                static EMU_MS_OK: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let ok = EMU_MS_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if matches!(ok, 1 | 5 | 10 | 25 | 50 | 100) || ok % 100 == 0 {
+                    let (emulated_ms, lowered, still_wave64) =
+                        victory_shader::emit::wave32_mesh_stats();
+                    tracing::info!(
+                        emulated_ms,
+                        lowered,
+                        still_wave64,
+                        pipelines_ok = ok,
+                        "wave32 mesh lowering summary"
+                    );
+                }
+            }
             // The strides seen, the largest so far logged: how many groups of
             // a draw fit in a slot (`VICTORY_MESH_SLOT_MB`).
             static LARGEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1049,6 +1072,21 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host pipeline");
+            if victory_shader::emit::host_settings()[0] == 32 {
+                use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                static CS_OK: AtomicU64 = AtomicU64::new(0);
+                let cs_ok = CS_OK.fetch_add(1, Relaxed) + 1;
+                if matches!(cs_ok, 1 | 5 | 10 | 25 | 50 | 100) || cs_ok % 100 == 0 {
+                    let (lowered_wave32, still_wave64) =
+                        victory_shader::emit::wave32_compute_stats();
+                    tracing::info!(
+                        compute_pipelines_ok = cs_ok,
+                        lowered_wave32,
+                        still_wave64,
+                        "wave32 compute lowering summary"
+                    );
+                }
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,

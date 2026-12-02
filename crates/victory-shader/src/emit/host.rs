@@ -1625,4 +1625,186 @@ impl Host {
             Ok(out)
         }
     }
+
+    /// Runs a software-emulated mesh compute shader (`shader.mesh_emulation` is
+    /// `Some`) for `groups` threadgroups with zeroed `out_uav` / `meta_uav` and
+    /// deterministic group IDs (`flags = 0`), returning all `u32` words of
+    /// `out_uav`.
+    pub fn dispatch_emulated_mesh(
+        &self,
+        shader: &HostShader,
+        groups: u32,
+    ) -> Result<Vec<u32>, String> {
+        let emu = shader
+            .mesh_emulation
+            .as_ref()
+            .ok_or_else(|| "not an emulated mesh shader".to_string())?;
+        let dev = &self.device;
+        let out_bytes = u64::from(groups) * u64::from(emu.group_stride_bytes);
+        let out_dwords = (out_bytes / 4) as usize;
+        // SAFETY: D3D12 calls with descriptions that outlive them; resources
+        // stay alive until the fence says the GPU is done.
+        unsafe {
+            let params = [
+                D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: 0,
+                            RegisterSpace: super::MESH_EMU_SPACE,
+                            Num32BitValues: 4,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 0,
+                            RegisterSpace: super::MESH_EMU_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 1,
+                            RegisterSpace: super::MESH_EMU_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: params.len() as u32,
+                        pParameters: params.as_ptr(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                        ..Default::default()
+                    },
+                },
+            };
+            let (mut blob, mut err_blob) = (None, None);
+            D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, Some(&mut err_blob))
+                .map_err(|e| {
+                    let msg = err_blob
+                        .map(|b| {
+                            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+                        })
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .unwrap_or_default();
+                    format!("root sig serialize: {}: {msg}", err(e))
+                })?;
+            let blob = blob.ok_or_else(|| "no root sig blob".to_string())?;
+            let root: ID3D12RootSignature = dev
+                .CreateRootSignature(
+                    0,
+                    std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()),
+                )
+                .map_err(err)?;
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: shader.dxil.as_ptr().cast(),
+                    BytecodeLength: shader.dxil.len(),
+                },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = dev
+                .CreateComputePipelineState(&pso_desc)
+                .map_err(err)?;
+            let make = |heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state| {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: heap,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    state,
+                    None,
+                    &mut r,
+                )
+                .map_err(err)?;
+                r.ok_or_else(|| "no resource".to_string())
+            };
+            let buffer = |size: u64, flags| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let out_uav = make(
+                D3D12_HEAP_TYPE_DEFAULT,
+                &buffer(out_bytes.max(16), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+            )?;
+            let meta_uav = make(
+                D3D12_HEAP_TYPE_DEFAULT,
+                &buffer(16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+            )?;
+            let rb = make(
+                D3D12_HEAP_TYPE_READBACK,
+                &buffer(out_bytes.max(16), D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(err)?;
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso)
+                .map_err(err)?;
+            list.SetComputeRootSignature(&root);
+            let ctrl: [u32; 4] = [0, groups, 0, 0];
+            list.SetComputeRoot32BitConstants(0, 4, ctrl.as_ptr().cast(), 0);
+            list.SetComputeRootUnorderedAccessView(1, out_uav.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, meta_uav.GetGPUVirtualAddress());
+            list.Dispatch(groups, 1, 1);
+            list.ResourceBarrier(&[transition(
+                &out_uav,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&rb, 0, &out_uav, 0, out_bytes);
+            list.Close().map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.Signal(&fence, 1).map_err(err)?;
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = dev.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {}", err(e)));
+                }
+                std::thread::yield_now();
+            }
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).map_err(err)?;
+            let words = std::slice::from_raw_parts(p.cast::<u32>(), out_dwords).to_vec();
+            rb.Unmap(0, None);
+            Ok(words)
+        }
+    }
 }

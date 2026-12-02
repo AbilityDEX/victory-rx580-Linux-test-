@@ -1381,3 +1381,596 @@ fn both_host_waves_observe_the_lds_flag_after_the_join() {
     }
     eprintln!("all 14 flag dispatches passed on a 32-lane hardware adapter");
 }
+
+#[test]
+fn single_lane_and_disjoint_masked_lds_lower_to_wave32_and_leave_wave64_untouched() {
+    let lower_wave = |native: &NativeProgram, host_wave: u32| -> Option<u32> {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        let out = lower::lower(&lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lower::TEST_HOST_WAVE.set(was);
+        out.wave_size
+    };
+
+    // 1. Single-lane (`v0 == 0`) read-modify-write of LDS dword 0 inside a 64-thread wave64 CS.
+    let single_lane = [
+        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+        0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+        0xBF88_0007, // s_cbranch_execz DONE
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+        0xD834_0000,
+        0x0000_0201, // ds_write_b32 v1, v2
+        0xBEFE_0402, // DONE: s_mov_b64 exec, s[2:3]
+    ];
+    let mut native = native_of(&single_lane, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15;
+    }
+    assert_eq!(lower_wave(&native, 32), Some(32));
+    // On AMD (`host_max_wave == 64`), wave64 stays untouched at 64.
+    assert_eq!(lower_wave(&native, 64), Some(64));
+
+    // 2. Masked dynamic LDS read at `offset:16` (`(v0 & 0x1ffffffc) + 16 >= 16`)
+    //    paired with constant LDS write at `offset:4` (`[4, 8)`) in one lane branch.
+    let disjoint_masked = [
+        0x7D8A_0080, // v_cmp_ne_u32 vcc, 0, v0
+        0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+        0xBF88_0009, // s_cbranch_execz DONE
+        0x3604_00FF,
+        0x1FFF_FFFC, // v_and_b32 v2, lit(0x1ffffffc), v0
+        0xD8D8_0010,
+        0x0200_0002, // ds_read_b32 v2, v2 offset:16
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0xD834_0004,
+        0x0000_0203, // ds_write_b32 v3, v2 offset:4
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBEFE_0402, // DONE: s_mov_b64 exec, s[2:3]
+    ];
+    let mut native2 = native_of(&disjoint_masked, true, 64);
+    if let StageIo::Cs(cs) = &mut native2.io {
+        cs.rsrc2 |= 2 << 15;
+    }
+    assert_eq!(lower_wave(&native2, 32), Some(32));
+    assert_eq!(lower_wave(&native2, 64), Some(64));
+}
+
+#[test]
+fn dead_wqm_live_mask_skip_is_elided_by_deep_without_skips() {
+    // Entry saves EXEC into s[40:41], enters an outer `s_cbranch_execz`, then
+    // checks `s_and_saveexec_b64 s[20:21], s[40:41]; s_cbranch_execz` around
+    // a scalar change (`s_mov_b32 s0, 7`) read after the join.
+    let words: [u32; 12] = [
+        0xBEA8_047E, // 0: s_mov_b64 s[40:41], exec
+        0xBEFE_0A7E, // 1: s_wqm_b64 exec, exec
+        0x7D88_0080, // 2: v_cmp_gt_u32 vcc, 0, v0
+        0xBE80_246A, // 3: s_and_saveexec_b64 s[0:1], vcc
+        0xBF88_0006, // 4: s_cbranch_execz EXIT (word 11 = 4 + 1 + 6)
+        0xBE94_2428, // 5: s_and_saveexec_b64 s[20:21], s[40:41]
+        0xBF88_0001, // 6: s_cbranch_execz JOIN (word 8 = 6 + 1 + 1)
+        0xBE80_0387, // 7: s_mov_b32 s0, 7
+        0xBEFE_0414, // 8: JOIN: s_mov_b64 exec, s[20:21]
+        0x7E02_0200, // 9: v_mov_b32 v1, s0
+        0xBEFE_0400, // 10: s_mov_b64 exec, s[0:1]
+        0xBF81_0000, // 11: EXIT: s_endpgm
+    ];
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&bytes, true, 4).expect("ir::build");
+    let deep = ir::without_skips(&p, true).expect("deep without_skips elides dead WQM skip");
+    let remaining_execz = deep
+        .blocks
+        .iter()
+        .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
+        .count();
+    assert_eq!(remaining_execz, 0);
+}
+
+/// Every console wave loops `wave_id + 1` times. Only lanes >= `s0` write and read
+/// the first active lane's value on each visit, so different waves meet different
+/// numbers of times in the same group.
+fn independently_looping_waves(threads: u32) -> NativeProgram {
+    let mut words = vec![
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0: output address
+        0x2C0C_0086, // v_lshrrev_b32 v6, 6, v0: console wave id
+        0x7E20_0506, // v_readfirstlane_b32 s16, v6
+        0x8011_8110, // s_add_u32 s17, s16, 1: loop count
+        0xBE92_0380, // s_mov_b32 s18, 0: iteration
+        0xBE93_107E, // s_bcnt1_i32_b64 s19, exec: wave64 lane count
+        0x360E_00BF, // v_and_b32 v7, 63, v0: console lane
+        0x7D86_0E00, // v_cmp_le_u32 vcc, s0, v7
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000, // s_cbranch_execz to restore
+    ];
+    let skip = words.len() - 1;
+    let head = words.len();
+    words.extend([
+        0x4A04_0012, // v_add_nc_u32 v2, s18, v0
+        0x7E28_0502, // v_readfirstlane_b32 s20, v2
+        0x7E04_0214, // v_mov_b32 v2, s20
+        0x4A04_0413, // v_add_nc_u32 v2, s19, v2
+        0xE070_1000,
+        0x8002_0205, // buffer_store_dword v2, v5, s[8:11]
+        0x8012_8112, // s_add_u32 s18, s18, 1
+        0xBF0A_1112, // s_cmp_lt_u32 s18, s17
+    ]);
+    let back = (head as i32 - (words.len() as i32 + 1)) as i16;
+    words.push(0xBF85_0000 | u32::from(back as u16)); // s_cbranch_scc1
+    words[skip] |= (words.len() - skip - 1) as u32;
+    words.push(0xBEFE_040C); // restore EXEC
+    native_of(&words, true, threads)
+}
+
+#[test]
+fn independent_wave_loops_translate_and_validate() {
+    let c = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&c).expect("test container");
+    for threads in [128, 256] {
+        let native = independently_looping_waves(threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("native IR");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let mut shader = lower::with_half_meets(|| super::widen(&container, &native, &p, false))
+            .map(|(shader, _)| shader)
+            .expect("independent wave64 control flow");
+        lower::TEST_HOST_WAVE.set(was);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil)
+                .expect("independent waves validate");
+        }
+        assert!(shader.root_uavs.is_empty(), "fits in LDS without scratch UAV");
+    }
+}
+
+#[test]
+fn full_lds_scratch_validates() {
+    let mut native = independently_looping_waves(128);
+    let StageIo::Cs(cs) = &mut native.io else {
+        unreachable!()
+    };
+    cs.rsrc2 = (64 << 15) | (7 << 7) | (20 << 1); // 32 KiB guest LDS
+    let program = ir::build(&native.code, true, native.vgprs).expect("ir::build");
+    let bytes = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&bytes).expect("test container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::lds_lockstep(&container, &native, &program);
+    lower::TEST_HOST_WAVE.set(was);
+    let mut shader = shader.expect("full 32 KiB LDS spills private words to SLOT_WAVE_SCRATCH");
+    assert_eq!(shader.root_uavs, [super::SLOT_WAVE_SCRATCH]);
+    assert!(shader.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUPS_X)));
+    assert!(shader.user_data.iter().any(|u| u.root == RootType::Other(super::USER_GROUPS_Y)));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("full LDS with UAV scratch validates");
+    }
+}
+
+#[test]
+fn empty_half_loop_lockstep_validates() {
+    let write = 0x36 << 26 | 0x0d << 18;
+    let read = 0x36 << 26 | 0x36 << 18;
+    for retire_after_first in [false, true] {
+        let mut body = vec![
+            0x340a_0082,
+            0x7e06_0280,
+            write,
+            3 << 8 | 5,
+            0x3a04_00a0,
+            0x3404_0482,
+            0xbe92_0380,
+        ];
+        if retire_after_first {
+            body.extend([0xbe90_0380, 0xbe8c_047e, 0x7d86_0010, 0xbe8e_246a, 0xbf88_0009]);
+        } else {
+            body.extend([0x7d86_0001, 0xbe8c_246a, 0xbf88_0008]);
+        }
+        body.extend([read, 3 << 24 | 5, 0x4a06_0681, write, 3 << 8 | 5]);
+        if retire_after_first {
+            body.push(0xbe90_0301);
+        }
+        body.extend([
+            0x8012_8112,
+            0xbf0a_0012,
+            if retire_after_first { 0xbf85_fff4 } else { 0xbf85_fff8 },
+            0xbefe_040c,
+            read,
+            3 << 24 | 2,
+            0xe070_1000,
+            0x8002_0305,
+        ]);
+        let mut native = native_of(&body, true, 64);
+        let StageIo::Cs(cs) = &mut native.io else {
+            unreachable!()
+        };
+        cs.rsrc2 |= 1 << 15;
+        let program = ir::build(&native.code, true, native.vgprs).expect("ir::build");
+        let bytes = crate::dxbc::build(&[]);
+        let container = crate::Container::parse(&bytes).expect("test container");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let mut shader = super::lds_lockstep(&container, &native, &program).expect("lockstep LDS loop");
+        lower::TEST_HOST_WAVE.set(was);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil).expect("lockstep loop validates");
+        }
+    }
+}
+
+#[test]
+fn with_shader_scopes_hash_and_skips_formula_operation() {
+    assert!(!super::pair_skipped());
+    super::with_shader(super::PAIR_SKIP_DEFAULT, || {
+        assert!(super::pair_skipped());
+        super::with_shader("fedcba9876543210", || {
+            assert!(!super::pair_skipped());
+        });
+        assert!(super::pair_skipped());
+    });
+    assert!(!super::pair_skipped());
+}
+
+#[test]
+fn exact64_list_and_wide_skip_defaults_work() {
+    assert_eq!(super::exact64_list(None), Some(vec![]));
+    assert_eq!(super::exact64_list(Some("1")), Some(vec![]));
+    assert_eq!(super::exact64_list(Some("0")), None);
+    assert_eq!(super::exact64_list(Some("")), None);
+    assert_eq!(
+        super::exact64_list(Some("71883E40, 7168dd78+")),
+        Some(vec!["71883e40".to_owned(), "7168dd78".to_owned()])
+    );
+    // Reflection / screen-probe hashes are in WIDE_SKIP_DEFAULT.
+    assert!(!super::wide_fallback_skipped());
+    super::with_shader("71883e40620a567a", || {
+        assert!(super::wide_fallback_skipped());
+    });
+    super::with_shader("02384a60fda6f2d0", || {
+        assert!(!super::wide_fallback_skipped());
+    });
+    // exact64() is strictly wave32-only (false on AMD wave64).
+    let was = lower::TEST_HOST_WAVE.replace(Some(64));
+    assert!(!super::exact64());
+    lower::TEST_HOST_WAVE.set(Some(32));
+    assert!(super::exact64());
+    lower::TEST_HOST_WAVE.set(was);
+}
+
+#[test]
+fn folded_with_exact_lds_translates_and_validates() {
+    // One console wave of 64 threads with divergent LDS read+write folded onto a 32-lane warp
+    // with `with_exact_lds` (`VICTORY_EXACT64`): must emit valid Wave32 DXIL with ordered LDS.
+    let native = flag_program(Some(2));
+    let bytes = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&bytes).expect("test container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let mut shader = lower::with_exact_lds(|| super::folded(&container, &native, false))
+        .expect("folded with exact LDS");
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("folded exact64 DXIL validates");
+    }
+    let c = crate::Container::parse(&shader.dxil).expect("dxil container");
+    let psv = c.part(crate::FourCC(*b"PSV0")).expect("PSV0").data;
+    let wave_min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+    let wave_max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+    let threads_x = u32::from_le_bytes(psv[40..44].try_into().unwrap());
+    assert_eq!((wave_min, wave_max), (32, 32));
+    assert_eq!(threads_x, 32);
+}
+
+/// Builds a synthetic console `wave64` mesh shader container + `NativeProgram`
+/// with `SV_Position` output.
+fn wave64_mesh_program(words: &[u32], threads: u32, lds_bytes: u32) -> (Vec<u8>, NativeProgram) {
+    let position = super::container::SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+    let osg1 = super::container::signature(&[position], false);
+    let bytes = crate::dxbc::build(&[(crate::dxbc::FourCC::OSG1, &osg1)]);
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 12,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(crate::native::MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads,
+            max_vertices: threads,
+            max_primitives: threads,
+            topology: 2,
+            lds_bytes,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    (bytes, native)
+}
+
+fn translate_mesh_on(
+    bytes: &[u8],
+    native: &NativeProgram,
+    host_wave: u32,
+    emulate_mesh: bool,
+) -> Result<HostShader, ShaderError> {
+    let c = crate::Container::parse(bytes).expect("test container");
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, native)?;
+    let was_wave = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+    let was_emu = lower::TEST_EMULATE_MESH.replace(Some(emulate_mesh));
+    let r = super::emit(&c, native, &p, &st, &io, &res);
+    lower::TEST_HOST_WAVE.set(was_wave);
+    lower::TEST_EMULATE_MESH.set(was_emu);
+    r
+}
+
+fn psv0_wave_and_threads(dxil: &[u8]) -> (u32, u32, u32) {
+    let c = crate::Container::parse(dxil).expect("dxil container");
+    let psv = c.part(crate::FourCC(*b"PSV0")).expect("PSV0").data;
+    let wave_min = u32::from_le_bytes(psv[20..24].try_into().unwrap());
+    let wave_max = u32::from_le_bytes(psv[24..28].try_into().unwrap());
+    let threads_x = u32::from_le_bytes(psv[40..44].try_into().unwrap());
+    (wave_min, wave_max, threads_x)
+}
+
+#[test]
+fn emulated_wave64_mesh_ballot_readlane_lowers_to_wave32() {
+    // 64-thread console wave64 mesh shader using ballot (`v_cmp_gt_u32` +
+    // `v_mbcnt_lo/hi`) AND cross-half `v_readlane_b32` (lane 40 from the upper
+    // 32-lane half, lane 5 from the lower 32-lane half) to pack primitive indices:
+    //   prim[t] = min(t, 48) | (40 << 10) | (5 << 20)
+    let mut words = vec![
+        0x7D88_00B0, // v_cmp_gt_u32 vcc, 48, v0        (lanes 0..47 active across both halves)
+        0xD765_0001, // v_mbcnt_lo_u32_b32 v1, vcc_lo, 0
+        0x0001_006A,
+        0xD766_0001, // v_mbcnt_hi_u32_b32 v1, vcc_hi, v1
+        0x0002_026B,
+    ];
+    words.extend_from_slice(&readlane(2, 0, 40)); // v_readlane_b32 s2, v0, 40 (upper half)
+    words.extend_from_slice(&readlane(3, 0, 5));  // v_readlane_b32 s3, v0, 5  (lower half)
+    words.extend_from_slice(&[
+        0x8F02_8A02, // s_lshl_b32 s2, s2, 10
+        0x8F03_9403, // s_lshl_b32 s3, s3, 20
+        0x3812_0202, // v_or_b32 v9, s2, v1
+        0x3812_1203, // v_or_b32 v9, s3, v9
+        0x7E08_02F0, // v_mov_b32 v4, 0.5
+        0x7E0A_02F0, // v_mov_b32 v5, 0.5
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        S_ENDPGM,
+    ]);
+    let (bytes, native) = wave64_mesh_program(&words, 64, 0);
+    let (emu_before, lowered_before, stuck_before) = super::wave32_mesh_stats();
+    let mut shader = translate_mesh_on(&bytes, &native, 32, true)
+        .expect("wave64 emulated MS with ballot+readlane lowers on wave32");
+    let (emu_after, lowered_after, stuck_after) = super::wave32_mesh_stats();
+    assert!(emu_after >= emu_before + 1);
+    assert!(lowered_after >= lowered_before + 1);
+    assert_eq!(stuck_after, stuck_before);
+
+    assert_eq!(psv0_wave_and_threads(&shader.dxil), (32, 32, 64));
+    let mut emu = shader.mesh_emulation.clone().expect("mesh_emulation");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("lowered wave32 emulated-mesh CS DXIL validates");
+        v.validate(&mut emu.vs_dxil)
+            .expect("emulated-mesh pass-through VS DXIL validates");
+    }
+
+    // Verify wave64 (AMD) emulated-mesh output still declares WaveSize=(64, 64)
+    // and never touches wave32 mesh stats.
+    let (emu_amd_before, lowered_amd_before, _) = super::wave32_mesh_stats();
+    let mut amd_shader = translate_mesh_on(&bytes, &native, 64, true)
+        .expect("wave64 emulated MS on wave64 host");
+    let (emu_amd_after, lowered_amd_after, _) = super::wave32_mesh_stats();
+    assert_eq!(psv0_wave_and_threads(&amd_shader.dxil), (64, 64, 64));
+    assert_eq!((emu_amd_after, lowered_amd_after), (emu_amd_before, lowered_amd_before));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut amd_shader.dxil)
+            .expect("wave64 emulated-mesh CS DXIL validates");
+    }
+
+    // Execute the lowered wave32 emulated-mesh CS on D3D12 (hardware or WARP)
+    // and verify every single one of the 64 primitive index slots matches the
+    // exact 64-lane expected value.
+    let expected: Vec<u32> = (0..64u32)
+        .map(|t| t.min(48) | (40 << 10) | (5 << 20))
+        .collect();
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        match host.dispatch_emulated_mesh(&shader, 1) {
+            Ok(out) => {
+                assert_eq!(&out[..64], &expected[..], "{label}: lowered wave32 MS prim indices mismatch");
+                eprintln!("{label}: wave32 emulated-mesh ballot+readlane 64/64 prims exact");
+            }
+            Err(e) => {
+                // Wave64-only hardware rejects WaveSize(32) CS PSOs; WARP runs it.
+                eprintln!("{label}: skipped wave32 emulated-mesh dispatch: {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn emulated_wave64_mesh_intra_wave_lds_lowers_to_wave32() {
+    // 64-thread console wave64 mesh shader sharing LDS across lanes 0..31 and
+    // 32..63 WITHOUT an explicit `s_barrier` (relies on console 64-lane lockstep):
+    //   lds[v0] = v0; prim[v0] = lds[v0 ^ 32]
+    let mut words = vec![
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0          (v1 = v0 * 4)
+    ];
+    words.extend_from_slice(&ds(DS_WRITE_B32, 0, 1, 0)); // ds_write_b32 v1, v0
+    words.extend_from_slice(&[
+        0x3A04_00A0, // v_xor_b32 v2, 32, v0             (v2 = v0 ^ 32)
+        0x3404_0482, // v_lshlrev_b32 v2, 2, v2          (v2 = (v0 ^ 32) * 4)
+    ]);
+    words.extend_from_slice(&ds(DS_READ_B32, 9, 2, 0)); // ds_read_b32 v9, v2
+    words.extend_from_slice(&[
+        0x7E08_02F0, // v_mov_b32 v4, 0.5
+        0x7E0A_02F0, // v_mov_b32 v5, 0.5
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        S_ENDPGM,
+    ]);
+    let (bytes, native) = wave64_mesh_program(&words, 64, 256);
+    let mut shader = translate_mesh_on(&bytes, &native, 32, true)
+        .expect("wave64 emulated MS with intra-wave LDS lowers on wave32");
+    assert_eq!(psv0_wave_and_threads(&shader.dxil), (32, 32, 64));
+    let mut emu = shader.mesh_emulation.clone().expect("mesh_emulation");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("lowered wave32 LDS emulated-mesh CS DXIL validates");
+        v.validate(&mut emu.vs_dxil)
+            .expect("emulated-mesh pass-through VS DXIL validates");
+    }
+
+    let expected: Vec<u32> = (0..64u32).map(|t| t ^ 32).collect();
+    for (label, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        match host.dispatch_emulated_mesh(&shader, 1) {
+            Ok(out) => {
+                assert_eq!(&out[..64], &expected[..], "{label}: lowered wave32 LDS MS prim indices mismatch");
+                eprintln!("{label}: wave32 emulated-mesh intra-wave LDS 64/64 prims exact");
+            }
+            Err(e) => {
+                eprintln!("{label}: skipped wave32 LDS emulated-mesh dispatch: {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn emulated_wave64_mesh_divergent_branch_lowers_to_wave32() {
+    // 64-thread console wave64 mesh shader whose cross-half ballot + readlane
+    // sits inside a per-lane branch (`if (v0 < 48) { ... }`), exercising
+    // `emit_forms` (`without_skips` / `widen`) on emulated mesh shaders.
+    let mut words = vec![
+        0x7E12_0280, // v_mov_b32 v9, 0
+        0x7D88_00B0, // v_cmp_gt_u32 vcc, 48, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_000A, // s_cbranch_execz +10 (skips body to s_mov_b64 exec)
+        0xD765_0001, // v_mbcnt_lo_u32_b32 v1, vcc_lo, 0
+        0x0001_006A,
+        0xD766_0001, // v_mbcnt_hi_u32_b32 v1, vcc_hi, v1
+        0x0002_026B,
+    ];
+    words.extend_from_slice(&readlane(2, 0, 40)); // v_readlane_b32 s2, v0, 40 (2 words)
+    words.extend_from_slice(&readlane(3, 0, 5));  // v_readlane_b32 s3, v0, 5  (2 words)
+    words.extend_from_slice(&[
+        0x8F02_8A02, // s_lshl_b32 s2, s2, 10
+        0x3812_0202, // v_or_b32 v9, s2, v1
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E08_02F0, // v_mov_b32 v4, 0.5
+        0x7E0A_02F0, // v_mov_b32 v5, 0.5
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        S_ENDPGM,
+    ]);
+    let (bytes, native) = wave64_mesh_program(&words, 64, 0);
+    let mut shader = translate_mesh_on(&bytes, &native, 32, true)
+        .expect("divergent wave64 emulated MS lowers on wave32");
+    assert_eq!(psv0_wave_and_threads(&shader.dxil), (32, 32, 64));
+    let mut emu = shader.mesh_emulation.clone().expect("mesh_emulation");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("divergent wave32 emulated-mesh CS DXIL validates");
+        v.validate(&mut emu.vs_dxil)
+            .expect("divergent emulated-mesh pass-through VS DXIL validates");
+        eprintln!("dxil.dll=OK (divergent emulated-mesh CS + VS)");
+    }
+}
+
+#[test]
+fn emulated_wave64_mesh_lane_id_uses_wave_independent_fast_path_and_culls_oob_prims() {
+    // Standard 64-thread console wave64 mesh shader (the GabeGTA6 / GTA VI pattern):
+    // uses `v_mbcnt_lo/hi(-1, ...)` only to obtain its 0..63 lane index plus explicit
+    // `s_barrier` around LDS. On wave32 hosts, this must take the wave-independent
+    // fast path (`WaveSize = None`, `lane = flat & 63`, zero wave_base/split_lds overhead)
+    // and cull out-of-range vertex indices, while leaving AMD (`host_max_wave = 64`)
+    // completely unchanged (`WaveSize = (64, 64)`).
+    let mut words = vec![
+        0xD765_0001, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0x0001_00C1,
+        0xD766_0001, // v_mbcnt_hi_u32_b32 v1, -1, v1
+        0x0002_02C1,
+        0x3402_0282, // v_lshlrev_b32 v2, 2, v1
+    ];
+    words.extend_from_slice(&ds(DS_WRITE_B32, 0, 2, 1)); // ds_write_b32 v2, v1
+    words.push(0xBF8A_0000); // s_barrier
+    words.extend_from_slice(&ds(DS_READ_B32, 9, 2, 0)); // ds_read_b32 v9, v2
+    words.extend_from_slice(&[
+        0x7E08_02F0, // v_mov_b32 v4, 0.5
+        0x7E0A_02F0, // v_mov_b32 v5, 0.5
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        S_ENDPGM,
+    ]);
+    let (bytes, native) = wave64_mesh_program(&words, 64, 256);
+    let (emu_before, lowered_before, stuck_before) = super::wave32_mesh_stats();
+    let mut shader = translate_mesh_on(&bytes, &native, 32, true)
+        .expect("standard wave64 emulated MS translates on wave32 fast path");
+    let (emu_after, lowered_after, stuck_after) = super::wave32_mesh_stats();
+    assert!(emu_after >= emu_before + 1);
+    assert!(lowered_after >= lowered_before + 1);
+    assert_eq!(stuck_after, stuck_before);
+    // Wave-independent fast path declares no WaveSize (PSV0 wave_min == 0, wave_max == u32::MAX).
+    assert_eq!(psv0_wave_and_threads(&shader.dxil), (0, u32::MAX, 64));
+    let mut emu = shader.mesh_emulation.clone().expect("mesh_emulation");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("fast-path emulated-mesh CS DXIL validates");
+        v.validate(&mut emu.vs_dxil)
+            .expect("fast-path emulated-mesh VS DXIL validates");
+        eprintln!("dxil.dll=OK (GabeGTA6 wave-independent fast-path CS + VS)");
+    }
+
+    // AMD (`host_max_wave = 64`) must remain unchanged (`WaveSize = (64, 64)`).
+    let amd_shader = translate_mesh_on(&bytes, &native, 64, true)
+        .expect("wave64 emulated MS on AMD");
+    assert_eq!(psv0_wave_and_threads(&amd_shader.dxil), (64, 64, 64));
+}

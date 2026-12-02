@@ -690,9 +690,10 @@ pub(crate) fn port_journal() -> bool {
     if PORT_JOURNAL_IN_TEST.get() {
         return true;
     }
-    // Read here: the switch of renderer port #7.
+    // Read here: the switch of renderer port #7 (live-togglable via `@port_journal=0|1`).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_JOURNAL").is_ok_and(|v| v.trim() == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var("VICTORY_PORT_JOURNAL").is_ok_and(|v| v.trim() == "1"));
+    crate::switch::live_or(crate::switch::LiveFlag::PortJournal, env_on)
 }
 
 #[cfg(test)]
@@ -777,7 +778,7 @@ static WAITS: [[std::sync::atomic::AtomicU64; 2]; 4] = [const { [const { std::sy
 fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
     let began = std::time::Instant::now();
-    let got = f();
+    let got = crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitWatch, f);
     WAITS[what][0].fetch_add(1, Relaxed);
     WAITS[what][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     got
@@ -785,7 +786,7 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
 
 #[cfg(not(feature = "diagnostics"))]
 fn waited<T>(_: usize, f: impl FnOnce() -> T) -> T {
-    f()
+    crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitWatch, f)
 }
 
 /// [`WAITS`], taken, for the log: per frame.
@@ -840,6 +841,54 @@ impl Drop for Asking {
     }
 }
 
+/// Multiple disjoint page ranges held in [`ASKING`] until dropped
+/// (`guard_ahead`, ported from Echidna `cdc95cf` / foxhound `dd8c48a`).
+struct AskingMany(Vec<(usize, usize)>);
+
+impl AskingMany {
+    fn hold(mut ranges: Vec<(usize, usize)>) -> AskingMany {
+        ranges.retain(|r| r.0 < r.1);
+        ranges.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (first, last) in ranges {
+            match joined.last_mut() {
+                Some(before) if first <= before.1 => before.1 = before.1.max(last),
+                _ => joined.push((first, last)),
+            }
+        }
+        if joined.is_empty() {
+            return AskingMany(joined);
+        }
+        let free = |held: &[(usize, usize)]| {
+            !held.iter().any(|&(a, b)| joined.get(joined.partition_point(|r| r.1 <= a)).is_some_and(|r| r.0 < b))
+        };
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !free(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while !free(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&joined);
+        AskingMany(joined)
+    }
+}
+
+impl Drop for AskingMany {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|r| self.0.binary_search(r).is_err());
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -855,9 +904,10 @@ fn no_reset() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_ASK_NORESET") {
         return on;
     }
-    // Read here: askings that reset only what they found.
+    // Read here: askings that reset only what they found (live-togglable via `@ask_noreset=0|1`).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_NORESET").is_some_and(|v| v == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_NORESET").is_some_and(|v| v == "1"));
+    crate::switch::live_or(crate::switch::LiveFlag::AskNoReset, env_on)
 }
 
 /// Resets the write watch of the 4 KiB pages at `found` (in order), a run of
@@ -884,9 +934,10 @@ fn spread() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_ASK_SPREAD") {
         return on;
     }
-    // Read here: askings on several threads.
+    // Read here: askings on several threads (live-togglable via `@ask_spread=0|1`).
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"))
+    let env_on = *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"));
+    crate::switch::live_or(crate::switch::LiveFlag::AskSpread, env_on)
 }
 
 /// `each(i)` for every `i` below `n`, on the threads kept for landing if
@@ -1597,6 +1648,60 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
+/// Shared read handle to the write-watch [`Journal`], allowing callers to
+/// amortize the `RwLock::read` acquire/release across a batch of
+/// [`JournalRead::nothing_new`] checks. Must be dropped before calling
+/// [`writes`], [`stamp_register`], or any other function that acquires the
+/// journal for writing.
+pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
+
+/// Acquires a shared read handle to the write-watch journal for batched
+/// [`JournalRead::nothing_new`] checks.
+pub(crate) fn read_journal() -> JournalRead {
+    JournalRead(journal())
+}
+
+impl JournalRead {
+    /// As [`nothing_new`], reusing this shared journal guard.
+    pub(crate) fn nothing_new(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        copied: &[u64],
+        ranged: u64,
+        stamp: Option<(&Stamp, usize)>,
+    ) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        // The bits first, then the journal, as in `writes`.
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        let j = &self.0;
+        if !known && !j.ahead.holds(first, last) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        let same = (ranged != 0 || taken.iter().all(|&at| at != 0))
+            && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
+        // (The journal's lock still held: no note in between.)
+        if same && let Some((stamp, at)) = stamp {
+            stamp.extend(start - at, end - at);
+        }
+        same
+    }
+}
+
+/// Whether no-op refresh checks reuse one write-watch journal read guard per
+/// batch (`VICTORY_REFRESH_BATCH=1` or live `@refresh_batch=1`; default OFF).
+pub(crate) fn refresh_batch() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::RefreshBatch, "VICTORY_REFRESH_BATCH")
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -1606,29 +1711,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 ///
 /// `stamp`: the copy's stamp and the title address its offsets count from,
 /// which takes the range if the answer is yes ([`Stamp`]).
+#[cfg(test)]
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, stamp: Option<(&Stamp, usize)>) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
-    }
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) {
-        return false;
-    }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    let same = (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
-    // (The journal's lock still held: no note in between.)
-    if same && let Some((stamp, at)) = stamp {
-        stamp.extend(start - at, end - at);
-    }
-    drop(j);
-    same
+    read_journal().nothing_new(start, end, base, copied, ranged, stamp)
 }
 
 /// Whether nothing of `[start, end)` can have been written since an asking
@@ -1779,9 +1864,15 @@ pub(crate) fn port_guard() -> bool {
     if PORT_GUARD_IN_TEST.get() {
         return true;
     }
-    // Read here: the switch of renderer port #6.
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"))
+    // Read here: the switch of renderer port #6 (v0.2.8 default ON unless
+    // `VICTORY_FPS_WAVE=0` / `@fps_wave=0`; live-togglable via `@port_guard=0|1`).
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env_ov = *ENV.get_or_init(|| {
+        std::env::var("VICTORY_PORT_GUARD")
+            .ok()
+            .map(|v| v.trim() == "1")
+    });
+    crate::switch::resolve_live(crate::switch::LiveFlag::PortGuard, env_ov)
 }
 
 /// With renderer port #6: whether a submission's look at which refreshes
@@ -1913,6 +2004,14 @@ pub(crate) fn port_guard_line(frames: f64) {
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
     );
+    let [named, done, ns] =
+        [0, 1, 2].map(|i| LATER_DONE[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if named > 0.0 {
+        tracing::info!(
+            "written blocks guarded beside the askings (VICTORY_GUARD_LATER=1) per frame: {named:.1} runs named, {done:.1} blocks made read-only by the thread beside ({:.2} ms VirtualProtect offloaded)",
+            ns / 1e6,
+        );
+    }
 }
 
 /// The blocks known to be view memory (renderer port #6): guarded by us
@@ -2526,6 +2625,12 @@ impl Blocks {
     fn len(&self) -> usize {
         self.0.count()
     }
+
+    /// Whether every block of `[first, last)` is set (a 64-block word at a time
+    /// instead of counting block by block; vacuously true when `first >= last`).
+    fn all(&self, first: usize, last: usize) -> bool {
+        first >= last || self.0.all(first, last)
+    }
 }
 
 /// Of the 64 blocks from `at` on, those in `[from, to)`, a bit each.
@@ -2984,9 +3089,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
     // of the 68 ms a frame of "guards" (run 58).
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
-    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+    let known = !guard_ask()
         && (PROTECTED.any(first, first + 1) || {
             // (Renderer port #6: shared, a look only.)
             let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
@@ -3002,7 +3106,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            let clean = if crate::live_off!(crate::switch::LiveFlag::WatchWords, "VICTORY_WATCH_WORDS") {
+                g.clean.all(first, last)
+            } else {
+                g.clean.range(first..last).count() == last - first
+            };
+            if clean && !BESIDE.any(first, last) {
                 return None;
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
@@ -3103,6 +3212,85 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     Some(written)
 }
 
+fn guard_ask() -> bool {
+    static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+}
+
+/// Whether a submission guards the view memory its lists refresh in one batch
+/// right after its write-watch asking (`VICTORY_GUARD_BATCH=1` or live
+/// `@guard_batch=1`; default OFF). Ported from Echidna `cdc95cf` / foxhound `dd8c48a`.
+pub(crate) fn guard_batch() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::GuardBatch, "VICTORY_GUARD_BATCH")
+}
+
+/// Since the last frame line: [`guard_ahead`] batches, ranges, blocks written, ns.
+static GUARD_AHEAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Guards all view-memory ranges refreshed by a submission in one batch, noting
+/// dirty pages in the journal (and unstamping any `VICTORY_REFRESH_STAMPS`
+/// holders) and publishing the blocks so subsequent refreshes find them clean.
+pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    if !guard_batch() || !light() || guard_ask() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    {
+        let j = journal();
+        pieces.retain(|&(first, last)| !j.ahead.holds(first, last));
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    install();
+    if port_guard() {
+        let g = guards_timed_shared();
+        pieces.retain(|&(first, _)| {
+            VIEWS.any(first, first + 1) || PROTECTED.any(first, first + 1) || g.protected.contains(first) || g.absent.contains(first)
+        });
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let count = pieces.len() as u64;
+    let held = AskingMany::hold(pieces);
+    let mut written = Vec::new();
+    for &(first, last) in &held.0 {
+        if let Some(pages) = guard(first * PAGE, last * PAGE) {
+            written.extend(pages);
+        }
+    }
+    let found = written.len() as u64;
+    if !written.is_empty() {
+        let pages: Vec<(usize, u16)> = written.iter().map(|&page| (page, WHOLE)).collect();
+        if port_journal() {
+            note_shared(&pages);
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &(page, parts) in &pages {
+                j.note(page, parts, now);
+            }
+        }
+        publish(&written);
+    }
+    drop(held);
+    use std::sync::atomic::Ordering::Relaxed;
+    GUARD_AHEAD[0].fetch_add(1, Relaxed);
+    GUARD_AHEAD[1].fetch_add(count, Relaxed);
+    GUARD_AHEAD[2].fetch_add(found, Relaxed);
+    GUARD_AHEAD[3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+}
+
+pub(crate) fn guard_ahead_counts(frames: f64) -> [f64; 4] {
+    std::array::from_fn(|i| GUARD_AHEAD[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
+}
+
 /// The rest of [`guard`] with renderer port #6: the lock shared, and a
 /// block's claim held while its state changes. What a fault opens meanwhile
 /// is opened before or after the block's state is looked at and changed,
@@ -3128,12 +3316,23 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    // Made read-only here, or by the thread beside ([`guard_later`]): then
+    // the block stays as it is, written, and is told so again at the next
+    // asking that finds it read-only, which notes it clean.
+    let later = guard_later();
+    let protect = |g: &Guards, from: usize, to: usize| {
+        if later {
+            protect_later(from, to);
+        } else {
+            protect_claimed(g, from, to);
+        }
+    };
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
-            protect_claimed(&g, from, to);
+            protect(&g, from, to);
             run = None;
         }
         // Told as written by this, and read by the caller after.
@@ -3142,9 +3341,16 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         }
         if g.protected.contains(block) {
             if let Some((from, to)) = run.take() {
-                protect_claimed(&g, from, to);
+                protect(&g, from, to);
             }
             if g.clean.contains(block) {
+                continue;
+            }
+            // Another view of its page is open (the one the title wrote
+            // through): made read-only by the thread beside too, and the
+            // block noted clean by the asking after that.
+            if later && !covered(&g, block) {
+                protect_later(block, block + 1);
                 continue;
             }
             // (No other claim is held here.)
@@ -3155,16 +3361,132 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            protect_claimed(&g, from, to);
+            protect(&g, from, to);
         }
     }
     if let Some((from, to)) = run {
-        protect_claimed(&g, from, to);
+        protect(&g, from, to);
     }
     drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     written
+}
+
+/// With renderer port #6: whether the blocks an asking finds written are made
+/// read-only by a thread beside it (`VICTORY_GUARD_LATER=1`, default OFF;
+/// ported from `cool_fox` PR #208), not by the asking itself.
+fn guard_later() -> bool {
+    #[cfg(test)]
+    if LATER_IN_TEST.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_LATER").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_later`], for what this thread asks.
+    pub(crate) static LATER_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The runs of blocks named to the thread beside ([`guard_later`]).
+static LATER: (Mutex<Vec<(usize, usize)>>, std::sync::Condvar) = (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// Since the last line: runs named to the thread beside, blocks made read-only,
+/// and nanoseconds of `VirtualProtect` offloaded from the submitting/asking threads.
+static LATER_DONE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Names blocks `[from, to)`, found written and open by an asking, to the
+/// thread that makes them read-only ([`guard_later`]).
+fn protect_later(from: usize, to: usize) {
+    static THREAD: std::sync::Once = std::sync::Once::new();
+    THREAD.call_once(|| {
+        let made = std::thread::Builder::new().name("victory-guard".into()).spawn(|| {
+            loop {
+                let mut runs = {
+                    let mut named = LATER.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while named.is_empty() {
+                        named = LATER.1.wait(named).unwrap_or_else(|e| e.into_inner());
+                    }
+                    std::mem::take(&mut *named)
+                };
+                // Each block once, runs that touch as one.
+                runs.sort_unstable();
+                let mut joined: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+                for (from, to) in runs {
+                    match joined.last_mut() {
+                        Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                        _ => joined.push((from, to)),
+                    }
+                }
+                for (from, to) in joined {
+                    // Shared, and let go every 4 blocks so writers/askings aren't starved.
+                    let mut at = from;
+                    while at < to {
+                        let next = (at + 4).min(to);
+                        let started = std::time::Instant::now();
+                        let g = guards_shared();
+                        let done = protect_named(&g, at, next);
+                        drop(g);
+                        LATER_DONE[1].fetch_add(done as u64, std::sync::atomic::Ordering::Relaxed);
+                        LATER_DONE[2].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        at = next;
+                    }
+                }
+            }
+        });
+        if let Err(e) = made {
+            tracing::warn!(error = %e, "no thread to guard written blocks beside the askings (VICTORY_GUARD_LATER=1)");
+        }
+    });
+    LATER_DONE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LATER.0.lock().unwrap_or_else(|e| e.into_inner()).push((from, to));
+    LATER.1.notify_one();
+}
+
+/// The thread beside ([`guard_later`]): makes read-only (and not clean) those of
+/// blocks `[from, to)` that are still view memory, open, not left alone or resting,
+/// and unclaimed now.
+fn protect_named(g: &Guards, from: usize, to: usize) -> usize {
+    let rest = rest();
+    let mut claims = Claims::none();
+    let mut start = None;
+    let mut done = 0;
+    for block in from..to {
+        if g.protected.contains(block) {
+            if let Some(s) = start.take() {
+                protect_here_as(g, s, block, false);
+                cover(g, s, block, Some(&mut claims));
+            }
+            if !g.clean.contains(block) && VIEWS.any(block, block + 1) && claims.try_one(block) && g.protected.contains(block) {
+                cover(g, block, block + 1, Some(&mut claims));
+                done += 1;
+            }
+            continue;
+        }
+        let due = VIEWS.any(block, block + 1)
+            && !g.protected.contains(block)
+            && !g.absent.contains(block)
+            && !g.foreign.contains(&block)
+            && !g.left_alone(block)
+            && !g.rests(block, rest)
+            && claims.try_one(block)
+            && !g.protected.contains(block);
+        if due {
+            start.get_or_insert(block);
+            done += 1;
+        } else if let Some(s) = start.take() {
+            protect_here_as(g, s, block, false);
+            cover(g, s, block, Some(&mut claims));
+        }
+    }
+    if let Some(s) = start {
+        protect_here_as(g, s, to, false);
+        cover(g, s, to, Some(&mut claims));
+    }
+    done
 }
 
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
@@ -3296,6 +3618,15 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
     all
 }
 
+/// Whether [`cover`] of `block` would change no protection: every other view
+/// of its pages is read-only by our hand already.
+fn covered(g: &Guards, block: usize) -> bool {
+    elsewhere(block * BLOCK, BLOCK)
+        .into_iter()
+        .filter(|(page, _)| g.protected.contains(page / BLOCK))
+        .all(|(_, others)| others.into_iter().all(|other| g.protected.contains(other / BLOCK)))
+}
+
 /// Makes `block` read-only: another view of a page a copy is about to take
 /// through its own, so that a write through this one faults too. It is not
 /// noted clean: the copies of title memory at this view have not taken the
@@ -3321,6 +3652,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     // Ahead of the protection.
     PROTECTED.set(block);
     let mut old = 0;
+    let _pp = crate::prep_parts::Scope::flushed(crate::prep_parts::Part::Watch);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: title view memory; only its protection changes.
@@ -3347,9 +3679,17 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
+    protect_here_as(g, from, to, true);
+}
+
+/// [`protect_here`]; `clean`: the blocks are noted clean too (the caller
+/// copies them after this; else they are told as written once more, at the
+/// next asking: [`guard_later`]).
+fn protect_here_as(g: &Guards, from: usize, to: usize, clean: bool) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
+        let _pp = crate::prep_parts::Scope::flushed(crate::prep_parts::Part::Watch);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
@@ -3377,7 +3717,9 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     };
     let note = |g: &Guards, from: usize, to: usize| {
         g.protected.insert_all(from..to);
-        g.clean.insert_all(from..to);
+        if clean {
+            g.clean.insert_all(from..to);
+        }
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -3820,7 +4162,7 @@ fn came_back(at: usize, write: bool) -> bool {
         open_faulted(at).0 != 0 || writable(at)
     };
     let before = changes();
-    if there() || again_after_change(before, there) {
+    if there() || again_after_change(before, there) || (crate::queue::maps_settled() && there()) {
         MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
@@ -3911,6 +4253,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -6454,5 +6797,41 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod blocks_all_tests {
+    use super::Blocks;
+
+    /// `Blocks::all` answers as counting the range block by block did, across words and pieces.
+    #[test]
+    fn all_is_the_count_of_the_range() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let span = Blocks::IN_PIECE * 2 + 300;
+        for round in 0..40 {
+            let set = Blocks::new();
+            let start = Blocks::IN_PIECE - 150;
+            let hole = next() as usize % (span * 2);
+            for block in start..start + span {
+                if block != start + hole && (round % 7 != 0 || next() % 50 != 0) {
+                    set.insert(block);
+                }
+            }
+            for _ in 0..200 {
+                let a = start.saturating_sub(70) + next() as usize % (span + 140);
+                let b = a + next() as usize % 300;
+                let counted = set.range(a..b).count() == b - a;
+                assert_eq!(set.all(a, b), counted, "round {round}, [{a}, {b})");
+            }
+        }
+        assert!(Blocks::new().all(5, 5));
+        assert!(!Blocks::new().all(5, 6));
     }
 }

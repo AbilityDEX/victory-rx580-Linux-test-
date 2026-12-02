@@ -28,6 +28,9 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+mod copy_census;
+pub mod ram_census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -76,6 +79,10 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+#[cfg(windows)]
+mod prep_parts;
+#[cfg(windows)]
+mod thread_cpu;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -86,6 +93,7 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod fetchmem;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -145,6 +153,8 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 #[cfg(windows)]
+pub use cores::title_affinity;
+#[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
@@ -190,3 +200,7 @@ pub fn audio_enabled() -> bool {
         on
     })
 }
+
+/// CPU-count-derived worker thread profile (`VICTORY_CPU_PROFILE=1`; default OFF).
+#[cfg(windows)]
+pub use cores::{CpuProfile, cpu_profile};

@@ -37,6 +37,13 @@
 
 use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
+/// Wyrchik RAM audit item #13: `[adopt_count, bytes_leaked_via_box_leak]`.
+static LEAKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn leaked_stats() -> [u64; 2] {
+    [LEAKED[0].load(Relaxed), LEAKED[1].load(Relaxed)]
+}
+
 /// Whether renderer port #2 is on.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -119,7 +126,11 @@ fn adopt_now(start: u64, count: u32) -> bool {
     // goes; a few MB at most.)
     let slots = leak(count);
     let chunks = leak(count.div_ceil(CHUNK));
-    let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
+    let writers_len = (count * 32).div_ceil(1 << 16);
+    let writers: &'static [AtomicUsize] = Box::leak((0..writers_len).map(|_| AtomicUsize::new(0)).collect());
+    let leaked_bytes = (count + count.div_ceil(CHUNK) + writers_len * size_of::<AtomicUsize>()) as u64;
+    LEAKED[0].fetch_add(1, Relaxed);
+    LEAKED[1].fetch_add(leaked_bytes, Relaxed);
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);

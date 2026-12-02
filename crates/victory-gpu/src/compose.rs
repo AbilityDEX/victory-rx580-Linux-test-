@@ -75,9 +75,27 @@ fn parse_sharpen(val: &str) -> f32 {
         .map_or(0.0, |v| v.clamp(0.0, 3.0))
 }
 
+/// Sharpening set while the title runs: the line `@sharpen=<0..3>` of the
+/// skip file (0: off); NaN bits: none given, `VICTORY_SHARPEN` holds.
+static LIVE_SHARPEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+
+/// Takes the line `@sharpen=<0..3>` of the skip file.
+pub(crate) fn read_live(text: &str) {
+    let v = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@sharpen=")?.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.0..=3.0).contains(v))
+        .unwrap_or(f32::NAN);
+    LIVE_SHARPEN.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Optional 9-tap AMD FidelityFX CAS sharpening (`VICTORY_SHARPEN`, e.g. `0.95`;
-/// `0` / unset disables).
+/// `0` / unset disables; `@sharpen=` in the skip file overrides it live).
 fn sharpen_constant() -> u32 {
+    let live = f32::from_bits(LIVE_SHARPEN.load(std::sync::atomic::Ordering::Relaxed));
+    if live.is_finite() {
+        return live.to_bits();
+    }
     static SHARP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SHARP.get_or_init(|| {
         let sharp = parse_sharpen(&std::env::var("VICTORY_SHARPEN").unwrap_or_default());

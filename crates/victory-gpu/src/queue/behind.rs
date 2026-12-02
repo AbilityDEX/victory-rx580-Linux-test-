@@ -942,6 +942,14 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
 
+/// Queue `this` stands until `wait` is met (page mappings a thread of ours
+/// makes, `super::maps_aside`): nothing if it has nothing in the line and the
+/// wait is met already.
+#[cfg(windows)]
+pub(super) fn value_wait(this: This, wait: crate::list::ValueWait) {
+    LANE.push_behind(this as usize, !wait.met(), Job::Value(wait), || {});
+}
+
 /// A present on queue `this` of `texture`, in the state the lists recorded so
 /// far leave it in.
 pub(super) fn present(

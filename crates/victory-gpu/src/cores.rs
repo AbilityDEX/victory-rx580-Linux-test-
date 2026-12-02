@@ -3,8 +3,9 @@
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
 /// The system's processor sets of group 0: each one's id, its efficiency
-/// class (higher is faster) and its core (which two of them may share).
-fn cpu_sets() -> Vec<(u32, u8, u8)> {
+/// class (higher is faster), its core (which two of them may share), and its
+/// logical processor index.
+fn cpu_sets_full() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,11 +25,81 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex, set.LogicalProcessorIndex));
         }
         at += info.Size as usize;
     }
     sets
+}
+
+fn cpu_sets() -> Vec<(u32, u8, u8)> {
+    cpu_sets_full().into_iter().map(|(id, eff, core, _)| (id, eff, core)).collect()
+}
+
+/// Logical processors of group 0 that the title pinned threads onto.
+static TITLE_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_LIVE_PLACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether `victory-list` threads move to slow cores left by the title
+/// (`VICTORY_PLACE_APART=1` or live `@place_apart=1`, default OFF).
+fn place_apart() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::PlaceApart, "VICTORY_PLACE_APART")
+}
+
+/// Whether `victory-submit` moves to fast cores left by the title
+/// (`VICTORY_PLACE_LANE=1` or live `@place_lane=1`, default OFF).
+fn place_lane() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::PlaceLane, "VICTORY_PLACE_LANE")
+}
+
+fn left_of(sets: &[(u32, u8, u8, u8)], asked: u64, fast: Option<bool>) -> Vec<u32> {
+    if asked == 0 {
+        return Vec::new();
+    }
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    sets.iter()
+        .filter(|c| (c.3 >= 64 || asked >> c.3 & 1 == 0) && fast.is_none_or(|f| (c.1 == best) == f))
+        .map(|c| c.0)
+        .collect()
+}
+
+/// Records the title's `SetThreadGroupAffinity` mask and re-places registered
+/// threads when `VICTORY_PLACE_APART` or `VICTORY_PLACE_LANE` is enabled.
+pub fn title_affinity(mask: usize, group: u16) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if group != 0 {
+        return;
+    }
+    static SEEN: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match seen.iter_mut().find(|s| s.0 == mask as u64) {
+            Some(s) => s.1 += 1,
+            None => {
+                seen.push((mask as u64, 1));
+                tracing::info!(mask = format_args!("{mask:#x}"), "the title pins a thread to these processors, the first time");
+            }
+        }
+    }
+    let full = cpu_sets_full();
+    let all = full.iter().filter(|c| c.3 < 64).fold(0u64, |acc, c| acc | 1 << c.3);
+    if all == 0 || (mask as u64 & all) == all {
+        return;
+    }
+    let was = TITLE_ASKED.fetch_or(mask as u64, Relaxed);
+    if (was | mask as u64) != was && (place_apart() || place_lane()) {
+        place_again();
+    }
+}
+
+/// Called after `skip.txt` is re-read; re-applies thread placement if
+/// `@place_apart` or `@place_lane` changed.
+pub(crate) fn live_updated() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let bits = u8::from(place_apart()) | (u8::from(place_lane()) << 1);
+    if LAST_LIVE_PLACE.swap(bits, Relaxed) != bits {
+        place_again();
+    }
 }
 
 /// The bytes of the last-level cache each processor set of group 0 shares,
@@ -246,10 +317,64 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// Registered threads for `VICTORY_PLACE_APART` / `VICTORY_PLACE_LANE`:
+/// `(handle, stage, name)`.
+static PLACED: std::sync::Mutex<Vec<(usize, u32, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn place_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Threading::SetThreadSelectedCpuSets;
+    let full = cpu_sets_full();
+    let asked = TITLE_ASKED.load(Relaxed);
+    let apart = place_apart();
+    let lane = place_lane();
+    if !apart && !lane {
+        settle();
+        return;
+    }
+    let slow_left = if apart && asked != 0 { left_of(&full, asked, Some(false)) } else { Vec::new() };
+    let fast_left = if lane && asked != 0 { left_of(&full, asked, Some(true)) } else { Vec::new() };
+    let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    for (handle, _from, what) in placed.iter() {
+        let target: Option<&[u32]> = match what.as_str() {
+            "victory-list" if apart && !slow_left.is_empty() => Some(&slow_left),
+            "victory-submit" if lane && !fast_left.is_empty() => Some(&fast_left),
+            _ => None,
+        };
+        if let Some(ids) = target {
+            // SAFETY: open thread handle and system-provided CPU set IDs.
+            unsafe { SetThreadSelectedCpuSets(*handle as _, ids.as_ptr(), ids.len() as u32) };
+        }
+    }
+    tracing::info!(
+        threads = placed.len(),
+        apart,
+        lane,
+        slow_left = slow_left.len(),
+        fast_left = fast_left.len(),
+        title = format_args!("{asked:#x}"),
+        "our threads are placed again (VICTORY_PLACE_*)"
+    );
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
     };
+    // Always register `victory-list` and `victory-submit` so live `@place_apart` /
+    // `@place_lane` can place them even on homogeneous CPUs or stage < 3.
+    let register_for_place = what == "victory-list" || what == "victory-submit";
+    let mut handle = std::ptr::null_mut();
+    if register_for_place {
+        // SAFETY: our own thread; handle kept open for process lifetime.
+        handle = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+        if !handle.is_null() {
+            PLACED.lock().unwrap_or_else(|e| e.into_inner()).push((handle as usize, from, what.to_string()));
+            if place_apart() || place_lane() {
+                place_again();
+            }
+        }
+    }
     if stage() < from {
         return;
     }
@@ -264,15 +389,172 @@ fn ask(what: &str, from: u32) {
     if fast.is_empty() {
         return;
     }
-    // SAFETY: our own thread; the handle stays open.
-    let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+    let thread = if !handle.is_null() {
+        handle
+    } else {
+        // SAFETY: our own thread; the handle stays open.
+        unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) }
+    };
     if thread.is_null() {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "victory-submit"));
     settle();
+    if place_apart() || place_lane() {
+        place_again();
+    }
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+}
+
+/// Whether submit-lane helper threads (`victory-wide`, `land` pools,
+/// `victory-heap-sync`, `victory-aside`) run at `THREAD_PRIORITY_ABOVE_NORMAL`
+/// (`VICTORY_HELPER_PRIORITY=1` or live `@helper_priority=1`; default OFF).
+fn helpers_raised() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::HelperPriority, "VICTORY_HELPER_PRIORITY")
+}
+
+/// Tracks and updates a helper thread's Windows priority when
+/// [`helpers_raised`] flips at runtime (via `@helper_priority=0|1`).
+pub(crate) struct Priority {
+    applied: Option<bool>,
+}
+
+impl Priority {
+    pub(crate) fn new() -> Self {
+        let mut priority = Self { applied: None };
+        priority.keep();
+        priority
+    }
+
+    pub(crate) fn keep(&mut self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let on = helpers_raised();
+        if self.applied == Some(on) {
+            return;
+        }
+        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        // SAFETY: current thread handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        self.applied = Some(on);
+    }
+}
+
+/// CPU-count-derived worker thread profile (`VICTORY_CPU_PROFILE=1`; env-only,
+/// default OFF). Any explicit `VICTORY_*_THREADS` / `VICTORY_DSTORAGE_WORKERS`
+/// env var still overrides its respective field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuProfile {
+    pub cpus: usize,
+    pub thin: usize,
+    pub land: usize,
+    pub map: usize,
+    pub wide: usize,
+    pub under: usize,
+    pub view_records: usize,
+    pub view_make: usize,
+    pub dstorage: usize,
+}
+
+impl CpuProfile {
+    pub const fn for_cpus(cpus: usize) -> Self {
+        match cpus {
+            0..=4 => Self {
+                cpus,
+                thin: 2,
+                land: 1,
+                map: 2,
+                wide: 1,
+                under: 2,
+                view_records: 2,
+                view_make: 2,
+                dstorage: 2,
+            },
+            5..=6 => Self {
+                cpus,
+                thin: 4,
+                land: 2,
+                map: 4,
+                wide: 2,
+                under: 3,
+                view_records: 3,
+                view_make: 2,
+                dstorage: 3,
+            },
+            7..=8 => Self {
+                cpus,
+                thin: 4,
+                land: 2,
+                map: 4,
+                wide: 2,
+                under: 4,
+                view_records: 4,
+                view_make: 3,
+                dstorage: 4,
+            },
+            9..=12 => Self {
+                cpus,
+                thin: 6,
+                land: 3,
+                map: 6,
+                wide: 3,
+                under: 4,
+                view_records: 4,
+                view_make: 3,
+                dstorage: 6,
+            },
+            13..=16 => Self {
+                cpus,
+                thin: 8,
+                land: 3,
+                map: 8,
+                wide: 4,
+                under: 6,
+                view_records: 6,
+                view_make: 4,
+                dstorage: 8,
+            },
+            _ => Self {
+                cpus,
+                thin: 8,
+                land: 4,
+                map: 8,
+                wide: 6,
+                under: 6,
+                view_records: 6,
+                view_make: 4,
+                dstorage: 8,
+            },
+        }
+    }
+}
+
+/// Returns the active [`CpuProfile`] when `VICTORY_CPU_PROFILE=1` is set, or
+/// `None` (stock defaults unchanged) when unset/0.
+pub fn cpu_profile() -> Option<CpuProfile> {
+    static PROFILE: std::sync::OnceLock<Option<CpuProfile>> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| {
+        if !std::env::var_os("VICTORY_CPU_PROFILE").is_some_and(|v| v == "1") {
+            return None;
+        }
+        let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
+        let p = CpuProfile::for_cpus(cpus);
+        tracing::info!(
+            cpus = p.cpus,
+            thin = p.thin,
+            land = p.land,
+            map = p.map,
+            wide = p.wide,
+            under = p.under,
+            view_records = p.view_records,
+            view_make = p.view_make,
+            dstorage = p.dstorage,
+            "CPU-count thread profile active (VICTORY_CPU_PROFILE=1)"
+        );
+        Some(p)
+    })
 }
 
 #[cfg(test)]
@@ -330,5 +612,21 @@ mod tests {
             (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
         assert_eq!(fast_sets(&sets, true), (0..16).collect::<Vec<_>>());
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn cpu_profile_scales_cleanly_across_core_counts() {
+        let p4 = CpuProfile::for_cpus(4);
+        assert_eq!((p4.thin, p4.land, p4.map, p4.wide, p4.under, p4.view_records, p4.view_make, p4.dstorage), (2, 1, 2, 1, 2, 2, 2, 2));
+        let p6 = CpuProfile::for_cpus(6);
+        assert_eq!((p6.thin, p6.land, p6.map, p6.wide, p6.under, p6.view_records, p6.view_make, p6.dstorage), (4, 2, 4, 2, 3, 3, 2, 3));
+        let p8 = CpuProfile::for_cpus(8);
+        assert_eq!((p8.thin, p8.land, p8.map, p8.wide, p8.under, p8.view_records, p8.view_make, p8.dstorage), (4, 2, 4, 2, 4, 4, 3, 4));
+        let p12 = CpuProfile::for_cpus(12);
+        assert_eq!((p12.thin, p12.land, p12.map, p12.wide, p12.under, p12.view_records, p12.view_make, p12.dstorage), (6, 3, 6, 3, 4, 4, 3, 6));
+        let p16 = CpuProfile::for_cpus(16);
+        assert_eq!((p16.thin, p16.land, p16.map, p16.wide, p16.under, p16.view_records, p16.view_make, p16.dstorage), (8, 3, 8, 4, 6, 6, 4, 8));
+        let p24 = CpuProfile::for_cpus(24);
+        assert_eq!((p24.thin, p24.land, p24.map, p24.wide, p24.under, p24.view_records, p24.view_make, p24.dstorage), (8, 4, 8, 6, 6, 6, 4, 8));
     }
 }

@@ -8,7 +8,15 @@
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Wyrchik RAM audit item #12: HUD `Buffers` forgotten via `std::mem::forget`
+/// on format/scale change (`[count, estimated_bytes]`).
+static PANEL_FORGOTTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn forgotten_stats() -> [u64; 2] {
+    [PANEL_FORGOTTEN[0].load(Ordering::Relaxed), PANEL_FORGOTTEN[1].load(Ordering::Relaxed)]
+}
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -1054,7 +1062,13 @@ impl Panel {
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+                let (ow, oh) = size(old.scale);
+                let est = u64::from(ow) * u64::from(oh) * 4 * 3;
+                PANEL_FORGOTTEN[0].fetch_add(1, Ordering::Relaxed);
+                PANEL_FORGOTTEN[1].fetch_add(est, Ordering::Relaxed);
+                std::mem::forget(old);
+            }
             self.buffers = Buffers::new(host, format, scale);
             self.failed = self.buffers.is_none();
             self.changed = true;
