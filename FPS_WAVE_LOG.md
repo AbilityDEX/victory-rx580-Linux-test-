@@ -403,3 +403,13 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
     - Added 3 DXIL-validated unit tests in `wave64_tests.rs` (`wave32_dpp_rowmask_uses_console_lane_for_upper_half`, `wave32_nonuniform_readfirstlane_allocates_exchange`, `wave32_plain_and_force_fold_switches_work`); **58/58** `victory-shader` tests + **3/3** `shader_cache::tests` passed (`10.0.26100.0\x64\dxil.dll`).
     - Validated **ALL 1,093/1,093** `jose5` CS shaders with `victory.exe translate --warm --validate` (`VICTORY_HOST_WAVE=32`, `10.0.26100.0\x64\dxil.dll`): **1,093 translated, 0 failed**, `APPROXIMATE` reduced **21 -> 1**, and verified `VICTORY_W32_FORCE_FOLD` on all 7 TAA/SSR/water CS (`7/7` validated in 0.6s).
     - Release `victory.exe`: `13,710,336` bytes, SHA256 `0E30712261C670A434AAFAA2205AEE8978D19F546E884D7EA085B983C27EB764`.
+
+- **Task 32 — Top-Centre "Shaders still loading" Banner (`VICTORY_LOADING_BANNER`)**:
+  - **What**: Added a high-contrast top-centre overlay banner in `crates/victory-gpu/src/host/panel.rs` reusing the existing `Canvas` + `BlendQuad`/`Buffers` swap-chain overlay path (no new UI library), independent of `VICTORY_PANEL`:
+    - Text: `Shaders still loading (1,234 left)` (yellow) + `- the picture can look broken until this goes away` (white) on a dark semi-transparent box (`628x48` logical px, 1x up to 1440p / 2x at 4K; clears top-left `VICTORY_PANEL` at 1280x720 with `x0 = 326 > 288`).
+    - Counter: single lock-free `Ordering::Relaxed` atomic load via `crate::pipeline::making()` (`pipeline::make::WAITING: AtomicU64`, queued + compiling pipelines).
+    - Hysteresis: shows after `count > 0` for `>= 1 s`; hides after `count == 0` for `>= 10 s`; post-load re-shows only on bursts `count > 50`. Logs one `INFO` line on show and hide with pending count and elapsed seconds.
+    - Switch: `VICTORY_LOADING_BANNER` (default `1` = on, `0` = off).
+  - **Verification**:
+    - `cargo test -j 4 -p victory-gpu --lib -- host::panel::tests`: **5/5 passed** (`characters_differ` incl. `(`, `)`, `,`; `loading_banner_formats_and_paints_cleanly` incl. 1280x720 non-overlap check; `loading_banner_hysteresis_state_machine`).
+    - `cargo build --release -j 4 -p victory`: OK (`13,722,112` bytes, SHA256 `95CE2DDFB1246BC12C1861DBA157230C8155EDF1550C604283A3E59EE0DFD47F`).
