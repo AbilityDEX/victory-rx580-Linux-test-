@@ -167,6 +167,7 @@ class Menu : Form
     int page, row, pid, ticks;
     bool open = true, codeOk, counting;
     const string ProbeGatherOff = "probegather_off_028";
+    const string ProbeGatherOn = "probegather_on_029";
     readonly HashSet<string> done = new();
     bool migrated;
     string lang = "en";
@@ -222,7 +223,7 @@ class Menu : Form
         G(g, "sprays", "Screen probes: ray setup", "Bounce light from what is on screen. Off: picture looks the same", true);
         G(g, "spfilter", "Screen probes: filter", "Bounce light from what is on screen. Off: picture looks the same", true);
         G(g, "spinject", "Screen probes: inject", "Bounce light from what is on screen. Off: picture looks the same", true);
-        G(g, "probegather", "World probes: gather", "Bounce light from the world. On: spots on people. Keep off");
+        G(g, "probegather", "World probes: gather", "Bounce light from the world. On: more natural light indoors and in shade");
         G(g, "probes", "World probes (all)", "All bounce light. Off: shadows go flat, player glows at night");
         G(x9, "refl", "Reflections", "Mirror and glass reflections. Off: no fps gain, may smear");
         G(x9, "dof", "Blur, lens, skin light", "Depth blur, lens effects, skin glow. Off: no fps gain");
@@ -284,7 +285,7 @@ class Menu : Form
         // skinning, world probe gather and depth of field back on (earlier note: probe gather off had fixed the night picture).
         // 12-02 (v0.2.8): world probe gather off again: with it on NPCs and the player get artifacts.
         // 12-03: clouds, fog, ground fog and cloud data stay ON in Balanced (user's choice).
-        A(o, "Balanced preset", "RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "farshadow" or "rt" or "probegather" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
+        A(o, "Balanced preset", "RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
         foreach (var n in new[] { 1, 2, 3 })
         {
             ADyn(o, $"save_{n}", () => F("Save {0}", n), "stores the current set", () => { SaveFile(Slot(n)); Say(F("saved: {0}", n)); });
@@ -594,6 +595,13 @@ class Menu : Form
         if (done.Add(ProbeGatherOff) && all.FirstOrDefault(x => x.IsGroup && x.Key == "probegather") is { } pg)
         {
             pg.Off = true;
+            migrated = true;
+        }
+        // v0.2.9 (12-04): the spots on people were not from this group (they stay with it off), and with it
+        // off the phone screen was black (shader e07a678d3f79d4cd, now out of the group). Back on once.
+        if (done.Add(ProbeGatherOn) && all.FirstOrDefault(x => x.IsGroup && x.Key == "probegather") is { } pgOn)
+        {
+            pgOn.Off = false;
             migrated = true;
         }
     }
