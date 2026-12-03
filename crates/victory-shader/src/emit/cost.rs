@@ -45,7 +45,7 @@ pub(crate) fn on(r: Rewrite) -> bool {
     if let Some(set) = FOR_TEST.get() {
         return set & r as u32 != 0;
     }
-    if super::lower::host_max_wave() != 32 {
+    if super::lower::host_max_wave() != 32 || super::w32_plain() {
         return false;
     }
     static SET: OnceLock<u32> = OnceLock::new();

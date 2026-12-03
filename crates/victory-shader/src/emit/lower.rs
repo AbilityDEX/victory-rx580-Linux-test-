@@ -2505,6 +2505,91 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// Whether the wave32 `dpp()` `row_mask` console-lane fix is enabled
+/// (`VICTORY_W32_DPP_ROWMASK_FIX=0` disables; default ON on wave32).
+pub(super) fn w32_dpp_rowmask_fix_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_DPP_ROWMASK_FIX.get() {
+        return on;
+    }
+    std::env::var_os("VICTORY_W32_DPP_ROWMASK_FIX").is_none_or(|v| v != "0")
+}
+
+/// Whether non-uniform `v_readfirstlane_b32` forces cross-half exchange on wave32 hosts
+/// (`VICTORY_W32_FIRSTLANE_FIX=0` disables; default ON on wave32).
+pub(super) fn w32_firstlane_fix_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_FIRSTLANE_FIX.get() {
+        return on;
+    }
+    std::env::var_os("VICTORY_W32_FIRSTLANE_FIX").is_none_or(|v| v != "0")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_W32_DPP_ROWMASK_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_W32_FIRSTLANE_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `p` contains a non-waterfall `v_readfirstlane_b32` whose VGPR source is not
+/// provably wave-uniform across all 64 console lanes. Without `exchange`, a console wave64
+/// shader split across two 32-lane host waves would otherwise read lane 0 in the lower half
+/// and lane 32 in the upper half.
+fn has_nonuniform_readfirstlane(x: &Parts<'_>, p: &Program) -> bool {
+    let mut candidate = false;
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            if inst.name() != "v_readfirstlane_b32" {
+                continue;
+            }
+            if inst
+                .writes
+                .first()
+                .is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+            {
+                continue;
+            }
+            if let Fields::Valu(v) = &inst.fields
+                && matches!(v.src.first(), Some(Operand::Vector { .. }))
+            {
+                candidate = true;
+                break;
+            }
+        }
+        if candidate {
+            break;
+        }
+    }
+    if !candidate {
+        return false;
+    }
+    let Some(all) = all_lane_blocks(x.st) else {
+        return true;
+    };
+    let uni = lane_uniform(p, x.st, &all, wave_tid(p, x));
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            if inst.name() != "v_readfirstlane_b32" {
+                continue;
+            }
+            if inst
+                .writes
+                .first()
+                .is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+            {
+                continue;
+            }
+            if let Fields::Valu(v) = &inst.fields
+                && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                && !inst.read(Reg::V(reg)).is_some_and(|val| uni.contains(&val))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -2944,7 +3029,11 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0 || w32_firstlane_fix_on() && has_nonuniform_readfirstlane(x, p)) {
+                let firstlane_cross = w32_firstlane_fix_on() && has_nonuniform_readfirstlane(x, p);
+                if firstlane_cross {
+                    console_lanes = true;
+                }
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -2953,7 +3042,8 @@ impl<'a> Lower<'a> {
                         || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
+                    || !x.st.wide.is_empty()
+                    || firstlane_cross;
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
@@ -10560,8 +10650,21 @@ impl<'a> Lower<'a> {
         }
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // On wave32 hosts lowering a console wave64 shader (`halves.is_some()`), host
+            // `lane` is `0..31`, so console lanes `32..63` would test `row_mask` bits `0..1`
+            // instead of `2..3`. Use `console_thread() & 63` when `rows` differs across halves.
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let row_lane = if self.halves.is_some()
+                && w32_dpp_rowmask_fix_on()
+                && (rows & 3) != ((rows >> 2) & 3)
+            {
+                let ct = self.console_thread();
+                let m63 = k(self, 63);
+                self.s.m.bin(c, Bin::And, ct, m63)
+            } else {
+                lane
+            };
+            let ri = self.s.m.bin(c, Bin::LShr, row_lane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);

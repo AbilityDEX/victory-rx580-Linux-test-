@@ -645,6 +645,104 @@ pub fn wave_folded_on() -> bool {
         && std::env::var_os("VICTORY_WAVE_FOLDED").is_some_and(|v| v == "1")
 }
 
+/// Whether stuck console wave64 CS on wave32 hosts try exact forms (64->32 wave fold with
+/// ordered LDS, then single-console-wave `group == 64` widening) before falling back to
+/// approximate half-wave execution (`VICTORY_W32_EXACT_APPROX=0` disables; default ON on
+/// wave32, always OFF on wave64/AMD).
+pub fn w32_exact_approx_enabled() -> bool {
+    if lower::host_max_wave() != 32 {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_EXACT_APPROX.get() {
+        return on;
+    }
+    std::env::var_os("VICTORY_W32_EXACT_APPROX").is_none_or(|v| v != "0")
+}
+
+/// Whether the wave32 `dpp()` `row_mask` console-lane fix is active (for cache keying).
+pub fn w32_dpp_rowmask_fix_on() -> bool {
+    lower::w32_dpp_rowmask_fix_on()
+}
+
+/// Whether the wave32 non-uniform `v_readfirstlane_b32` exchange fix is active (for cache keying).
+pub fn w32_firstlane_fix_on() -> bool {
+    lower::w32_firstlane_fix_on()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_W32_EXACT_APPROX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_W32_PLAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_W32_FORCE_FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Parses a comma/plus-separated list of container hash prefixes (or `"1"`/`"all"` for every
+/// shader). Empty / unset / `"0"` returns `None`.
+fn parse_hash_opt(v: Option<&str>) -> Option<Vec<String>> {
+    let s = v?.trim();
+    if s.is_empty() || s == "0" {
+        return None;
+    }
+    if s == "1" || s.eq_ignore_ascii_case("all") {
+        return Some(Vec::new());
+    }
+    let list: Vec<String> = s
+        .split([',', '+'])
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// Whether the shader on this thread (`with_shader`) matches a parsed hash-prefix list.
+fn matches_hash_opt(opt: &Option<Vec<String>>) -> bool {
+    let Some(list) = opt else {
+        return false;
+    };
+    list.is_empty()
+        || SHADER.with_borrow(|hash| {
+            !hash.is_empty() && list.iter().any(|prefix| hash.starts_with(prefix.as_str()))
+        })
+}
+
+/// Per-shader-hash wave32 bypass (`VICTORY_W32_PLAIN=<hash,hash>` or `all`): disables
+/// `VICTORY_MINMAX_NONZERO`, `VICTORY_MED3_CLAMP`, and all wave32 retry/rewrite forms
+/// (`without_skips`, `EXACT64`, `PAIR_MEET`, `single_wave`, `W32_EXACT_APPROX`, `local_waves`,
+/// `lds_lockstep`, `WIDE_LAST`) so the matched shader translates only through plain Pass 1
+/// lowering. Always `false` on wave64 hosts (AMD).
+pub(super) fn w32_plain() -> bool {
+    if lower::host_max_wave() != 32 {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_PLAIN.get() {
+        return on;
+    }
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    matches_hash_opt(LIST.get_or_init(|| {
+        parse_hash_opt(std::env::var("VICTORY_W32_PLAIN").ok().as_deref())
+    }))
+}
+
+/// Per-shader-hash exact wave64->wave32 fold override (`VICTORY_W32_FORCE_FOLD=<hash,hash>`):
+/// forces exact 64->32 wave folding with ordered LDS (`with_exact_lds`) on the matched
+/// wave64 compute shader BEFORE Pass 1, bypassing `split_lds`, `lds_meet`, `exchange`,
+/// `without_skips`, `widen`, and approximate local-wave forms. Always `false` on AMD.
+fn w32_force_fold() -> bool {
+    if lower::host_max_wave() != 32 {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_FORCE_FOLD.get() {
+        return on;
+    }
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    matches_hash_opt(LIST.get_or_init(|| {
+        parse_hash_opt(std::env::var("VICTORY_W32_FORCE_FOLD").ok().as_deref())
+    }))
+}
+
 /// Whether `VICTORY_WAVE_WIDE=last` is active: default ON on wave32 hosts when unset or
 /// `"last"`, and always OFF on wave64 hosts (AMD).
 fn wave_wide_last_enabled() -> bool {
@@ -1023,12 +1121,30 @@ fn emit(
         }
     };
     let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+    let plain_w32 = w32_plain();
     let skipped = wide_fallback_skipped() && !wide_on;
+    // `VICTORY_W32_FORCE_FOLD=<hash,hash>`: force exact 64->32 wave folding with ordered LDS
+    // BEFORE Pass 1, bypassing `split_lds`, `lds_meet`, `exchange`, `without_skips`, `widen`,
+    // and approximate local-wave forms for targeted A/B verification.
+    if track_w32_cs && !plain_w32 && w32_force_fold() {
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let res_fold = lower::with_exact_lds(|| folded(c, native, why));
+        if why {
+            match &res_fold {
+                Ok(_) => wave_why!("WAVE64-RETRY forced fold (VICTORY_W32_FORCE_FOLD): wave Some(32)"),
+                Err(e) => wave_why!("WAVE64-RETRY forced fold (VICTORY_W32_FORCE_FOLD): {e}"),
+            }
+        }
+        if let Ok(shader) = res_fold {
+            record_lowered(true, "exact64");
+            return Ok(shader);
+        }
+    }
     let r = emit_split(c, native, p, st, io, res);
     let allow_ms_full = !is_emu_ms || lower::mesh_full_on();
     let needs_last_resort = matches!(&r, Err(ShaderError::Unsupported { .. }))
         || (track_w32 && matches!(&r, Ok((_, Some(64)))));
-    if needs_last_resort && track_w32 && allow_ms_full && !skipped && lds_lockstep_enabled() {
+    if !plain_w32 && needs_last_resort && track_w32 && allow_ms_full && !skipped && lds_lockstep_enabled() {
         let lockstep = if is_emu_ms {
             lower::with_mesh_wave32(|| lds_lockstep(c, native, p))
         } else {
@@ -1043,7 +1159,8 @@ fn emit(
     // program every earlier form and threading retry left refused or at 64 lanes, tried
     // once more with wave-wide branches so programs already handled by barrier-free forms
     // are never touched.
-    if needs_last_resort
+    if !plain_w32
+        && needs_last_resort
         && !skipped
         && (native.stage == HwStage::Cs || (is_emu_ms && allow_ms_full))
         && wave_wide_last_enabled()
@@ -1069,7 +1186,7 @@ fn emit(
     }
     // Final exact wave32 rescue (`VICTORY_EXACT64`): fold 64 console lanes onto 32 host lanes
     // with ordered LDS (`with_exact_lds`) if every other form left the shader refused/wave64.
-    if needs_last_resort && track_w32_cs && exact64() {
+    if !plain_w32 && needs_last_resort && track_w32_cs && exact64() {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let res_fold = lower::with_exact_lds(|| folded(c, native, why));
         if why {
@@ -1186,7 +1303,7 @@ fn emit_forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
-    if stuck && track_w32 {
+    if stuck && track_w32 && !w32_plain() {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let digest_hex: String = c.digest.iter().map(|b| format!("{b:02x}")).collect();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
@@ -1384,19 +1501,44 @@ fn emit_forms(
                         }
                     }
                 }
-                // `VICTORY_WAVE_FOLDED=1` (opt-in A/B bisect): try exact 64->32 wave folding
-                // with ordered LDS before approximate local-wave forms for stuck wave64 CS.
-                if wave_folded_on() && track_w32_cs {
+                // Exact wave32 rescue before approximate local-wave fallback
+                // (`VICTORY_W32_EXACT_APPROX=0` disables; `VICTORY_WAVE_FOLDED=1` forces fold):
+                // 1) exact 64->32 wave folding with ordered LDS (`with_exact_lds`),
+                // 2) single-console-wave (`group == 64`) wave-wide branches (`widen`).
+                // Skipped (`WIDE_SKIP_DEFAULT`) shaders already exited above via `EXACT64`.
+                if (wave_folded_on() || w32_exact_approx_enabled()) && track_w32_cs {
                     let r = lower::with_exact_lds(|| folded(c, native, why));
                     if why {
                         match &r {
-                            Ok(_) => wave_why!("WAVE64-RETRY folded (VICTORY_WAVE_FOLDED=1): wave Some(32) digest {digest_hex}"),
-                            Err(e) => wave_why!("WAVE64-RETRY folded (VICTORY_WAVE_FOLDED=1): {e}"),
+                            Ok(_) => wave_why!("WAVE64-RETRY folded (exact-before-approx): wave Some(32) digest {digest_hex}"),
+                            Err(e) => wave_why!("WAVE64-RETRY folded (exact-before-approx): {e}"),
                         }
                     }
                     if let Ok(shader) = r {
                         note_cs_form(track_w32_cs, "exact64");
                         return Ok((shader, Some(32)));
+                    }
+                }
+                if w32_exact_approx_enabled()
+                    && track_w32_cs
+                    && !wide_on
+                    && !multi
+                    && wave32_compute_like(native)
+                        .is_some_and(|(t, _, _)| t.iter().product::<u32>() == 64)
+                {
+                    let bases = [
+                        deep.as_ref().map(|f| &f.0),
+                        forms[1].1.as_ref().map(|f| &f.0),
+                        forms[0].1.as_ref().map(|f| &f.0),
+                        Some(p),
+                    ];
+                    if let Some(base) = bases.into_iter().flatten().next() {
+                        let again = widen(c, native, base, why);
+                        report("wave-wide branches (exact-before-approx)", &again);
+                        if done(&again) {
+                            note_cs_form(track_w32_cs, "wide_last");
+                            return again;
+                        }
                     }
                 }
                 if strict {

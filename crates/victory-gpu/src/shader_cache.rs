@@ -159,7 +159,7 @@ fn build() -> [u8; 32] {
     // cache keys or versions. `WAVE32_MS_V2` is mixed only when `emulate_mesh`
     // (`host_cfg[5] != 0`) is active, so native-mesh NVIDIA caches stay hot too.
     if host_cfg[0] == 32 {
-        hash.update(b"WAVE32_CS_V4");
+        hash.update(b"WAVE32_CS_V5");
         if host_cfg[5] != 0 {
             hash.update(b"WAVE32_MS_V2");
             // Non-default Task 31 A/B switches only: defaults leave the key
@@ -187,6 +187,25 @@ fn build() -> [u8; 32] {
         }
         if !victory_shader::emit::local_any_enabled() {
             hash.update(b"VICTORY_WAVE_LOCAL_ANY=0");
+        }
+        if !victory_shader::emit::w32_exact_approx_enabled() {
+            hash.update(b"VICTORY_W32_EXACT_APPROX=0");
+        }
+        if !victory_shader::emit::w32_dpp_rowmask_fix_on() {
+            hash.update(b"VICTORY_W32_DPP_ROWMASK_FIX=0");
+        }
+        if !victory_shader::emit::w32_firstlane_fix_on() {
+            hash.update(b"VICTORY_W32_FIRSTLANE_FIX=0");
+        }
+        for name in ["VICTORY_W32_PLAIN", "VICTORY_W32_FORCE_FOLD"] {
+            if let Some(value) = std::env::var_os(name)
+                && !value.is_empty()
+            {
+                hash.update(name.as_bytes());
+                hash.update(b"=");
+                hash.update(value.as_encoded_bytes());
+                hash.update(&[0]);
+            }
         }
         for name in [
             "VICTORY_PAIR_MEET",

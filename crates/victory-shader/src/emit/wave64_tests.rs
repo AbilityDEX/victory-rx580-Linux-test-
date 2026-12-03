@@ -2081,3 +2081,173 @@ fn wave32_cs_bisect_switches_and_form_stats_work() {
         "plain form counter must increment: before={before:?} after={after:?}"
     );
 }
+
+#[test]
+fn wave32_dpp_rowmask_uses_console_lane_for_upper_half() {
+    // Wave64 CS with VOP1 DPP16 (`v_mov_b32 v1, v0 row_shr:1`) whose `row_mask` differs
+    // across the two 32-lane halves (`0xc` = rows 2..3 only) vs symmetric (`0xf`).
+    let make = |row_mask: u32| {
+        let dpp_word = (row_mask << 28) | (0xF << 24) | (1 << 19) | (0x111 << 8);
+        native(&[
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x7E02_02FA, // v_mov_b32 v1, dpp16
+            dpp_word,
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
+        ])
+    };
+    let asym = make(0xC);
+    let sym = make(0xF);
+    let emit_on = |n: &NativeProgram, host_wave: u32, fix: bool| {
+        let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        let prev = lower::TEST_W32_DPP_ROWMASK_FIX.replace(Some(fix));
+        let p = ir::build(&n.code, true, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, n).expect("io::raise");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("resource");
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::Container::parse(&bytes).expect("container");
+        let out = super::emit(&c, n, &p, &st, &io, &res).expect("emit");
+        lower::TEST_W32_DPP_ROWMASK_FIX.set(prev);
+        lower::TEST_HOST_WAVE.set(was);
+        out
+    };
+    let mut asym32 = emit_on(&asym, 32, true);
+    let asym32_off = emit_on(&asym, 32, false);
+    let mut sym32 = emit_on(&sym, 32, true);
+    let sym32_off = emit_on(&sym, 32, false);
+    let mut asym64 = emit_on(&asym, 64, true);
+    let asym64_off = emit_on(&asym, 64, false);
+
+    assert_ne!(
+        asym32.dxil, asym32_off.dxil,
+        "row_mask:0xc on wave32 must emit console_thread & 63 via wave_base"
+    );
+    assert_eq!(
+        sym32.dxil, sym32_off.dxil,
+        "symmetric row_mask:0xf on wave32 must stay byte-identical"
+    );
+    assert_eq!(
+        asym64.dxil, asym64_off.dxil,
+        "AMD wave64 must stay 100% byte-identical"
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut asym32.dxil).expect("dpp row_mask:0xc wave32 validates");
+        v.validate(&mut sym32.dxil).expect("dpp row_mask:0xf wave32 validates");
+        v.validate(&mut asym64.dxil).expect("dpp row_mask:0xc wave64 validates");
+    }
+}
+
+#[test]
+fn wave32_nonuniform_readfirstlane_allocates_exchange() {
+    // Non-uniform `v_readfirstlane_b32 s2, v0` (reads per-lane thread ID) with no other
+    // cross-lane op: on wave32 it MUST allocate exchange LDS and emit barriers so both
+    // 32-lane halves receive lane 0's value (not lane 0 vs lane 32).
+    let nonuni = native(&[
+        0x7E04_0500, // v_readfirstlane_b32 s2, v0
+        0x7E02_0202, // v_mov_b32 v1, s2
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
+    ]);
+    // Uniform `v_readfirstlane_b32 s2, v1` (from constant `v1 = 7`): must NOT allocate
+    // exchange barriers on wave32.
+    let uni = native(&[
+        0x7E02_0287, // v_mov_b32 v1, 7
+        0x7E04_0501, // v_readfirstlane_b32 s2, v1
+        0x7E02_0202, // v_mov_b32 v1, s2
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
+    ]);
+    let emit_on = |n: &NativeProgram, host_wave: u32, fix: bool| {
+        let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        let prev = lower::TEST_W32_FIRSTLANE_FIX.replace(Some(fix));
+        let p = ir::build(&n.code, true, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, n).expect("io::raise");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("resource");
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::Container::parse(&bytes).expect("container");
+        let out = super::emit(&c, n, &p, &st, &io, &res).expect("emit");
+        lower::TEST_W32_FIRSTLANE_FIX.set(prev);
+        lower::TEST_HOST_WAVE.set(was);
+        out
+    };
+    let mut nonuni32 = emit_on(&nonuni, 32, true);
+    let nonuni32_off = emit_on(&nonuni, 32, false);
+    let mut uni32 = emit_on(&uni, 32, true);
+    let uni32_off = emit_on(&uni, 32, false);
+    let mut nonuni64 = emit_on(&nonuni, 64, true);
+    let nonuni64_off = emit_on(&nonuni, 64, false);
+
+    assert_ne!(
+        nonuni32.dxil, nonuni32_off.dxil,
+        "non-uniform v_readfirstlane on wave32 must allocate cross-half exchange"
+    );
+    assert_eq!(
+        uni32.dxil, uni32_off.dxil,
+        "uniform v_readfirstlane on wave32 must stay byte-identical"
+    );
+    assert_eq!(
+        nonuni64.dxil, nonuni64_off.dxil,
+        "AMD wave64 must stay 100% byte-identical"
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut nonuni32.dxil).expect("non-uniform v_readfirstlane wave32 validates");
+        v.validate(&mut uni32.dxil).expect("uniform v_readfirstlane wave32 validates");
+        v.validate(&mut nonuni64.dxil).expect("non-uniform v_readfirstlane wave64 validates");
+    }
+}
+
+#[test]
+fn wave32_plain_and_force_fold_switches_work() {
+    use super::cost::{self, Rewrite};
+
+    assert_eq!(super::parse_hash_opt(None), None);
+    assert_eq!(super::parse_hash_opt(Some("")), None);
+    assert_eq!(super::parse_hash_opt(Some("0")), None);
+    assert_eq!(super::parse_hash_opt(Some("1")), Some(Vec::new()));
+    assert_eq!(super::parse_hash_opt(Some("ALL")), Some(Vec::new()));
+    assert_eq!(
+        super::parse_hash_opt(Some("A929109552CE1E84, 488b12f581b37bfc+fecab3f5")),
+        Some(vec![
+            "a929109552ce1e84".into(),
+            "488b12f581b37bfc".into(),
+            "fecab3f5".into()
+        ])
+    );
+
+    // `VICTORY_W32_PLAIN` disables exact float rewrites on wave32 and never affects AMD.
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    assert!(cost::on(Rewrite::MinMaxNonzero));
+    assert!(cost::on(Rewrite::Med3Clamp));
+    let prev_plain = super::TEST_W32_PLAIN.replace(Some(true));
+    assert!(!cost::on(Rewrite::MinMaxNonzero));
+    assert!(!cost::on(Rewrite::Med3Clamp));
+    super::TEST_W32_PLAIN.set(prev_plain);
+
+    // `VICTORY_W32_FORCE_FOLD` forces a wave64 CS to fold to 32 host threads (`exact64`).
+    let n = native(&[
+        0x7E02_0287, // v_mov_b32 v1, 7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
+    ]);
+    let p = ir::build(&n.code, true, n.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &n).expect("io::raise");
+    let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("resource");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::Container::parse(&bytes).expect("container");
+    let prev_fold = super::TEST_W32_FORCE_FOLD.replace(Some(true));
+    super::take_last_cs_form();
+    let mut folded_shader = super::emit(&c, &n, &p, &st, &io, &res).expect("force-fold emit");
+    let form = super::take_last_cs_form();
+    super::TEST_W32_FORCE_FOLD.set(prev_fold);
+    lower::TEST_HOST_WAVE.set(was);
+
+    assert_eq!(form, Some("exact64"));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut folded_shader.dxil).expect("force-fold wave32 CS validates");
+    }
+}
