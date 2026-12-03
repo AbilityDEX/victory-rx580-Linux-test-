@@ -252,18 +252,57 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Surgical recompilation (VICTORY_RECOMP=2 default; =0 disables):
+    // replaces 29 hot title functions (descriptor tables, constant ring,
+    // Heap 0/2 alloc/free, locks/MPMC, render binders, lookups, LCM alloc, LOD)
+    // in compiled Rust (`ReVIctory ee24708`).
+    #[cfg(windows)]
+    let recomp_applied = if execute {
+        let size = image.info().size_of_image as usize;
+        let marks = if victory_hle::port_descriptors::on() {
+            victory_hle::port_descriptors::marks_address()
+        } else {
+            0
+        };
+        let mem_cbs = victory_loader::recomp::mem::Callbacks {
+            on_alloc: victory_hle::recomp_mem::on_alloc as *const () as usize,
+            on_free: victory_hle::recomp_mem::on_free as *const () as usize,
+        };
+        // SAFETY: the image stays mapped, nothing of it has run yet, and
+        // `marks` / `mem_cbs` point to `'static` items.
+        let applied = unsafe {
+            victory_loader::recomp::apply_asked(image.base(), size, marks, 1, mem_cbs)
+        };
+        victory_hle::recomp_mem::set_mode(applied.readback_mode);
+        if applied.tables_active || applied.ring_replaced > 0 || applied.mem_active {
+            victory_hle::recomp_mem::register_periodic_log(victory_loader::recomp::log_periodic);
+        }
+        applied
+    } else {
+        victory_loader::recomp::Applied::default()
+    };
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
-    // descriptor records tell the layer their slots.
+    // descriptor records tell the layer their slots. When surgical recomp
+    // replaced the table fillers whole, skip the six per-record trampolines
+    // and mark port #2 active directly.
     #[cfg(windows)]
     if execute && victory_hle::port_descriptors::on() {
-        use victory_loader::descriptor_sites::{Hooked, SITES, apply};
         let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped, nothing of it has run yet, and the
-        // marks are a static.
-        let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
-        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
-        println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
-        victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        if recomp_applied.tables_active {
+            victory_hle::port_descriptors::hooked(
+                image.base(),
+                size,
+                victory_loader::descriptor_sites::SITES.len(),
+            );
+        } else {
+            use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+            // SAFETY: the image stays mapped, nothing of it has run yet, and the
+            // marks are a static.
+            let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+            let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+            println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+            victory_hle::port_descriptors::hooked(image.base(), size, patched);
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
@@ -331,6 +370,8 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     victory_hle::known_pipelines::flush();
+    #[cfg(windows)]
+    victory_loader::recomp::log_summary();
     println!("title exited with {code}");
     Ok(())
 }

@@ -1461,6 +1461,9 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len != 0 {
+        crate::recomp_mem::invalidate_synced(at as u64, len as u64);
+    }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -3960,6 +3963,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -4252,6 +4256,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
@@ -4263,6 +4268,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::recomp_mem::invalidate_synced(at as u64, len as u64);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -4288,6 +4294,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if len != 0 {
+        crate::recomp_mem::invalidate_synced(at as u64, len as u64);
+    }
     let wc_end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
     crate::wc::title_memory_freed(at, wc_end);
     if len != 0 {

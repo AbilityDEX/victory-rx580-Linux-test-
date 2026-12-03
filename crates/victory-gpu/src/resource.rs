@@ -2164,16 +2164,21 @@ pub(crate) fn dedicated_room(memory: Option<[u64; 4]>) -> bool {
         && let Some([budget, used, ..]) = memory
         && budget > 0
     {
-        if l0_overflow_enabled() {
+        let card_kept = crate::shadow::card_room_kept();
+        let targets_kept = targets_room_kept();
+        // Only enforce the pre-load pool ceiling while render targets or card buffers
+        // are still waiting to be allocated. Once the world has allocated them, `used`
+        // reflects the real adapter footprint (e.g. native-mesh 4 GB cards use far less
+        // non-texture VRAM than the 2,780 MB RX 580 estimate and would otherwise leave
+        // ~1 GB of dedicated VRAM idle while locking out new textures).
+        if l0_overflow_enabled() && (card_kept > 0 || targets_kept > 0) {
             let pool_blocks = crate::pool::memory()[0] << 20;
             if pool_blocks >= dedicated_pool_cap_bytes(budget, margin) {
                 return false;
             }
         }
         let line = vram_line_bytes(budget, margin);
-        let accounted = used
-            .saturating_add(crate::shadow::card_room_kept())
-            .saturating_add(targets_room_kept());
+        let accounted = used.saturating_add(card_kept).saturating_add(targets_kept);
         return accounted < line;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -2278,10 +2283,12 @@ fn l0_sweep_policy(
 
 /// Whether shared system GPU memory (`L0`) has safe headroom for overflow
 /// static textures (capped at `VICTORY_L0_MAX_MB` when set, and at 82% of
-/// DXGI shared budget; paused when host RAM/commit is under residency pressure).
+/// DXGI shared budget; paused only when DXGI shared memory itself is pressured
+/// or OS commit is critically low — not merely because a 16 GB PC has 1–2 GB
+/// free physical RAM while page-file commit has 15+ GB free).
 #[cfg(windows)]
 fn shared_room(memory: Option<[u64; 4]>) -> bool {
-    if crate::residency::pressured() {
+    if crate::residency::shared_pressured() || crate::residency::critical_commit() {
         return false;
     }
     let cap = l0_max_bytes();
@@ -2692,7 +2699,8 @@ pub(crate) fn let_go_idle() {
     let safe_show = safe_texture_show();
     let now = crate::host::moment();
     let (l0_idle_ms, l0_most) = if safe_show {
-        l0_sweep_policy(memory, l0_max_bytes(), crate::residency::pressured(), idle_ms)
+        let l0_pressure = crate::residency::shared_pressured() || crate::residency::critical_commit();
+        l0_sweep_policy(memory, l0_max_bytes(), l0_pressure, idle_ms)
     } else {
         (idle_ms, most)
     };

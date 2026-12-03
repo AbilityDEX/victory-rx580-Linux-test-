@@ -860,7 +860,7 @@ fn small_placement() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -1045,14 +1045,16 @@ pub(crate) unsafe fn texture(
         return None;
     }
     // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
+    // (strictly `< 64 KiB` and `<= 128x128`, excluding the 256x256 BC 7-mip
+    // 64 KiB textures that faulted at non-64 KiB offsets on AMD RDNA) and
+    // [`small_placement`] is on; 64 KiB each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
+    let try_small = small_placement() && d.Width <= 128 && d.Height <= 128 && d.DepthOrArraySize == 1;
+    d.Alignment = if try_small { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment || (try_small && info.SizeInBytes >= (64 << 10)) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }

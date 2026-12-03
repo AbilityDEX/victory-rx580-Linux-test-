@@ -757,12 +757,29 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
     p
 }
 
+thread_local! {
+    /// Per-thread BC7 history ring reused across decode calls so DirectStorage
+    /// texture decodes never pay per-call heap allocation or zero-init.
+    static BC7_HISTORY: std::cell::RefCell<Vec<(Bc7Ep, Bc7Ix)>> =
+        std::cell::RefCell::new(vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY]);
+}
+
 fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    BC7_HISTORY.with_borrow_mut(|history| {
+        bc7_with(records, out, t, history)
+    })
+}
+
+fn bc7_with<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+    history: &mut [(Bc7Ep, Bc7Ix)],
+) -> Result<(), Error> {
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -1057,12 +1074,28 @@ fn bc6_index_bits(mode: u8) -> u8 {
     }
 }
 
+thread_local! {
+    /// Per-thread BC6H history ring reused across decode calls.
+    static BC6_HISTORY: std::cell::RefCell<Vec<(Bc6Ep, Bc6Ix)>> =
+        std::cell::RefCell::new(vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY]);
+}
+
 fn bc6<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    BC6_HISTORY.with_borrow_mut(|history| {
+        bc6_with(records, out, dictionary, history)
+    })
+}
+
+fn bc6_with<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[(Bc6Ep, Bc6Ix)],
+    history: &mut [(Bc6Ep, Bc6Ix)],
+) -> Result<(), Error> {
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {

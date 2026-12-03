@@ -184,12 +184,29 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
+/// True on 16 GB (<= 20 GiB physical) hosts where free physical RAM normally sits
+/// around 1–2.5 GiB while GTA 6 runs, even with plenty of page-file commit headroom.
+fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB))
+}
+
+fn next_pressure_for(was: bool, physical: u64, commit: u64, small_ram: bool) -> bool {
+    let (phys_enter, phys_exit) = if small_ram {
+        (1024 * MIB, 1792 * MIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        (3 * GIB, 5 * GIB)
+    };
+    if was {
+        physical < phys_exit || commit < 6 * GIB
+    } else {
+        physical <= phys_enter || commit <= 4 * GIB
     }
+}
+
+#[cfg(test)]
+fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_for(was, physical, commit, false)
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -202,7 +219,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_for(was, physical, commit, small_host_ram());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -230,6 +247,13 @@ pub(crate) fn headroom() -> Option<u64> {
 
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
+}
+
+/// Whether DXGI shared GPU memory itself is at or above its 85%/75% pressure band
+/// (independent of physical-RAM headroom, which stays low on 16 GB PCs even when
+/// page-file commit and shared GPU budget have gigabytes free).
+pub(crate) fn shared_pressured() -> bool {
+    SHARED_PRESSURED.load(Ordering::Relaxed)
 }
 
 /// Whether the shared memory's use asks for pressure, and for the critical
@@ -343,6 +367,11 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        // 16 GB hosts: 1.5-2.2 GiB free RAM with healthy commit does not pin pressure.
+        assert!(!next_pressure_for(false, 2048 * MIB, 17 * GIB, true));
+        assert!(next_pressure_for(false, 900 * MIB, 17 * GIB, true));
+        assert!(next_pressure_for(true, 1500 * MIB, 17 * GIB, true));
+        assert!(!next_pressure_for(true, 1800 * MIB, 17 * GIB, true));
     }
 
     #[test]

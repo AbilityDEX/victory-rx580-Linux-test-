@@ -19,19 +19,25 @@
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too, and [`FORMAT`] bumped.
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
 const FORMAT: u32 = 3;
+/// Packed append-only shader store filename inside the shader cache directory.
+const PACK_FILE: &str = "shaders-pack.bin";
 
-use victory_pipeline::{Cache, Converter};
+use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, MeshEmulation, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static PACK: OnceLock<ShaderPack> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Hits on entries an earlier build of the translator made (served as they
@@ -57,13 +63,245 @@ fn refresh_in_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FRESH").is_some_and(|v| v == "1"))
 }
 
+/// Whether the packed append-only shader store (`shaders-pack.bin`) is active.
+/// On by default (`ReVIctory 5ccd6e46`); set `VICTORY_SHADER_PACK=0` to use loose files only.
+fn pack_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_PACK").is_none_or(|v| v != "0"))
+}
+
+/// Read-only memory-mapped snapshot of `shaders-pack.bin` at startup.
+#[cfg(windows)]
+struct MappedRead {
+    at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+    _file: File,
+}
+
+#[cfg(windows)]
+// SAFETY: read-only memory view backed by an open file handle.
+unsafe impl Send for MappedRead {}
+#[cfg(windows)]
+// SAFETY: read-only memory view backed by an open file handle.
+unsafe impl Sync for MappedRead {}
+
+#[cfg(windows)]
+impl MappedRead {
+    fn open(path: &Path) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+        };
+        let file = File::open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: `file` is open and kept alive in `_file` until after unmap.
+        let at = unsafe {
+            let mapping = CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if mapping.is_null() {
+                return None;
+            }
+            let at = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+            CloseHandle(mapping);
+            at
+        };
+        (!at.Value.is_null()).then_some(Self { at, len, _file: file })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `at` maps `len` readable bytes until dropped.
+        unsafe { std::slice::from_raw_parts(self.at.Value.cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MappedRead {
+    fn drop(&mut self) {
+        // SAFETY: `at` was returned by `MapViewOfFile`.
+        unsafe { windows_sys::Win32::System::Memory::UnmapViewOfFile(self.at) };
+    }
+}
+
+/// Single append-only packed file storing encoded `VSH3` shaders:
+/// `[key: 32 bytes][len: u32 LE][payload: len bytes]`.
+///
+/// Eliminates tens of thousands of individual NTFS file opens/renames (and
+/// per-file Windows Defender scans) during shader precompile and game startup
+/// while staying 100% backwards-compatible with loose files.
+struct ShaderPack {
+    #[cfg(windows)]
+    mapped: Option<MappedRead>,
+    reader: File,
+    writer: Mutex<(File, u64)>,
+    index: RwLock<HashMap<[u8; 32], (u64, u32)>>,
+}
+
+impl ShaderPack {
+    fn open(dir: &Path) -> std::io::Result<Self> {
+        let path = dir.join(PACK_FILE);
+        let writer_file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let reader = File::open(&path)?;
+        let file_len = reader.metadata()?.len();
+
+        #[cfg(windows)]
+        let mapped = MappedRead::open(&path);
+
+        let mut index = HashMap::new();
+        let mut valid_end = 0u64;
+        #[cfg(windows)]
+        let scanned_mapped = if let Some(ref m) = mapped {
+            let data = m.bytes();
+            let mut at = 0usize;
+            while at + 36 <= data.len() {
+                let len = u32::from_le_bytes([data[at + 32], data[at + 33], data[at + 34], data[at + 35]]) as usize;
+                let payload_start = at + 36;
+                let Some(record_end) = payload_start.checked_add(len) else { break };
+                if record_end > data.len() {
+                    break;
+                }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&data[at..at + 32]);
+                index.insert(key, (payload_start as u64, len as u32));
+                at = record_end;
+            }
+            valid_end = at as u64;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let scanned_mapped = false;
+
+        if !scanned_mapped && file_len > 0 {
+            use std::io::{BufReader, Read};
+            let mut r = BufReader::new(File::open(&path)?);
+            let mut at = 0u64;
+            let mut hdr = [0u8; 36];
+            while r.read_exact(&mut hdr).is_ok() {
+                let len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
+                let payload_start = at + 36;
+                let Some(record_end) = payload_start.checked_add(u64::from(len)) else { break };
+                if record_end > file_len || r.seek_relative(i64::from(len)).is_err() {
+                    break;
+                }
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&hdr[..32]);
+                index.insert(key, (payload_start, len));
+                at = record_end;
+            }
+            valid_end = at;
+        }
+
+        let eof = file_len.max(valid_end);
+        tracing::info!(
+            entries = index.len(),
+            bytes = file_len,
+            "packed shader cache ready"
+        );
+        Ok(Self {
+            #[cfg(windows)]
+            mapped,
+            reader,
+            writer: Mutex::new((writer_file, eof)),
+            index: RwLock::new(index),
+        })
+    }
+
+    fn key_for(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(container);
+        *h.finalize().as_bytes()
+    }
+
+    fn get_decoded(&self, key: &[u8; 32]) -> Option<(HostShader, Vec<u8>)> {
+        let (off, len) = {
+            let idx = self.index.read().unwrap_or_else(|e| e.into_inner());
+            *idx.get(key)?
+        };
+        #[cfg(windows)]
+        if let Some(ref m) = self.mapped {
+            let end = (off as usize).checked_add(len as usize)?;
+            if end <= m.len {
+                return decode(&m.bytes()[off as usize..end]);
+            }
+        }
+        let mut buf = vec![0u8; len as usize];
+        self.read_at(off, &mut buf).ok()?;
+        decode(&buf)
+    }
+
+    fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            while !dst.is_empty() {
+                let n = self.reader.seek_read(dst, off)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
+                }
+                off += n as u64;
+                dst = &mut dst[n..];
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::FileExt;
+            while !dst.is_empty() {
+                let n = self.reader.read_at(dst, off)?;
+                if n == 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
+                }
+                off += n as u64;
+                dst = &mut dst[n..];
+            }
+            Ok(())
+        }
+    }
+
+    fn put(&self, key: [u8; 32], payload: &[u8]) {
+        let Ok(len) = u32::try_from(payload.len()) else { return };
+        let mut record = Vec::with_capacity(36 + payload.len());
+        record.extend_from_slice(&key);
+        record.extend_from_slice(&len.to_le_bytes());
+        record.extend_from_slice(payload);
+        let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let start = w.0.metadata().map_or(w.1, |m| m.len());
+        if w.0.write_all(&record).is_ok() {
+            let payload_off = start + 36;
+            w.1 = start + record.len() as u64;
+            drop(w);
+            self.index.write().unwrap_or_else(|e| e.into_inner()).insert(key, (payload_off, len));
+        }
+    }
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
+            if pack_enabled() {
+                match ShaderPack::open(&dir) {
+                    Ok(pack) => {
+                        let _ = PACK.set(pack);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "packed shader cache unavailable; using loose files"),
+                }
+            }
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
@@ -279,7 +517,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
             .map_err(|e| e.to_string())
     };
     match CACHE.get() {
-        Some(cache) => cached(cache, &key_for(container), container, translate, true)?,
+        Some(cache) => cached_with_pack(cache, PACK.get(), &key_for(container), SOURCE, container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -295,7 +533,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
             .map_err(|e| e.to_string())
     };
     match CACHE.get() {
-        Some(cache) => cached(cache, &key_for(container), container, translate, refresh_in_runs()),
+        Some(cache) => cached_with_pack(cache, PACK.get(), &key_for(container), SOURCE, container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }
@@ -326,6 +564,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 
 /// `refresh`: an entry an earlier build of the translator made is
 /// translated again (and replaced) rather than served.
+#[cfg(test)]
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
@@ -334,6 +573,84 @@ fn cached(
     refresh: bool,
 ) -> Result<HostShader, String> {
     cached_by(cache, build, SOURCE, container, translate, refresh)
+}
+
+/// Looks up or translates a shader through `pack` (zero-syscall mapped pack
+/// store) when available, falling back to reading (and promoting) legacy loose
+/// files from `cache`, and writing new translations directly into `pack`.
+fn cached_with_pack(
+    cache: &Cache,
+    pack: Option<&ShaderPack>,
+    build: &[u8; 32],
+    source: &str,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    refresh: bool,
+) -> Result<HostShader, String> {
+    let Some(pack) = pack else {
+        return cached_by(cache, build, source, container, translate, refresh);
+    };
+    let key = ShaderPack::key_for(build, container);
+    let mut old: Option<HostShader> = None;
+
+    // 1. Fast path: memory-mapped / indexed packed store (zero file opens).
+    if let Some((shader, made_by)) = pack.get_decoded(&key) {
+        if made_by == source.as_bytes() {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(shader);
+        }
+        STALE.fetch_add(1, Ordering::Relaxed);
+        if !refresh {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::info!("shader translations of an earlier build of the translator (same version) are served; `victory shaders` translates them again");
+            }
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(shader);
+        }
+        old = Some(shader);
+    }
+
+    // 2. Legacy loose-file fallback: read existing loose file & promote into pack.
+    if old.is_none() {
+        let input = [&build[..], container].concat();
+        let probe = Translate {
+            translate: &translate,
+            source,
+            ran: AtomicBool::new(false),
+        };
+        let legacy_path = cache.path_for(&CacheKey::new(&probe, &input));
+        if legacy_path.is_file()
+            && let Ok(raw) = std::fs::read(&legacy_path)
+            && let Some((shader, made_by)) = decode(&raw)
+        {
+            if made_by == source.as_bytes() {
+                pack.put(key, &raw);
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+            STALE.fetch_add(1, Ordering::Relaxed);
+            if !refresh {
+                pack.put(key, &raw);
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+            old = Some(shader);
+        }
+    }
+
+    // 3. Cache miss (or refresh of stale entry): translate once and append to pack.
+    let shader = translate(container)?;
+    let encoded = encode(&shader, source);
+    pack.put(key, &encoded);
+    if let Some(prev) = old {
+        REFRESHED.fetch_add(1, Ordering::Relaxed);
+        if prev != shader {
+            CHANGED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    Ok(shader)
 }
 
 /// [`cached`] with the build of the translator given (`source`).
@@ -737,5 +1054,52 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    #[test]
+    fn packed_shader_cache_roundtrips_promotes_legacy_and_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [11u8; 32];
+        let legacy_container = b"legacy loose shader".as_slice();
+        let new_container = b"packed only shader".as_slice();
+
+        let runs = AtomicU64::new(0);
+        let make_old = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            let mut s = shader();
+            s.dxil = b"v1 dxil".to_vec();
+            Ok(s)
+        };
+        assert!(cached_by(&cache, &build, "src-a", legacy_container, make_old, false).is_ok());
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        let pack = ShaderPack::open(dir.path()).unwrap();
+        let got = cached_with_pack(&cache, Some(&pack), &build, "src-a", legacy_container, make_old, false).unwrap();
+        assert_eq!(got.dxil, b"v1 dxil");
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "legacy loose file promoted without re-translating");
+
+        let make_new = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert_eq!(
+            cached_with_pack(&cache, Some(&pack), &build, "src-a", new_container, make_new, false),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            cached_with_pack(&cache, Some(&pack), &build, "src-a", new_container, make_new, false),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+        drop(pack);
+        let pack2 = ShaderPack::open(dir.path()).unwrap();
+        assert_eq!(
+            cached_with_pack(&cache, Some(&pack2), &build, "src-a", new_container, make_new, false),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
     }
 }

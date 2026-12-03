@@ -674,8 +674,11 @@ pub(crate) fn sync_heaps() {
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
-                    if check {
-                        // Renderer port #2's fallback: what no mark told of.
+                    if check
+                        && !(word(0) == VIEW_TAG && (word(2) >> KIND_SHIFT) == CONSTANT)
+                    {
+                        // Renderer port #2's fallback: what no mark told of
+                        // (CBV-over-CBV overwrites may skip MARKS under surgical recomp).
                         crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
                     }
                     if !samplers && word(0) == VIEW_TAG {

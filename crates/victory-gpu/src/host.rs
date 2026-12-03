@@ -1713,6 +1713,8 @@ pub(crate) struct HostList {
     /// state transitions/twins so `@cbv_dedup=1` and `@table_content_dedup=1`
     /// do not falsely invalidate on texture transitions.
     title_epoch: std::sync::atomic::AtomicU64,
+    /// Unique identifier for the current recording of this list (bumped on `forget`).
+    use_id: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -5165,6 +5167,7 @@ fn late_line(frames: f64) {
     }
     crate::port_journal::line(frames);
     crate::picked::log(frames);
+    crate::recomp_mem::log_five_seconds(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
     if late_exact() {
@@ -5904,6 +5907,7 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                use_id: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -8919,6 +8923,7 @@ impl HostList {
 
     /// What a reset lets go of the list's recording, not its D3D12 objects.
     fn forget(&self) {
+        self.use_id.store(next_epoch(), Ordering::Relaxed);
         self.title_written_epoch();
         self.changed_something();
         self._alive.used();
@@ -9015,6 +9020,10 @@ impl HostList {
     /// See [`HostList::title_written_epoch`].
     pub(crate) fn title_epoch(&self) -> u64 {
         self.title_epoch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn use_id(&self) -> u64 {
+        self.use_id.load(Ordering::Relaxed)
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this

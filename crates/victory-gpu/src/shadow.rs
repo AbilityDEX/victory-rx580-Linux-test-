@@ -113,6 +113,13 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// True once a full-range initial `Shadow::update` has uploaded title
+    /// bytes for this copy; used with `recomp_mem::is_gpu_only_dedicated` to
+    /// skip post-init refreshes on `cpu_access == 0` buffers.
+    init_synced: AtomicBool,
+    /// Per-`Shadow` generation-stamped cache of `recomp_mem::is_gpu_only_dedicated`
+    /// for single-1-MiB-bucket dedicated buffers: `(bucket_gen << 1) | bit`, or `0`.
+    recomp_dedicated_cache: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -4228,10 +4235,38 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether this dedicated buffer was explicitly classified `cpu_access == 0`
+    /// (GPU-only) by surgical recomp (`recomp_mem`) and has already completed
+    /// its initial creation upload (`init_synced`).
+    #[inline(always)]
+    pub(crate) fn is_recomp_gpu_only_synced(&self) -> bool {
+        if self.window || !self.init_synced.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(bgen) = crate::recomp_mem::range_bucket_gen(self.start, self.len) {
+            let cached = self.recomp_dedicated_cache.load(Ordering::Relaxed);
+            if cached != 0 && (cached >> 1) == bgen {
+                return (cached & 1) != 0;
+            }
+            let val = crate::recomp_mem::is_gpu_only_dedicated(self.start, self.len);
+            self.recomp_dedicated_cache.store((bgen << 1) | u64::from(val), Ordering::Relaxed);
+            return val;
+        }
+        crate::recomp_mem::is_gpu_only_dedicated(self.start, self.len)
+    }
+
+    /// Whether this copy is a loose window outside any placed buffer object.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if self.is_recomp_gpu_only_synced() {
+            return false;
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -4277,6 +4312,18 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        let recomp_synced = self.is_recomp_gpu_only_synced();
+        let recomp_subrange = !recomp_synced
+            && crate::recomp_mem::is_gpu_only_range_synced(address, len);
+        if recomp_synced || recomp_subrange {
+            if recomp_synced {
+                crate::recomp_mem::note_refresh_skipped();
+            }
+            if list.first_use(1 << 62 | Arc::as_ptr(self) as usize) {
+                list.keep(&self.buffer);
+            }
+            return;
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -4323,6 +4370,8 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            init_synced: AtomicBool::new(false),
+            recomp_dedicated_cache: AtomicU64::new(0),
         }
     }
 
@@ -4353,7 +4402,17 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize);
+        match crate::recomp_mem::filter_gpu_write(address, len, !self.window, self.start, self.len) {
+            crate::recomp_mem::WriteFilter::SkipAll => {}
+            crate::recomp_mem::WriteFilter::KeepWhole => {
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
+            crate::recomp_mem::WriteFilter::KeepSubranges(subs) => {
+                for (a, b) in subs {
+                    list.defer_gpu_write(self, a, b - a);
+                }
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -5138,6 +5197,13 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        if self.is_recomp_gpu_only_synced() {
+            crate::recomp_mem::note_refresh_skipped();
+            return 0;
+        }
+        if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
+            return 0;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5172,6 +5238,10 @@ impl Shadow {
             return bytes;
         }
         let bytes = self.update_free(from, to);
+        if !self.window && !self.init_synced.load(Ordering::Relaxed) && from <= start && to >= end {
+            self.init_synced.store(true, Ordering::Release);
+        }
+        crate::recomp_mem::mark_gpu_only_synced(from as u64, to as u64);
         if bytes > 0 {
             crate::copy_census::note_copy(self.start, self.len, bytes, self.card.is_some(), false);
         }
@@ -5244,6 +5314,13 @@ impl Shadow {
         if self.place.is_some() {
             return true;
         }
+        if self.is_recomp_gpu_only_synced() {
+            crate::recomp_mem::note_refresh_skipped();
+            return true;
+        }
+        if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
+            return true;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5287,6 +5364,13 @@ impl Shadow {
     /// No lock is taken and nothing is asked.
     pub(crate) fn fresh(self: &Arc<Self>, address: usize, len: usize, standing: &crate::watch::Standing) -> bool {
         if self.place.is_some() {
+            return true;
+        }
+        if self.is_recomp_gpu_only_synced() {
+            crate::recomp_mem::note_refresh_skipped();
+            return true;
+        }
+        if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -7142,7 +7226,38 @@ fn make_buffer_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(Arc::new(shadow))
 }
 
+/// As [`find`] with no length, for a root view a shader only reads (a root
+/// constant buffer or shader resource view): outside buffer objects, with
+/// `VICTORY_ROOT_REACH_KB=<n>` ([`root_reach`], default 1024 KiB; ported from
+/// MTrv0/VIctory-AMD-UM `acf5952` + `e923457`), an address with less than that
+/// left in its 4 MiB cell gets a bridging window over the 4 MiB line so mesh /
+/// vehicle panel reads past the boundary do not read zeros.
+pub(crate) fn find_root(address: u64) -> Option<Arc<Shadow>> {
+    lookup_reaching(address, 1, false, root_reach())
+}
+
+/// `VICTORY_ROOT_REACH_KB=<n>` in bytes (default 1024 KiB = 1 MiB; rounded to
+/// 64 KiB, at most 4 MiB; `0` disables). `VICTORY_ROOT_REACH_MB` is the same in MiB.
+fn root_reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = number("VICTORY_ROOT_REACH_KB")
+            .or_else(|| number("VICTORY_ROOT_REACH_MB").map(|mb| mb << 10))
+            .unwrap_or(1024);
+        if kb == 0 {
+            0
+        } else {
+            (kb.min(4096) << 10).next_multiple_of(64 << 10)
+        }
+    })
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    lookup_reaching(address, len, any, 0)
+}
+
+fn lookup_reaching(address: u64, len: u64, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let mru = shadow_mru_on();
     let fast_locks = shadow_fast_locks_on();
@@ -7177,7 +7292,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, reach);
             }
         }
     }
@@ -7191,7 +7306,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             let Some(entry) = map.get_mut(&key) else {
                 drop(map);
                 drop(made);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, reach);
             };
             if let Some(existing) = &entry.shadow {
                 (existing.clone(), false)
@@ -7215,7 +7330,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, reach);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -7528,9 +7643,26 @@ fn reap_contained_unheld(
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+/// The window (start, bytes) an ask of `[address, end)` is named by outside
+/// buffer objects ([`loose`]): on `grid` with a length, on the 4 MiB grid
+/// without, or a bridging window over the 4 MiB line when `reach` bytes do not
+/// fit before the cell's end (MTrv0/VIctory-AMD-UM `acf5952` + `e923457`).
+fn ask_window(address: u64, end: u64, unsized_ask: bool, reach: u64, grid: u64) -> (u64, u64) {
+    if !unsized_ask {
+        return window_of(address, end, grid);
+    }
+    let (cell, len) = window_of(address, end, WINDOW);
+    let line = cell + WINDOW;
+    if reach == 0 || len != WINDOW || address.saturating_add(reach) <= line {
+        return (cell, len);
+    }
+    let reach = reach.min(WINDOW);
+    (line - reach, 2 * reach)
+}
+
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = ask_window(address, end, unsized_ask, reach, window());
     let reuse = window_reuse_on();
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
@@ -7755,7 +7887,7 @@ pub(crate) fn exact_pool_on() -> bool {
         _ => None,
     }) {
         Some(v) => v,
-        None => crate::host::is_wave32_host(),
+        None => crate::host::is_wave32_host() || crate::descriptor::host::exact_unaligned_twins_on(),
     }
 }
 
@@ -7848,6 +7980,17 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    // Seed newly allocated/recycled exact buffers from title memory so bindless
+    // heap reads (which do not go through table-bind refresh) never read stale
+    // recycled pool bytes (fixes stretched foliage when exact_pool serves
+    // unaligned raw-twin SRVs on Polaris/RDNA 2).
+    if !data.is_null() && len > 0 {
+        // SAFETY: `data` maps `alloc_size >= len` writable bytes of the new buffer.
+        let dst = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+        if !crate::host::read_into(address as *const u8, dst) {
+            dst.fill(0);
+        }
+    }
     let candidate = Arc::new(Shadow::new(buffer, data, gpu, address, len));
     // 3) Re-acquire lock, deduplicate concurrent misses on the same span, and
     //    amortize idle eviction sweeps.
@@ -8410,5 +8553,17 @@ mod span_mru_tests {
         assert!(!map.contains_key(&(0x2_0008_0000, 256 << 10)));
         assert!(map.contains_key(&(0x2_0010_0000, 512 << 10)), "pinned sub-window must stay");
         assert!(map.contains_key(&(0x2_0000_0000, 2 << 20)), "outer window must stay");
+    }
+
+    #[test]
+    fn ask_window_bridges_near_cell_line() {
+        use super::{WINDOW, ask_window};
+        const M: u64 = 1 << 20;
+        let cell = 0xd_1200_0000u64;
+        let near_end = cell + WINDOW - 0x8000;
+        assert_eq!(ask_window(near_end, near_end + 1, true, 0, WINDOW), (cell, WINDOW));
+        assert_eq!(ask_window(near_end, near_end + 1, true, M, WINDOW), (cell + WINDOW - M, 2 * M));
+        assert_eq!(ask_window(cell + M, cell + M + 1, true, M, WINDOW), (cell, WINDOW));
+        assert_eq!(ask_window(near_end, near_end + 0x100, false, M, M), (cell + 3 * M, M));
     }
 }

@@ -1743,6 +1743,38 @@ struct IgpuResources {
     rtv_pyr_a_base: usize,
     rtv_pyr_b_base: usize,
     rtv_hflow_base: usize,
+    /// Read back of the 1/32 flow level after each real frame: how far the
+    /// whole picture moved (fast camera turns: no made frame, see `FAST_STAGE`).
+    motion_rb: ID3D12Resource,
+    motion_ptr: *const u8,
+    motion_pitch: u32,
+    motion_dims: (u32, u32),
+}
+
+/// Flow level read back for the fast-motion check (1 = 1/32 of the picture).
+const FAST_STAGE: usize = 1;
+
+/// `VICTORY_IGPU_FG_FAST_PX`: when half of the picture moved more than this many
+/// output pixels between two real frames (a fast camera turn), the made frame is
+/// left out and the real one shown: the flow cannot follow such a jump and the
+/// made frame came out as a torn collage. 0 = always make frames. Default 48.
+fn fast_motion_px() -> f32 {
+    std::env::var("VICTORY_IGPU_FG_FAST_PX")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(48.0)
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = f32::from(h & 0x3ff);
+    match exp {
+        0 => sign * frac * (1.0 / 16_777_216.0),
+        31 => sign * f32::INFINITY,
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
 }
 
 struct IgpuWorker {
@@ -1764,6 +1796,12 @@ struct IgpuWorker {
     has_prev: bool,
     disp_since: Instant,
     disp_frames: u32,
+    fast_px: f32,
+    /// Median motion of the picture between the last two real frames, output pixels.
+    motion_px: f32,
+    fast_skipped: u32,
+    fast_made: u32,
+    fast_log: Instant,
 }
 
 fn build_igpu_resources_with_backs(
@@ -1868,6 +1906,27 @@ fn build_igpu_resources_with_backs(
             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         )?;
+
+        let motion_dims = pyr_dims[PYR_LEVELS - 1 - FAST_STAGE];
+        let motion_pitch = (motion_dims.0 * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let rb_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let rb_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(motion_pitch) * u64::from(motion_dims.1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut motion_rb: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(&rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut motion_rb)?;
+        let motion_rb = motion_rb.ok_or_else(|| anyhow::anyhow!("iGPU motion readback buffer"))?;
+        let mut motion_map: *mut c_void = std::ptr::null_mut();
+        motion_rb.Map(0, None, Some(&mut motion_map))?;
+        // Zero motion until the first flow lands.
+        std::ptr::write_bytes(motion_map.cast::<u8>(), 0, rb_desc.Width as usize);
 
         let num_backs = backs.len();
         let rtv_pyr_a_base = 1 + num_backs;
@@ -1983,6 +2042,10 @@ fn build_igpu_resources_with_backs(
             rtv_pyr_a_base,
             rtv_pyr_b_base,
             rtv_hflow_base,
+            motion_rb,
+            motion_ptr: motion_map.cast::<u8>().cast_const(),
+            motion_pitch,
+            motion_dims,
         })
     }
 }
@@ -2219,6 +2282,41 @@ unsafe fn record_upload_and_flow(
             D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         )]);
+
+        // 4) The coarse flow to the CPU for the fast-motion check (~4 KiB).
+        let coarse = &res.hflow[FAST_STAGE];
+        list.ResourceBarrier(&[transition(
+            coarse,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&res.motion_rb),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R16G16_FLOAT,
+                        Width: res.motion_dims.0,
+                        Height: res.motion_dims.1,
+                        Depth: 1,
+                        RowPitch: res.motion_pitch,
+                    },
+                },
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(coarse),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        list.ResourceBarrier(&[transition(
+            coarse,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
     }
 }
 
@@ -2346,6 +2444,11 @@ impl IgpuWorker {
                 has_prev: false,
                 disp_since: Instant::now(),
                 disp_frames: 0,
+                fast_px: fast_motion_px(),
+                motion_px: 0.0,
+                fast_skipped: 0,
+                fast_made: 0,
+                fast_log: Instant::now(),
             })
         }
     }
@@ -2411,6 +2514,37 @@ impl IgpuWorker {
             );
         }
         self.execute_and_wait();
+        if self.hierarchical && self.has_prev {
+            self.motion_px = self.read_motion_px();
+        }
+    }
+
+    /// Median length of the coarse flow, in output pixels (the flow is in UV).
+    fn read_motion_px(&self) -> f32 {
+        let (w, h) = self.res.motion_dims;
+        let (sw, sh) = (self.res.width as f32, self.res.height as f32);
+        let mut lens = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            // SAFETY: mapped readback buffer of `motion_pitch * h` bytes, written by the waited copy.
+            let row = unsafe {
+                std::slice::from_raw_parts(
+                    self.res.motion_ptr.add((y * self.res.motion_pitch) as usize).cast::<u16>(),
+                    (w * 2) as usize,
+                )
+            };
+            for x in 0..w as usize {
+                let (u, v) = (f16_to_f32(row[2 * x]) * sw, f16_to_f32(row[2 * x + 1]) * sh);
+                let l = (u * u + v * v).sqrt();
+                if l.is_finite() {
+                    lens.push(l);
+                }
+            }
+        }
+        if lens.is_empty() {
+            return 0.0;
+        }
+        let mid = lens.len() / 2;
+        *lens.select_nth_unstable_by(mid, f32::total_cmp).1
     }
 
     fn present_frame(&mut self, t: f32, hud_rect: [u32; 4]) {
@@ -2517,6 +2651,25 @@ impl IgpuWorker {
                 asked => asked.min(self.multiplier),
             };
             let step_wait = (ewma_dt / multiplier).min(Duration::from_millis(140));
+            // A fast camera turn: the real frame alone (see `fast_motion_px`).
+            let fast = self.fast_px > 0.0 && self.motion_px > self.fast_px;
+            if multiplier > 1 {
+                if fast {
+                    self.fast_skipped += 1;
+                } else {
+                    self.fast_made += 1;
+                }
+            }
+            if self.fast_log.elapsed() >= Duration::from_secs(10) {
+                if self.fast_skipped > 0 {
+                    tracing::info!(skipped = self.fast_skipped, made = self.fast_made, limit_px = self.fast_px,
+                        last_motion_px = self.motion_px, "iGPU FG: fast turns shown as real frames only");
+                }
+                self.fast_skipped = 0;
+                self.fast_made = 0;
+                self.fast_log = Instant::now();
+            }
+            let multiplier = if fast { 1 } else { multiplier };
             for step in 1..multiplier {
                 let t = step as f32 / multiplier as f32;
                 self.present_frame(t, hud_rect);

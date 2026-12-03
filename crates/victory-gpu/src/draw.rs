@@ -834,6 +834,11 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    /// `(list.epoch(), effective_depth_state)` when bound RTVs and DSV were
+    /// last transitioned in `set_target_states` (`ReVIctory ad297b1`).
+    targets_ready: std::cell::Cell<Option<(u64, u32)>>,
+    /// `(list.use_id(), strides_gpu)` already registered by `heap_buffers`.
+    heap_buffers_done: std::cell::Cell<(u64, u64)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1527,7 +1532,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    let shadow = crate::shadow::find_root(address)?;
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -1782,6 +1787,8 @@ impl State {
             self.target_handles.clear();
             self.depth_handle = 0;
             self.targets_set = false;
+            self.targets_ready.set(None);
+            self.heap_buffers_done.set((0, 0));
             self.host_targets = None;
             self.viewports.clear();
             self.scissors.clear();
@@ -2255,6 +2262,7 @@ impl State {
         if next != self.heaps {
             self.flush_emu_batch(list);
             self.heaps = next;
+            self.heap_buffers_done.set((0, 0));
         }
     }
 
@@ -2321,6 +2329,7 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        self.targets_ready.set(None);
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -2479,6 +2488,8 @@ impl State {
             self.set_topology(list, topo);
         }
         self.host_targets = None;
+        self.targets_ready.set(None);
+        self.heap_buffers_done.set((0, 0));
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
             self.set_targets(list, &handles, self.depth_handle);
@@ -2740,18 +2751,8 @@ impl State {
 
     fn set_target_states(&self, list: &HostList) {
         const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
+        let depth_state = if self.depth != 0 {
+            if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
                 if read && tested == self.depth {
                     DEPTH_READ | SHADER_RESOURCE
@@ -2760,9 +2761,23 @@ impl State {
                 }
             } else {
                 DEPTH_WRITE
-            };
-            crate::list::ensure_state(list, self.depth as This, state);
+            }
+        } else {
+            0
+        };
+        let epoch_before = list.epoch();
+        if self.targets_ready.get() == Some((epoch_before, depth_state)) {
+            return;
         }
+        for &t in &self.targets {
+            crate::list::ensure_state(list, t as This, RENDER_TARGET);
+        }
+        if self.depth != 0 {
+            // A depth texture shaders also write: what they wrote, first.
+            list.twin_use(self.depth as This, false, true);
+            crate::list::ensure_state(list, self.depth as This, depth_state);
+        }
+        self.targets_ready.set(Some((list.epoch(), depth_state)));
     }
 
     fn ensure_descriptor_heaps(&mut self, list: &HostList, need_view_heap: bool) {
@@ -3435,7 +3450,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
@@ -3508,6 +3523,11 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+        let uid = list.use_id();
+        let (done_id, done_gpu) = self.heap_buffers_done.get();
+        if done_id == uid && done_gpu != 0 {
+            return Some(done_gpu);
+        }
         let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubEarlyTex);
         let heap = self
             .heaps
@@ -3524,8 +3544,10 @@ impl State {
         const ONCE: usize = usize::MAX - 0x5e;
         let per_heap = sweep_per_heap();
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
+            self.heap_buffers_done.set((uid, gpu));
             return Some(gpu);
         }
+        self.heap_buffers_done.set((uid, gpu));
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);

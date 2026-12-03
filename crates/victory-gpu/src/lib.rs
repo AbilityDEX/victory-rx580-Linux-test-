@@ -126,6 +126,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+pub mod recomp_mem;
+#[cfg(windows)]
 mod texback;
 #[cfg(windows)]
 mod wc;
