@@ -435,3 +435,12 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
   - **Verification**:
     - `cargo test -j 4 -p victory-gpu -- panel::tests`: **5/5 passed**.
     - `cargo build --release -j 4 -p victory`: OK (`13,852,672` bytes, SHA256 `9C536D36C6DF9CF50AB8ADEF1040131D736768F6648F5459E31A5F2BB90C9975`).
+
+- **Task 34 Fix — Beach Missing Sand Surface (1D Console `(X, 0, 0)` Indirect Mesh Dispatch Clamp Bug)**:
+  - **Root Cause**: After RX 580 A/B (`victory_simo_053731\run.log`) ruled out `VICTORY_PATCH`, `SKIP_WC_*`, `SKIP_CLEAR`, `TEXTURE_MAX`, and `INDIRECT_BATCH`/`CARD_STEPS`, cross-checked community forks and found `MTrv0/VIctory-AMD-UM` `d9e733f` (from Zelbrad PR #2): GTA 6's console 1D terrain/sand tessellation `ExecuteIndirect(DispatchMesh)` records supply only `X` with `Y = 0, Z = 0` (e.g. `(1593, 0, 0)` / `(276, 0, 0)`). All three clamp shaders in `victory-simo-fpswave` (`indirect::SOURCE` lines 144–162, `batch::SOURCE` lines 117–135, `batch::SOURCE_8` lines 300–328) did `min(g.y, 1u)` / `min(g.z, 1u)` and multiplied `g.x * g.y * g.z` (and for `EMU_MESH_KIND`/`MESH_PACKED_KIND`, zeroed `g.x` whenever `g.y == 0 || g.z == 0`), dropping the entire tessellated beach sand patch to 0 groups on BOTH native mesh cards (`kind == 10`) and emulated mesh cards (`kind == 11`/`12`).
+  - **Fix (`crates/victory-gpu/src/indirect.rs`, `crates/victory-gpu/src/indirect/batch.rs`)**:
+    - All three clamp shaders (`indirect::SOURCE`, `batch::SOURCE`, `batch::SOURCE_8`) now read only `X` for mesh dispatches and emit `(X, 1, 1)` when `X <= 65535` (clamped to `emu_cap` / `hdr.w / gblocks` for emulated `kind == 11` / packed `kind == 12`, emitting `(0, 0, 0)` when `gx == 0` for `kind == 11`/`12` or `X > 65535`, preserving `wave_reset` for `kind == 12` even on empty records).
+    - Added WARP D3D12 GPU unit test `console_1d_mesh_records_x_zero_zero_dispatch_with_y1_z1` covering `(1593, 0, 0)`, `(276, 0, 0)`, `(0, 0, 0)`, `(u32::MAX, 0, 0)` across all three shaders (`kind == 10`, `11`, `12`).
+  - **Verification**:
+    - `cargo test -j 4 -p victory-gpu --lib -- indirect::tests`: **21/21 passed** (7 ignored).
+    - `cargo build --release -j 4 -p victory`: OK (`13,853,184` bytes, SHA256 `72A17C70A18663DC4F97580916B0099531F5336BE2DAFB2436EB123FCE901DC5`).
