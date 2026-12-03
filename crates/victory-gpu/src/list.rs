@@ -2443,7 +2443,9 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
             for j in 0..g.num_barriers as usize {
                 let entry = unsafe { base.add(j * TEXTURE_STRIDE) };
                 let sync_before = unsafe { entry.cast::<i32>().read_unaligned() };
+                let sync_after = unsafe { entry.add(4).cast::<i32>().read_unaligned() };
                 let access_before = unsafe { entry.add(8).cast::<i32>().read_unaligned() };
+                let access_after = unsafe { entry.add(12).cast::<i32>().read_unaligned() };
                 let res = unsafe { entry.add(24).cast::<usize>().read_unaligned() };
                 if !(0x10000..0x0001_0000_0000_0000).contains(&res) {
                     return BarrierNeed::WarOrUnknown;
@@ -2452,6 +2454,14 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> BarrierN
                     || access_before == D3D12_BARRIER_ACCESS_NO_ACCESS.0
                 {
                     continue;
+                }
+                let before_write_only =
+                    access_before != 0 && (access_before & !WRITE_ACCESS) == 0;
+                let after_writes = (access_after & WRITE_ACCESS) != 0
+                    || (sync_after != D3D12_BARRIER_SYNC_NONE.0
+                        && access_after == D3D12_BARRIER_ACCESS_COMMON.0);
+                if after_writes && !before_write_only {
+                    return BarrierNeed::WarOrUnknown;
                 }
                 if (access_before & WRITE_ACCESS) != 0
                     || access_before == D3D12_BARRIER_ACCESS_COMMON.0
@@ -2873,5 +2883,45 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn precise_barriers_classifies_texture_war_as_war_or_unknown() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_TEXTURE_BARRIER,
+        };
+        let classify = |access_before, access_after| {
+            let mut tex = D3D12_TEXTURE_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: access_before,
+                AccessAfter: access_after,
+                ..Default::default()
+            };
+            // Put a plausible non-null resource pointer at offset 24 (`pResource`).
+            let raw = std::ptr::from_mut(&mut tex).cast::<u8>();
+            // SAFETY: offset 24 is `pResource` inside our stack `D3D12_TEXTURE_BARRIER`.
+            unsafe { raw.add(24).cast::<usize>().write_unaligned(0x1000_0000) };
+            let group = RawBarrierGroup {
+                ty: D3D12_BARRIER_TYPE_TEXTURE.0,
+                num_barriers: 1,
+                ptr: raw as usize,
+            };
+            barrier_groups_need_uav(1, std::ptr::from_ref(&group).cast())
+        };
+        assert_eq!(
+            classify(D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            BarrierNeed::None
+        );
+        assert_eq!(
+            classify(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            BarrierNeed::RawOrWaw
+        );
+        assert_eq!(
+            classify(D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+            BarrierNeed::WarOrUnknown
+        );
     }
 }

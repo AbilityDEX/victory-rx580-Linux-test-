@@ -413,3 +413,14 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
   - **Verification**:
     - `cargo test -j 4 -p victory-gpu --lib -- host::panel::tests`: **5/5 passed** (`characters_differ` incl. `(`, `)`, `,`; `loading_banner_formats_and_paints_cleanly` incl. 1280x720 non-overlap check; `loading_banner_hysteresis_state_machine`).
     - `cargo build --release -j 4 -p victory`: OK (`13,722,112` bytes, SHA256 `95CE2DDFB1246BC12C1861DBA157230C8155EDF1550C604283A3E59EE0DFD47F`).
+
+- **Task 33 — v0.2.8 "World Turns Black" Root-Cause Audit & Two Surgical `fps-wave` Fixes**:
+  - **Log & Code Audit (`sudanix` RX 580 4 GB, `hugoe421` RTX 2050 4 GB ON/OFF)**:
+    - Disproved `placed unordered texture view not mirrored` as the black-world cause: all logged resources are `BC1`/`BC7` compressed textures (`format = 71/72/98`, `flags = 0x300000` without `ALLOW_UNORDERED_ACCESS`) at `address = 0x0`; `placed_texture()` returns `None` unconditionally (`descriptor/host.rs:5829`), independent of VRAM pressure.
+    - Found `hugoe421` (`run (19)` & `run (20)`) quit after ~2m 24s with `853`–`939` pipelines still `being made` (`made = 62..77` at ~0.7/s under 16 GB RAM paging + `VICTORY_EARLY_PIPELINES=0`), dropping `445`–`554` draws/dispatches every frame (~30–60% of the frame).
+    - Found **2 real bugs in `fps-wave`** directly explaining `sudanix` (fixed by FPS boost OFF) and race/triangle corruption:
+      1. `pso_fast_wait` (`crates/victory-gpu/src/pipeline/make.rs:468`): `VICTORY_PIPELINE_BOOT_FRAMES = 180` counted total frames from process start (menus/loading already hit `frame = 1,114..1,555`), so `screen_budget` (`10 s`) was crushed to `24 ms` (`compute` `500 ms -> 12 ms`, `raster -> 4 ms`) on the very first world frame — dropping one-off screen lighting/exposure bakes permanently. Fixed by anchoring `WORLD_START_FRAME` to the first real world pipeline burst (`WAITING >= 16`) and keeping full `screen_boot` (`10 s`) during any post-load burst (`WAITING > 50`).
+      2. `precise_barriers` (`crates/victory-gpu/src/list.rs:2441-2462`): `D3D12_BARRIER_TYPE_TEXTURE` omitted the WAR check (`access_after & WRITE_ACCESS`, present for `BUFFER`/`GLOBAL`), classifying texture `SRV/RT/DEPTH -> UAV` as `BarrierNeed::None` and skipping both the UAV barrier and `state.synced()`. Fixed by adding the matching WAR check.
+  - **Verification**:
+    - `cargo test -j 4 -p victory-gpu --lib -- pipeline::make::tests list::tests`: **11/11 passed** (including `precise_barriers_classifies_texture_war_as_war_or_unknown` and updated `live_gameplay_caps_compute_and_screen_waits_after_boot`).
+    - `cargo build --release -j 4 -p victory`: OK (`13,723,136` bytes, SHA256 `42DCCC87B5F345A496E1519039C0AED61C08151045DE26BF3828D873BC38F80B`).

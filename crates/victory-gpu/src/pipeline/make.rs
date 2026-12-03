@@ -449,12 +449,32 @@ fn screen_live_budget() -> Duration {
     })
 }
 
+/// First presented frame that sees a real world pipeline burst (`WAITING >= 16`),
+/// so 1,000+ menu/loading frames at 30 fps do not exhaust `VICTORY_PIPELINE_BOOT_FRAMES`
+/// before the world's first frame arrives.
+static WORLD_START_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn world_frame_offset(frame: u64, waiting: u64) -> Option<u64> {
+    let mut start = WORLD_START_FRAME.load(Ordering::Relaxed);
+    if start == u64::MAX && waiting >= 16 {
+        match WORLD_START_FRAME.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                start = frame;
+                tracing::info!(frame, waiting, "world pipeline boot window started");
+            }
+            Err(prev) => start = prev,
+        }
+    }
+    (start != u64::MAX).then(|| frame.saturating_sub(start))
+}
+
 fn effective_wait_slot_and_budget(
     fast_wait: bool,
     screen: bool,
     raster: bool,
     scene_input: bool,
-    frame: u64,
+    world_frame: Option<u64>,
+    waiting: u64,
     boot: u64,
     compute_boot: Duration,
     compute_live: Duration,
@@ -465,11 +485,19 @@ fn effective_wait_slot_and_budget(
     if !fast_wait {
         return if screen { (1, screen_boot) } else { (0, compute_boot) };
     }
-    let live = boot > 0 && frame >= boot && !scene_input;
+    let live = boot > 0 && world_frame.is_some_and(|wf| wf >= boot) && !scene_input;
     if screen {
-        (1usize, if live { screen_live } else { screen_boot })
+        // Keep the full screen-pass budget during world boot AND whenever a large
+        // burst of pipelines (> 50) is compiling so one-off lighting/exposure bakes
+        // are never dropped permanently.
+        let cap = live && waiting <= 50;
+        (1usize, if cap { screen_live } else { screen_boot })
     } else if raster {
-        (2usize, raster_budget)
+        if live {
+            (2usize, raster_budget)
+        } else {
+            (0usize, compute_boot)
+        }
     } else {
         (0usize, if live { compute_live } else { compute_boot })
     }
@@ -537,12 +565,15 @@ fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let raster = !screen && p.graphics.is_some();
     let scene_input = p.shaders.iter().any(|s| s.ambient.is_some() || s.probe.is_some());
+    let waiting_now = WAITING.load(Ordering::Relaxed);
+    let world_frame = world_frame_offset(frame, waiting_now);
     let (slot, budget) = effective_wait_slot_and_budget(
         pso_fast_wait_on(),
         screen,
         raster,
         scene_input,
-        frame,
+        world_frame,
+        waiting_now,
         boot_frames(),
         wait_budget(),
         compute_live_budget(),
@@ -976,19 +1007,25 @@ mod tests {
         let s_boot = Duration::from_millis(10_000);
         let s_live = Duration::from_millis(24);
         let r = Duration::from_millis(4);
-        // Default OFF keeps stock budgets regardless of frame.
-        assert_eq!(effective_wait_slot_and_budget(false, false, false, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
-        assert_eq!(effective_wait_slot_and_budget(false, true, false, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (1, s_boot));
-        assert_eq!(effective_wait_slot_and_budget(false, false, true, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
-        // Boot frames keep full compute & screen budgets under `@pso_fast_wait=1`.
-        assert_eq!(effective_wait_slot_and_budget(true, false, false, false, 50, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
-        assert_eq!(effective_wait_slot_and_budget(true, true, false, false, 50, 180, c_boot, c_live, s_boot, s_live, r), (1, s_boot));
-        // Live steady-state caps ordinary compute & screen passes, preserving scene_input.
-        assert_eq!(effective_wait_slot_and_budget(true, false, false, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (0, c_live));
-        assert_eq!(effective_wait_slot_and_budget(true, true, false, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (1, s_live));
-        assert_eq!(effective_wait_slot_and_budget(true, false, false, true, 200, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
-        assert_eq!(effective_wait_slot_and_budget(true, false, true, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (2, r));
+        // Default OFF keeps stock budgets regardless of world frame.
+        assert_eq!(effective_wait_slot_and_budget(false, false, false, false, Some(200), 0, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        assert_eq!(effective_wait_slot_and_budget(false, true, false, false, Some(200), 0, 180, c_boot, c_live, s_boot, s_live, r), (1, s_boot));
+        assert_eq!(effective_wait_slot_and_budget(false, false, true, false, Some(200), 0, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        // Menu/loading frames (`world_frame = None`) and first 180 world frames keep full boot budgets.
+        assert_eq!(effective_wait_slot_and_budget(true, false, false, false, None, 2, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        assert_eq!(effective_wait_slot_and_budget(true, true, false, false, None, 2, 180, c_boot, c_live, s_boot, s_live, r), (1, s_boot));
+        assert_eq!(effective_wait_slot_and_budget(true, false, true, false, None, 2, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        assert_eq!(effective_wait_slot_and_budget(true, false, false, false, Some(50), 100, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        assert_eq!(effective_wait_slot_and_budget(true, true, false, false, Some(50), 100, 180, c_boot, c_live, s_boot, s_live, r), (1, s_boot));
+        assert_eq!(effective_wait_slot_and_budget(true, false, true, false, Some(50), 100, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        // Live steady-state caps ordinary compute/screen/raster passes, preserving scene_input.
+        assert_eq!(effective_wait_slot_and_budget(true, false, false, false, Some(200), 5, 180, c_boot, c_live, s_boot, s_live, r), (0, c_live));
+        assert_eq!(effective_wait_slot_and_budget(true, true, false, false, Some(200), 5, 180, c_boot, c_live, s_boot, s_live, r), (1, s_live));
+        assert_eq!(effective_wait_slot_and_budget(true, false, false, true, Some(200), 5, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        assert_eq!(effective_wait_slot_and_budget(true, false, true, false, Some(200), 5, 180, c_boot, c_live, s_boot, s_live, r), (2, r));
+        // Large post-load burst (`waiting > 50`) preserves full screen budget so one-off lighting bakes are never dropped.
+        assert_eq!(effective_wait_slot_and_budget(true, true, false, false, Some(200), 80, 180, c_boot, c_live, s_boot, s_live, r), (1, s_boot));
         // boot=0 disables live capping.
-        assert_eq!(effective_wait_slot_and_budget(true, false, false, false, 200, 0, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        assert_eq!(effective_wait_slot_and_budget(true, false, false, false, Some(200), 5, 0, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
     }
 }
