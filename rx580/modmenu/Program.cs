@@ -61,6 +61,8 @@ class Saved
     public Dictionary<string, int> Rate { get; set; } = new();
     public bool? En { get; set; }
     public string Lang { get; set; }
+    /// One-time changes already applied to this saved state (e.g. "probegather_off_028").
+    public List<string> Done { get; set; } = new();
 }
 
 /// Follows the run's log as it grows: shaders translated, pipelines made/loaded and the ones still being made.
@@ -164,6 +166,9 @@ class Menu : Form
     readonly bool preview;
     int page, row, pid, ticks;
     bool open = true, codeOk, counting;
+    const string ProbeGatherOff = "probegather_off_028";
+    readonly HashSet<string> done = new();
+    bool migrated;
     string lang = "en";
     bool Rtl => Loc.IsRtl(lang);
     long modBase, cacheFiles = -1, cacheBytes;
@@ -209,49 +214,54 @@ class Menu : Form
         using (var rp = Round(new RectangleF(0, 0, Width, Height), 16)) Region = new Region(rp);
 
         const string g = "PASSES", x9 = "RISKY", m = "DISTANCE", i = "LIGHT", o = "TOOLS";
-        G(g, "bvhskin", "RT character skinning", "no visual loss seen", true);
-        G(g, "fog", "Clouds and fog (all)", "no clouds, big gain");
-        G(x9, "fogvol", "Ground fog", "may leave ghosts");
-        G(x9, "cloudbake", "Cloud data + sky light", "clouds freeze");
-        G(g, "sptrace", "Screen probes: ray trace", "light stays", true);
-        G(g, "sprays", "Screen probes: ray setup", "light stays", true);
-        G(g, "spfilter", "Screen probes: filter", "light stays", true);
-        G(g, "spinject", "Screen probes: inject", "light stays", true);
-        G(g, "probegather", "World probes: gather", "may lose shadow light");
-        G(g, "probes", "World probes (all)", "may lose shadow light");
-        G(x9, "refl", "Reflections", "no gain, may leave ghosts");
-        G(x9, "dof", "Blur, lens, skin light", "no gain, leaves ghosts");
-        G(x9, "water", "Water sim (breaks hair too)", "turning it off breaks hair too; no gain, sea may break");
-        G(x9, "shadow", "Shadows", "no gain, leaves ghosts");
-        G(x9, "ao", "Ambient occlusion", "no gain");
-        G(x9, "farshadow", "Far shadows", "no gain");
-        G(x9, "rt", "RT resolve", "no gain");
-        V(m, "lod", "Object detail distance", "higher = more detail, slower", 0xa15e200, 0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f);
+        G(g, "bvhskin", "RT character skinning", "Ray-traced light on characters. Off: no visible change, a bit faster", true);
+        G(g, "fog", "Clouds and fog (all)", "All clouds and fog. Off: clear sky, big fps gain");
+        G(x9, "fogvol", "Ground fog", "Low fog near the ground. Off: faster, may leave smears");
+        G(x9, "cloudbake", "Cloud data + sky light", "Moving clouds and sky light. Off: clouds stop moving");
+        G(g, "sptrace", "Screen probes: ray trace", "Bounce light from what is on screen. Off: picture looks the same", true);
+        G(g, "sprays", "Screen probes: ray setup", "Bounce light from what is on screen. Off: picture looks the same", true);
+        G(g, "spfilter", "Screen probes: filter", "Bounce light from what is on screen. Off: picture looks the same", true);
+        G(g, "spinject", "Screen probes: inject", "Bounce light from what is on screen. Off: picture looks the same", true);
+        G(g, "probegather", "World probes: gather", "Bounce light from the world. On: spots on people. Keep off");
+        G(g, "probes", "World probes (all)", "All bounce light. Off: shadows go flat, player glows at night");
+        G(x9, "refl", "Reflections", "Mirror and glass reflections. Off: no fps gain, may smear");
+        G(x9, "dof", "Blur, lens, skin light", "Depth blur, lens effects, skin glow. Off: no fps gain");
+        G(x9, "water", "Water sim (breaks hair too)", "Water movement. Off: breaks hair and sea, no fps gain");
+        G(x9, "shadow", "Shadows", "Sun and object shadows. Off: looks wrong, no fps gain");
+        G(x9, "ao", "Ambient occlusion", "Soft dark in corners and creases. Off: no fps gain");
+        G(x9, "farshadow", "Far shadows", "Shadows far away. Off: no fps gain");
+        G(x9, "rt", "RT resolve", "Last step of ray-traced light. Off: no fps gain");
+        V(m, "lod", "Object detail distance", "How far detailed models reach. Higher = nicer, slower", 0xa15e200, 0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f);
         Patched(0x224360b, 0x224360f, "8905EBABF107"); // mov eax, imm ; mov [lod], eax
-        V(m, "small", "Small object culling", "lower = more objects, slower", 0x684984c, 0.5f, 1f, 1.5f, 2f, 2.5f, 3.5f, 5f, 7f);
+        V(m, "small", "Small object culling", "Hides small far objects. Lower = more objects, slower", 0x684984c, 0.5f, 1f, 1.5f, 2f, 2.5f, 3.5f, 5f, 7f);
         Patched(0x2243657, 0x2243651, "C705F1616004"); // mov dword [small], imm
-        V(m, "veh", "Vehicle detail cut", "lower = more detail, slower", 0x8fe0850, 0f, 0.5f, 1f, 1.5f, 2f, 3f);
+        V(m, "veh", "Vehicle detail cut", "Simpler cars at a distance. Lower = nicer, slower", 0x8fe0850, 0f, 0.5f, 1f, 1.5f, 2f, 3f);
         Patched(0x2243726, 0x2243720, "C70526D1D906"); // mov dword [veh], imm
         all.Add(new Item { Page = m, Key = "step", Name = "Game speed at low fps (ms)",
             Note = "67 = the game's own: slow motion under 15 fps; 100+ = world at real speed (idea: El1xr / Mandy)",
             GameStep = true, Steps = new[] { 67f, 100f, 125f, 200f } });
-        L(i, "ambient", "Ambient light", "lifts black shadows (new exe)", 0.3f, 0.6f, 0.8f, 1f, 1.3f, 1.6f, 2f, 3f);
-        L(i, "texmax", "Texture size limit", "1 = no limit; applies to new textures", 1f, 256f, 512f, 1024f, 2048f, 4096f);
-        L(i, "shade", "Crease shading", "needs the new exe", 0f, 0.3f, 0.6f, 1f);
+        L(i, "ambient", "Ambient light", "Brightens shadows that are too black", 0.3f, 0.6f, 0.8f, 1f, 1.3f, 1.6f, 2f, 3f);
+        L(i, "texmax", "Texture size limit", "1 = no limit. Lower = blurrier, uses less video memory", 1f, 256f, 512f, 1024f, 2048f, 4096f);
+        L(i, "shade", "Crease shading", "Darkens folds and corners for depth", 0f, 0.3f, 0.6f, 1f);
+        // 12-02 (v0.2.8): live settings of the new exe (@sharpen, @fpscap, @pipewait).
+        L(i, "sharpen", "Sharpening", "Crisper picture, 0 = off. Works with the Series S profile", 0f, 0.3f, 0.6f, 0.95f, 1.3f);
+        L(i, "fpscap", "Frame limit", "Steadier picture: fps never goes above this. 0 = no limit", 0f, 20f, 25f, 30f);
+        L(o, "fps_wave", "FPS boost", "1 = on (default), 0 = off: back to v0.2.7 if the picture breaks", 1f, 0f);
         const string fl = "POP";
-        G(fl, "hzbcpu", "CPU occluder image", "stand still, turn off, do models stay?");
-        G(fl, "hzb", "Occlusion map (all)", "stand still, turn off");
-        G(fl, "cullprev", "Previous frame culling", "stand still, turn off");
+        G(fl, "hzbcpu", "CPU occluder image", "Objects vanishing? Stand still, turn this off: back = found it");
+        G(fl, "hzb", "Occlusion map (all)", "Objects vanishing? Stand still, turn this off: back = found it");
+        G(fl, "cullprev", "Previous frame culling", "Objects vanishing? Stand still, turn this off: back = found it");
         const string cr = "CRASH";
-        G(cr, "killfx", "Kill screen effect", "shown when someone dies", true);
-        G(cr, "bloodcut", "Blood decal cut", "runs on a hit");
-        G(cr, "blooddecal", "Blood decal draw", "runs on a hit");
-        G(cr, "ptfxhit", "Hit particles", "runs on a hit");
+        G(cr, "killfx", "Kill screen effect", "Effect that can crash the game. Off: safer", true);
+        G(cr, "bloodcut", "Blood decal cut", "Effect that can crash the game. Off: safer");
+        G(cr, "blooddecal", "Blood decal draw", "Effect that can crash the game. Off: safer");
+        G(cr, "ptfxhit", "Hit particles", "Effect that can crash the game. Off: safer");
         const string sh = ShaderPage;
         I(sh, "Pipelines being made now", "made when the game shows a new effect or model; stutter ends at 0",
             () => tail.FpsSeen ? tail.BeingMade.ToString("N0", Inv) : "-", () => !tail.FpsSeen ? 0 : tail.BeingMade > 0 ? 2 : 1);
         I(sh, "Draws waiting (per frame)", "draws without a ready pipeline are skipped: missing hair/objects",
             () => tail.FpsSeen ? tail.Dropped.ToString("N0", Inv) : "-", () => !tail.FpsSeen ? 0 : tail.Dropped > 0 ? 3 : 1);
+        L(sh, "pipewait", "Missing objects vs stutter", "Shader wait per frame (ms). Higher = fewer missing faces and objects, more hitches", 500f, 1000f, 2000f, 5000f);
         I(sh, "Pipelines compiled new", "built from scratch by the driver this run (the slow kind)",
             () => tail.Made.ToString("N0", Inv), () => tail.Made > 0 ? 2 : 0);
         I(sh, "Loaded from cache", "ready from earlier runs (fast)",
@@ -272,7 +282,9 @@ class Menu : Form
         // Balanced: screen probes, probes, reflections, shadows, AO and culling stay on (with them off the player glows
         // white at night); killfx off (GPU hang suspect). 12-01: the user's set (both 4 GB and 8 GB): RT character
         // skinning, world probe gather and depth of field back on (earlier note: probe gather off had fixed the night picture).
-        A(o, "Balanced preset", "clouds, fog, RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "fog" or "fogvol" or "cloudbake" or "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
+        // 12-02 (v0.2.8): world probe gather off again: with it on NPCs and the player get artifacts.
+        // 12-03: clouds, fog, ground fog and cloud data stay ON in Balanced (user's choice).
+        A(o, "Balanced preset", "RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "farshadow" or "rt" or "probegather" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
         foreach (var n in new[] { 1, 2, 3 })
         {
             ADyn(o, $"save_{n}", () => F("Save {0}", n), "stores the current set", () => { SaveFile(Slot(n)); Say(F("saved: {0}", n)); });
@@ -281,7 +293,13 @@ class Menu : Form
         pages = all.Select(x => x.Page).Distinct().ToArray();
         if (preview) return;
 
-        try { if (File.Exists(Auto)) LoadFile(Auto); } catch (Exception e) { Say(e.Message); }
+        try
+        {
+            if (File.Exists(Auto)) LoadFile(Auto);
+            else done.Add(ProbeGatherOff); // new state: the launcher's first skip set already has it off
+            if (migrated) Apply(); // rewrite skip.txt + modmenu.json once with the one-time change
+        }
+        catch (Exception e) { Say(e.Message); }
         if (Loc.FromOldWolfSettings(Local) is { Length: > 0 } launcherLang) lang = launcherLang;
         tail.Path = LogArg;
         timer.Tick += (_, _) => { try { Tick(); } catch (Exception e) { Say(e.Message); } Invalidate(); };
@@ -548,7 +566,7 @@ class Menu : Form
 
     void SaveFile(string f)
     {
-        var s = new Saved { En = lang == "en", Lang = lang };
+        var s = new Saved { En = lang == "en", Lang = lang, Done = done.ToList() };
         foreach (var x in all)
             if (x.IsGroup) { s.Skip[x.Key] = x.Off; s.Rate[x.Key] = x.Rate; }
             else if (x.Steps != null) s.Val[x.Key] = x.At;
@@ -569,6 +587,15 @@ class Menu : Form
         foreach (var x in all)
             if (x.IsGroup) { if (s.Rate.TryGetValue(x.Key, out var rt)) x.Rate = rt; else if (s.Skip.TryGetValue(x.Key, out var b)) x.Off = b; }
             else if (x.Steps != null && s.Val.TryGetValue(x.Key, out var n)) x.At = Math.Clamp(n, -1, x.Steps.Length - 1);
+        if (f != Auto) return;
+        foreach (var d in s.Done ?? new()) done.Add(d);
+        // v0.2.8: world probe gather on = artifacts on NPCs and the player (user 12-02); turn it off once for
+        // everyone who saved a state before. They can turn it back on; it stays as they set it afterwards.
+        if (done.Add(ProbeGatherOff) && all.FirstOrDefault(x => x.IsGroup && x.Key == "probegather") is { } pg)
+        {
+            pg.Off = true;
+            migrated = true;
+        }
     }
 
     void LoadSlot(int n)
