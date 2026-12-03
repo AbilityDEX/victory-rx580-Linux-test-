@@ -142,23 +142,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches (native kind 10 or emulated kind 11): one-dimensional.
-        uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
+        // Mesh dispatches (native kind 10 or emulated kind 11): the console
+        // supplies only X (e.g. (1593, 0, 0) for terrain/sand tessellation;
+        // Y and Z are unused/zero). Unfilled slots can have X above 65535.
+        uint x = src_args.Load(src_at);
+        if (x <= 65535u) {
+            asked = x;
+            uint max_g = (kind == 11) ? min(emu_cap, 65535u) : 65535u;
+            uint gx = min(x, max_g);
+            if (kind == 11 && gx == 0u) {
+                groups = uint3(0u, 0u, 0u);
+            } else {
+                cost = gx * 128u;
+                groups = uint3(gx, 1u, 1u);
+            }
         }
-        asked = g.x;
-        uint max_g = (kind == 11) ? min(emu_cap, 65535u) : 65535u;
-        g = uint3(min(g.x, max_g), min(g.y, 1u), min(g.z, 1u));
-        if (kind == 11 && (g.x == 0 || g.y == 0 || g.z == 0)) {
-            g = uint3(0, 0, 0);
-        }
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -3654,6 +3652,135 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(out[64..80], emu(5, 300));
         assert_eq!(out[80..83], [5, 1, 1], "a native mesh record");
         assert_eq!(batch::emu(1 << 16, 1), None);
+    }
+
+    /// Console 1D indirect mesh records (such as terrain/sand tessellation
+    /// `(1593, 0, 0)` or `(276, 0, 0)`) leave Y and Z zero; all three clamp
+    /// shaders (`SOURCE`, `batch::SOURCE`, `batch::SOURCE_8` including
+    /// `MESH_PACKED_KIND`) must emit `(X, 1, 1)` rather than dropping them.
+    #[test]
+    fn console_1d_mesh_records_x_zero_zero_dispatch_with_y1_z1() {
+        let Some(mut h) = WarpHarness::new() else {
+            return;
+        };
+        let pass4 = make_from(&h.device, batch::SOURCE).expect("batch::SOURCE must compile");
+        let pass8 = make_from(&h.device, batch::SOURCE_8).expect("batch::SOURCE_8 must compile");
+        let (src, src_ptr, src_gpu) = h.shared_buffer(256);
+        let (dst_native, dst_native_ptr, _) = h.shared_buffer(256);
+        let (dst_emu, dst_emu_ptr, _) = h.shared_buffer(512);
+        let (_budget, budget_ptr, budget_gpu) = h.shared_buffer(256);
+        let (_table4, table4_ptr, table4_gpu) = h.shared_buffer(batch::TABLE);
+        let (_table8, table8_ptr, table8_gpu) = h.shared_buffer(batch::TABLE);
+        let (back4, back4_ptr, _) = h.shared_buffer(1024);
+        let (back8, back8_ptr, _) = h.shared_buffer(1024);
+        let dst4 = h.default_uav(64 << 10);
+        let dst8 = h.default_uav(64 << 10);
+        // SAFETY: mapped buffers sized above, open command list.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            let s = std::slice::from_raw_parts_mut(src_ptr.cast::<u32>(), 64);
+            s.fill(0);
+            // 0: (1593, 0, 0) — terrain/sand tessellation pattern
+            s[0..3].copy_from_slice(&[1593, 0, 0]);
+            // 1: (276, 0, 0)
+            s[8..11].copy_from_slice(&[276, 0, 0]);
+            // 2: (0, 0, 0) — genuinely empty
+            s[16..19].copy_from_slice(&[0, 0, 0]);
+            // 3: (u32::MAX, 0, 0) — unfilled slot
+            s[24..27].copy_from_slice(&[u32::MAX, 0, 0]);
+
+            // 1a. Single/windowed native mesh (kind 10)
+            assert!(record_clamp_as(
+                &h.clamp,
+                &h.list,
+                (&dst_native, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src, 0),
+                None,
+                (10, 32, 4),
+                false,
+            ));
+            // 1b. Single/windowed emulated mesh (kind 11, cap 809)
+            assert!(record_clamp_emu(
+                &h.clamp,
+                &h.list,
+                (&dst_emu, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src, 0),
+                None,
+                (EMU_MESH_KIND, 32, 4),
+                2,
+                (384, 809),
+            ));
+
+            // 2. 4-source batch::SOURCE (native kind 10 + emulated kind 11; each slot is 64 B)
+            batch::record(&pass4, &h.list, (&dst4, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table4_gpu);
+            let mut t4 = batch::Table::new(table4_ptr, 0, [1, 0, 0, 0]);
+            let last = batch::emu(384, 809).unwrap();
+            assert_eq!(t4.place(1, 0, 10), Some(0));       // (1593, 0, 0) native
+            assert_eq!(t4.place(1, 32, 10), Some(64));     // (276, 0, 0) native
+            assert_eq!(t4.place(1, 64, 10), Some(128));    // (0, 0, 0) native
+            assert_eq!(t4.place(1, 96, 10), Some(192));    // (u32::MAX, 0, 0) native
+            assert_eq!(t4.place_emu(1, 0, EMU_MESH_KIND, last), Some(256));  // (1593, 0, 0) emu -> 809
+            assert_eq!(t4.place_emu(1, 32, EMU_MESH_KIND, last), Some(320)); // (276, 0, 0) emu -> 276
+            h.list.ResourceBarrier(&[transition(&dst4, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            h.list.CopyBufferRegion(&back4, 0, &dst4, 0, 512);
+
+            // 3. 8-source batch::SOURCE_8 (native 10, emu 11, packed 12; each slot is 64 B)
+            batch::record8(&pass8, &h.list, (&dst8, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 8], table8_gpu);
+            let mut t8 = batch::Table::new8(table8_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0]);
+            t8.set_mesh_scratch(0x1_0000_0000, 32 << 20);
+            assert_eq!(t8.place(1, 0, 10), Some(0));       // (1593, 0, 0) native
+            assert_eq!(t8.place_emu(1, 32, EMU_MESH_KIND, last), Some(64)); // (276, 0, 0) emu
+            // (276, 0, 0) packed (kind 12): 384 verts, 16 blocks/group (4 KiB/group)
+            assert_eq!(t8.place_mesh_packed(1, 32, 384, 16, true), Some(128));
+            // (0, 0, 0) packed (kind 12): must emit 0 instances
+            assert_eq!(t8.place_mesh_packed(1, 64, 384, 16, false), Some(192));
+            h.list.ResourceBarrier(&[transition(&dst8, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            h.list.CopyBufferRegion(&back8, 0, &dst8, 0, 512);
+        }
+        h.submit_and_wait();
+
+        // SAFETY: GPU finished writing all readback buffers.
+        let (out_native, out_emu, out4, out8) = unsafe {
+            (
+                std::slice::from_raw_parts(dst_native_ptr.cast::<u32>(), 32),
+                std::slice::from_raw_parts(dst_emu_ptr.cast::<u32>(), 64),
+                std::slice::from_raw_parts(back4_ptr.cast::<u32>(), 128),
+                std::slice::from_raw_parts(back8_ptr.cast::<u32>(), 128),
+            )
+        };
+        let emu = |n: u32| [n, u32::from(n > 0), u32::from(n > 0), 0, 192, n, 0, 0, 384, n, 0, 0, 384, n, 0, 0];
+
+        // 1a. indirect::SOURCE native
+        assert_eq!(&out_native[0..3], &[1593, 1, 1], "native SOURCE (1593,0,0) -> (1593,1,1)");
+        assert_eq!(&out_native[8..11], &[276, 1, 1], "native SOURCE (276,0,0) -> (276,1,1)");
+        assert_eq!(&out_native[16..19], &[0, 1, 1], "native SOURCE (0,0,0) -> (0,1,1)");
+        assert_eq!(&out_native[24..27], &[0, 0, 0], "native SOURCE (u32::MAX,0,0) zeroed");
+
+        // 1b. indirect::SOURCE emulated
+        assert_eq!(&out_emu[0..16], &emu(809), "emu SOURCE (1593,0,0) clamped to cap 809 with y=1,z=1");
+        assert_eq!(&out_emu[16..32], &emu(276), "emu SOURCE (276,0,0) -> 276 with y=1,z=1");
+        assert_eq!(&out_emu[32..48], &emu(0), "emu SOURCE (0,0,0) stays empty");
+        assert_eq!(&out_emu[48..64], &emu(0), "emu SOURCE (u32::MAX,0,0) zeroed");
+
+        // 2. batch::SOURCE (each job slot is 16 u32s = 64 bytes)
+        assert_eq!(&out4[0..3], &[1593, 1, 1], "batch4 native (1593,0,0) -> (1593,1,1)");
+        assert_eq!(&out4[16..19], &[276, 1, 1], "batch4 native (276,0,0) -> (276,1,1)");
+        assert_eq!(&out4[32..35], &[0, 1, 1], "batch4 native (0,0,0) -> (0,1,1)");
+        assert_eq!(&out4[48..51], &[0, 0, 0], "batch4 native (u32::MAX,0,0) zeroed");
+        assert_eq!(&out4[64..80], &emu(809), "batch4 emu (1593,0,0) -> 809");
+        assert_eq!(&out4[80..96], &emu(276), "batch4 emu (276,0,0) -> 276");
+
+        // 3. batch::SOURCE_8
+        assert_eq!(&out8[0..3], &[1593, 1, 1], "batch8 native (1593,0,0) -> (1593,1,1)");
+        assert_eq!(&out8[16..32], &emu(276), "batch8 emu (276,0,0) -> 276");
+        // packed record at slot 2 (byte offset 128, u32 index 32): [addr_lo, addr_hi, gx, gy, gz, pad, addr_lo, addr_hi, verts, instances, 0, 0]
+        assert_eq!(&out8[34..37], &[276, 1, 1], "batch8 packed (276,0,0) dispatch -> (276,1,1)");
+        assert_eq!(&out8[40..42], &[384, 276], "batch8 packed (276,0,0) draw -> 384 verts, 276 instances");
+        // packed (0,0,0) at slot 3 (byte offset 192, u32 index 48)
+        assert_eq!(&out8[50..53], &[0, 0, 0], "batch8 packed (0,0,0) dispatch stays empty");
+        assert_eq!(&out8[56..58], &[384, 0], "batch8 packed (0,0,0) draw -> 0 instances");
     }
 
     /// What clamps of a frame cost on the card one by one and in batches

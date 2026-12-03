@@ -41,6 +41,21 @@ const BASE_H: u32 = 148;
 /// Screen margin from the top-left corner in physical pixels.
 const PANEL_POS: u32 = 8;
 
+/// Top-centre "shaders loading" banner logical canvas dimensions (1x at <=1600p, 2x at 4K).
+/// The visible yellow-bordered pill shrinks tightly to the single-line text inside this canvas.
+const BANNER_W: u32 = 360;
+const BANNER_H: u32 = 19;
+/// Screen margin from the top edge for the loading banner in logical pixels.
+const BANNER_TOP: u32 = 8;
+/// Show banner after pending pipeline count stays > 0 for at least this long.
+const BANNER_SHOW_DELAY: Duration = Duration::from_secs(1);
+/// Hide banner after pending pipeline count stays 0 for at least this long.
+const BANNER_HIDE_DELAY: Duration = Duration::from_secs(10);
+/// After the banner hides, re-show only if a later burst exceeds this count.
+const BANNER_RESHOW_THRESHOLD: u64 = 50;
+/// High-contrast dark backdrop for the loading banner.
+const BANNER_BG: [u8; 4] = [12, 14, 18, 226];
+
 /// How many recent frames the live frame-time graph keeps.
 const HISTORY: usize = 128;
 
@@ -69,6 +84,13 @@ const RED: [u8; 4] = [242, 76, 66, 255];
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+}
+
+/// Whether the top-centre shader loading banner is enabled
+/// (`VICTORY_LOADING_BANNER=1` default on, `0` = off).
+fn banner_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOADING_BANNER").is_none_or(|v| v != "0"))
 }
 
 /// Whether it is shown now.
@@ -137,6 +159,9 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
         b':' => [0, 0b00100, 0b00100, 0, 0b00100, 0b00100, 0],
+        b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        b')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        b',' => [0, 0, 0, 0, 0, 0b00100, 0b01000],
         b' ' => [0; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
     }
@@ -810,10 +835,12 @@ impl BlendQuad {
     }
 }
 
-/// The buffers of a box that size and format.
+/// The buffers of an overlay box of a given logical size, scale, and format.
 struct Buffers {
     format: DXGI_FORMAT,
     scale: u32,
+    base_w: u32,
+    base_h: u32,
     pitch: u32,
     rgba_pitch: u32,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
@@ -832,7 +859,17 @@ unsafe impl Send for Buffers {}
 
 impl Buffers {
     fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+        Self::new_sized(host, format, scale, BASE_W, BASE_H)
+    }
+
+    fn new_sized(
+        host: &Host,
+        format: DXGI_FORMAT,
+        scale: u32,
+        base_w: u32,
+        base_h: u32,
+    ) -> Option<Buffers> {
+        let (width, height) = (base_w * scale, base_h * scale);
         let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
         let rgba_pitch = (width * 4).next_multiple_of(256);
         let bytes = u64::from(pitch.max(rgba_pitch)) * u64::from(height);
@@ -862,6 +899,8 @@ impl Buffers {
         Some(Buffers {
             format,
             scale,
+            base_w,
+            base_h,
             pitch,
             rgba_pitch,
             uploads,
@@ -873,8 +912,11 @@ impl Buffers {
         })
     }
 
-    fn write(&mut self, snap: &Snapshot) {
-        let canvas = paint_hud(snap);
+    fn dims(&self) -> (u32, u32) {
+        (self.base_w * self.scale, self.base_h * self.scale)
+    }
+
+    fn write_canvas(&mut self, canvas: &Canvas) {
         let picture = if self.blend.is_some() {
             canvas.pack_rgba(self.scale, self.rgba_pitch as usize)
         } else {
@@ -884,6 +926,343 @@ impl Buffers {
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
         self.fresh = true;
+    }
+
+    fn write(&mut self, snap: &Snapshot) {
+        let canvas = paint_hud(snap);
+        self.write_canvas(&canvas);
+    }
+
+    /// Blits this overlay onto `back` (which starts and ends in `COPY_DEST`) at `(x0, y0)`.
+    fn draw_at(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        (x0, y0): (u32, u32),
+    ) {
+        let (w, h) = self.dims();
+        let list = &list.list;
+        // SAFETY: an open list and live resources; the box lies within both.
+        unsafe {
+            if let Some(quad) = self.blend.as_ref() {
+                if std::mem::take(&mut self.fresh) {
+                    list.ResourceBarrier(&[transition(
+                        &quad.tex,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&self.uploads[self.turn].0),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    Width: w,
+                                    Height: h,
+                                    Depth: 1,
+                                    RowPitch: self.rgba_pitch,
+                                },
+                            },
+                        },
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&quad.tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    list.ResourceBarrier(&[transition(
+                        &quad.tex,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                let x1 = (x0 + w).min(width);
+                let y1 = (y0 + h).min(height);
+                if x1 > x0 && y1 > y0 {
+                    list.ResourceBarrier(&[transition(
+                        back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                    let rtv = host.rtv(Some(back), None);
+                    list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                    list.SetDescriptorHeaps(&[Some(quad.srv_heap.clone())]);
+                    list.SetGraphicsRootSignature(&quad.root);
+                    list.SetPipelineState(&quad.pso);
+                    list.SetGraphicsRootDescriptorTable(0, quad.srv_heap.GetGPUDescriptorHandleForHeapStart());
+                    list.IASetPrimitiveTopology(
+                        windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                    );
+                    list.RSSetViewports(&[D3D12_VIEWPORT {
+                        TopLeftX: x0 as f32,
+                        TopLeftY: y0 as f32,
+                        Width: w as f32,
+                        Height: h as f32,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]);
+                    list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                        left: x0 as i32,
+                        top: y0 as i32,
+                        right: x1 as i32,
+                        bottom: y1 as i32,
+                    }]);
+                    list.DrawInstanced(3, 1, 0, 0);
+                    list.ResourceBarrier(&[transition(
+                        back,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            } else {
+                if std::mem::take(&mut self.fresh) {
+                    if self.uploaded {
+                        list.ResourceBarrier(&[transition(
+                            &self.card,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                    }
+                    list.CopyResource(&self.card, &self.uploads[self.turn].0);
+                    list.ResourceBarrier(&[transition(
+                        &self.card,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    self.uploaded = true;
+                }
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.card),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: self.format,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: self.pitch,
+                            },
+                        },
+                    },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let rw = w.min(width.saturating_sub(x0));
+                let rh = h.min(height.saturating_sub(y0));
+                if rw > 0 && rh > 0 {
+                    let part = D3D12_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: rw,
+                        bottom: rh,
+                        back: 1,
+                    };
+                    list.CopyTextureRegion(&to, x0, y0, 0, &from, Some(&part));
+                }
+            }
+        }
+    }
+}
+
+/// Formats `n` with ASCII thousands commas (`1234` -> `"1,234"`).
+fn format_thousands(n: u64) -> String {
+    let raw = n.to_string();
+    let len = raw.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Paints the compact single-line top-centre "shaders loading" banner onto a
+/// logical `BANNER_W x BANNER_H` canvas with the yellow-bordered box fitted
+/// tightly to the text width (transparent outside the box).
+fn paint_loading_banner(pending: u64) -> Canvas {
+    let mut c = Canvas::new(BANNER_W, BANNER_H, [0, 0, 0, 0]);
+    let line = format!(
+        "Shaders loading ({} left) - picture may look broken",
+        format_thousands(pending)
+    );
+    let text_w = |s: &str, px: u32| -> u32 {
+        let n = s.len() as u32;
+        if n == 0 { 0 } else { n * (GLYPH.0 + 1) * px - px }
+    };
+    let tw = text_w(&line, 1);
+    let box_w = (tw + 16).min(BANNER_W);
+    let box_x = BANNER_W.saturating_sub(box_w) / 2;
+    c.rect(box_x, 0, box_w, BANNER_H, BANNER_BG);
+    c.border(box_x, 0, box_w, BANNER_H, YELLOW);
+    let tx = box_x + box_w.saturating_sub(tw) / 2;
+    let ty = BANNER_H.saturating_sub(GLYPH.1) / 2;
+    c.text(tx, ty, 1, YELLOW, &line);
+    c
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BannerTransition {
+    Shown,
+    Hidden,
+}
+
+/// Pure hysteresis state machine for the top-centre shader loading banner.
+struct LoadingBannerState {
+    started: Instant,
+    visible: bool,
+    shown_once: bool,
+    nonzero_since: Option<Instant>,
+    zero_since: Option<Instant>,
+}
+
+impl LoadingBannerState {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            visible: false,
+            shown_once: false,
+            nonzero_since: None,
+            zero_since: None,
+        }
+    }
+
+    fn update(&mut self, now: Instant, count: u64) -> Option<BannerTransition> {
+        if !self.visible {
+            if !self.shown_once {
+                if count > 0 {
+                    let since = *self.nonzero_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= BANNER_SHOW_DELAY {
+                        self.visible = true;
+                        self.shown_once = true;
+                        self.nonzero_since = None;
+                        self.zero_since = None;
+                        return Some(BannerTransition::Shown);
+                    }
+                } else {
+                    self.nonzero_since = None;
+                }
+            } else if count > BANNER_RESHOW_THRESHOLD {
+                self.visible = true;
+                self.zero_since = None;
+                return Some(BannerTransition::Shown);
+            }
+        } else if count == 0 {
+            let since = *self.zero_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= BANNER_HIDE_DELAY {
+                self.visible = false;
+                self.zero_since = None;
+                return Some(BannerTransition::Hidden);
+            }
+        } else {
+            self.zero_since = None;
+        }
+        None
+    }
+}
+
+/// Top-centre "shaders still loading" overlay, independent of `VICTORY_PANEL`.
+struct LoadingBanner {
+    state: LoadingBannerState,
+    last_paint: Option<Instant>,
+    last_count: u64,
+    buffers: Option<Buffers>,
+    failed: bool,
+}
+
+impl LoadingBanner {
+    fn new(now: Instant) -> Self {
+        Self {
+            state: LoadingBannerState::new(now),
+            last_paint: None,
+            last_count: u64::MAX,
+            buffers: None,
+            failed: false,
+        }
+    }
+
+    fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) {
+        if !banner_enabled() || self.failed {
+            return;
+        }
+        // Single lock-free atomic load of pipelines queued + currently compiling.
+        let count = crate::pipeline::making();
+        let now = Instant::now();
+        let transition = self.state.update(now, count);
+        match transition {
+            Some(BannerTransition::Shown) => {
+                tracing::info!(
+                    pending = count,
+                    elapsed_s = format_args!("{:.1}", now.saturating_duration_since(self.state.started).as_secs_f64()),
+                    "shaders still loading banner shown (VICTORY_LOADING_BANNER=0 to disable)"
+                );
+            }
+            Some(BannerTransition::Hidden) => {
+                tracing::info!(
+                    pending = count,
+                    elapsed_s = format_args!("{:.1}", now.saturating_duration_since(self.state.started).as_secs_f64()),
+                    "shaders still loading banner hidden"
+                );
+            }
+            None => {}
+        }
+        if !self.state.visible {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let scale = scale(height);
+        let mut need_paint = transition == Some(BannerTransition::Shown);
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            if let Some(old) = self.buffers.take() {
+                let (ow, oh) = old.dims();
+                let est = u64::from(ow) * u64::from(oh) * 4 * 3;
+                PANEL_FORGOTTEN[0].fetch_add(1, Ordering::Relaxed);
+                PANEL_FORGOTTEN[1].fetch_add(est, Ordering::Relaxed);
+                std::mem::forget(old);
+            }
+            self.buffers = Buffers::new_sized(host, format, scale, BANNER_W, BANNER_H);
+            self.failed = self.buffers.is_none();
+            need_paint = true;
+        }
+        let Some(buffers) = &mut self.buffers else { return };
+        if !need_paint && count != self.last_count {
+            let due = self
+                .last_paint
+                .is_none_or(|t| now.saturating_duration_since(t) >= EVERY || count == 0);
+            if due {
+                need_paint = true;
+            }
+        }
+        if need_paint {
+            let canvas = paint_loading_banner(count);
+            buffers.write_canvas(&canvas);
+            self.last_count = count;
+            self.last_paint = Some(now);
+        }
+        let (w, _) = buffers.dims();
+        let x0 = width.saturating_sub(w) / 2;
+        let y0 = BANNER_TOP * scale;
+        buffers.draw_at(host, list, back, (width, height), (x0, y0));
     }
 }
 
@@ -903,6 +1282,7 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    banner: LoadingBanner,
 }
 
 impl Panel {
@@ -922,6 +1302,7 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            banner: LoadingBanner::new(now),
         }
     }
 
@@ -1039,7 +1420,9 @@ impl Panel {
         Some([x0, y0, (x0 + w).min(self.last_size.0), (y0 + h).min(self.last_size.1)])
     }
 
-    /// Draws the semi-transparent HUD onto `back` (which starts and ends in `COPY_DEST`).
+    /// Draws the semi-transparent HUD (when `VICTORY_PANEL` is active) and the
+    /// top-centre shader loading banner (when pending pipelines > 0) onto `back`
+    /// (which starts and ends in `COPY_DEST`).
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -1049,169 +1432,39 @@ impl Panel {
         format: DXGI_FORMAT,
     ) {
         self.last_size = (width, height);
-        if !shown().load(Ordering::Relaxed) || self.failed {
-            return;
-        }
-        let Some(snap) = self.snap.as_ref() else {
-            return;
-        };
-        let began = Instant::now();
-        // Not the title's: the frame recorder leaves it out.
-        #[cfg(feature = "diagnostics")]
-        let _ours = crate::replay::record::unrecorded();
-        let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            if let Some(old) = self.buffers.take() {
-                let (ow, oh) = size(old.scale);
-                let est = u64::from(ow) * u64::from(oh) * 4 * 3;
-                PANEL_FORGOTTEN[0].fetch_add(1, Ordering::Relaxed);
-                PANEL_FORGOTTEN[1].fetch_add(est, Ordering::Relaxed);
-                std::mem::forget(old);
+        if shown().load(Ordering::Relaxed)
+            && !self.failed
+            && let Some(snap) = self.snap.as_ref()
+        {
+            let began = Instant::now();
+            // Not the title's: the frame recorder leaves it out.
+            #[cfg(feature = "diagnostics")]
+            let _ours = crate::replay::record::unrecorded();
+            let scale = scale(height);
+            if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+                // (What the card may still read stays: a picture's size changes once or twice in a run.)
+                if let Some(old) = self.buffers.take() {
+                    let (ow, oh) = old.dims();
+                    let est = u64::from(ow) * u64::from(oh) * 4 * 3;
+                    PANEL_FORGOTTEN[0].fetch_add(1, Ordering::Relaxed);
+                    PANEL_FORGOTTEN[1].fetch_add(est, Ordering::Relaxed);
+                    std::mem::forget(old);
+                }
+                self.buffers = Buffers::new(host, format, scale);
+                self.failed = self.buffers.is_none();
+                self.changed = true;
             }
-            self.buffers = Buffers::new(host, format, scale);
-            self.failed = self.buffers.is_none();
-            self.changed = true;
-        }
-        let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(snap);
-        }
-        let (w, h) = size(scale);
-        let list = &list.list;
-        // SAFETY: an open list and live resources; the box lies within both.
-        unsafe {
-            if let Some(quad) = buffers.blend.as_ref() {
-                if std::mem::take(&mut buffers.fresh) {
-                    list.ResourceBarrier(&[transition(
-                        &quad.tex,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&buffers.uploads[buffers.turn].0),
-                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                                Offset: 0,
-                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                                    Width: w,
-                                    Height: h,
-                                    Depth: 1,
-                                    RowPitch: buffers.rgba_pitch,
-                                },
-                            },
-                        },
-                    };
-                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&quad.tex),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                    };
-                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                    list.ResourceBarrier(&[transition(
-                        &quad.tex,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                    )]);
+            if let Some(buffers) = &mut self.buffers {
+                if std::mem::take(&mut self.changed) {
+                    buffers.write(snap);
                 }
                 let x0 = PANEL_POS * scale;
                 let y0 = PANEL_POS * scale;
-                let x1 = (x0 + w).min(width);
-                let y1 = (y0 + h).min(height);
-                if x1 > x0 && y1 > y0 {
-                    list.ResourceBarrier(&[transition(
-                        back,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    )]);
-                    let rtv = host.rtv(Some(back), None);
-                    list.OMSetRenderTargets(1, Some(&rtv), false, None);
-                    list.SetDescriptorHeaps(&[Some(quad.srv_heap.clone())]);
-                    list.SetGraphicsRootSignature(&quad.root);
-                    list.SetPipelineState(&quad.pso);
-                    list.SetGraphicsRootDescriptorTable(0, quad.srv_heap.GetGPUDescriptorHandleForHeapStart());
-                    list.IASetPrimitiveTopology(
-                        windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                    );
-                    list.RSSetViewports(&[D3D12_VIEWPORT {
-                        TopLeftX: x0 as f32,
-                        TopLeftY: y0 as f32,
-                        Width: w as f32,
-                        Height: h as f32,
-                        MaxDepth: 1.0,
-                        ..Default::default()
-                    }]);
-                    list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
-                        left: x0 as i32,
-                        top: y0 as i32,
-                        right: x1 as i32,
-                        bottom: y1 as i32,
-                    }]);
-                    list.DrawInstanced(3, 1, 0, 0);
-                    list.ResourceBarrier(&[transition(
-                        back,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
-            } else {
-                if std::mem::take(&mut buffers.fresh) {
-                    if buffers.uploaded {
-                        list.ResourceBarrier(&[transition(
-                            &buffers.card,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        )]);
-                    }
-                    list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                    list.ResourceBarrier(&[transition(
-                        &buffers.card,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
-                    buffers.uploaded = true;
-                }
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&buffers.card),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0,
-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: format,
-                                Width: w,
-                                Height: h,
-                                Depth: 1,
-                                RowPitch: buffers.pitch,
-                            },
-                        },
-                    },
-                };
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(back),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let x0 = PANEL_POS * scale;
-                let y0 = PANEL_POS * scale;
-                let rw = w.min(width.saturating_sub(x0));
-                let rh = h.min(height.saturating_sub(y0));
-                if rw > 0 && rh > 0 {
-                    let part = D3D12_BOX {
-                        left: 0,
-                        top: 0,
-                        front: 0,
-                        right: rw,
-                        bottom: rh,
-                        back: 1,
-                    };
-                    list.CopyTextureRegion(&to, x0, y0, 0, &from, Some(&part));
-                }
+                buffers.draw_at(host, list, back, (width, height), (x0, y0));
             }
+            self.cost += began.elapsed();
         }
-        self.cost += began.elapsed();
+        self.banner.draw(host, list, back, (width, height), format);
     }
 }
 
@@ -1219,10 +1472,10 @@ impl Panel {
 mod tests {
     use super::*;
 
-    /// Every character the HUD uses has its own picture, and no two look alike.
+    /// Every character the HUD and loading banner use has its own picture, and no two look alike.
     #[test]
     fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-|%: ").collect();
+        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-|%:(), ").collect();
         for (i, a) in used.iter().enumerate() {
             assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
             assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
@@ -1230,6 +1483,99 @@ mod tests {
                 assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
             }
         }
+    }
+
+    #[test]
+    fn loading_banner_formats_and_paints_cleanly() {
+        assert_eq!(format_thousands(0), "0");
+        assert_eq!(format_thousands(42), "42");
+        assert_eq!(format_thousands(999), "999");
+        assert_eq!(format_thousands(1_000), "1,000");
+        assert_eq!(format_thousands(1_234), "1,234");
+        assert_eq!(format_thousands(12_345), "12,345");
+        assert_eq!(format_thousands(1_234_567), "1,234,567");
+
+        let canvas = paint_loading_banner(1_234);
+        assert_eq!((canvas.w as u32, canvas.h as u32), (BANNER_W, BANNER_H));
+        // Compact single-line pill must fit cleanly at 1280x720 with wide margin from top-left HUD (x = 8..288).
+        let line = "Shaders loading (1,234 left) - picture may look broken";
+        let expected_box_w = ((line.len() as u32) * (GLYPH.0 + 1) - 1 + 16).min(BANNER_W);
+        let expected_box_x = BANNER_W.saturating_sub(expected_box_w) / 2;
+        assert!(expected_box_w < BANNER_W, "pill should fit tightly inside canvas");
+        let x0_720p = 1280u32.saturating_sub(BANNER_W) / 2;
+        assert!(x0_720p > PANEL_POS + BASE_W, "banner x0={x0_720p} overlaps top-left panel");
+        for scale in [1u32, 2] {
+            let w = BANNER_W * scale;
+            let h = BANNER_H * scale;
+            let pitch = (w * 4).next_multiple_of(256) as usize;
+            let packed = canvas.pack_rgba(scale, pitch);
+            assert_eq!(packed.len(), pitch * h as usize);
+            // Outside the fitted box is transparent; box border is yellow.
+            assert_eq!(packed[3], 0, "margin outside fitted pill should be transparent");
+            let bx = (expected_box_x * scale * 4) as usize;
+            assert_eq!(&packed[bx..bx + 4], &YELLOW);
+        }
+    }
+
+    #[test]
+    fn loading_banner_hysteresis_state_machine() {
+        let t0 = Instant::now();
+        let mut s = LoadingBannerState::new(t0);
+        assert!(!s.visible);
+
+        // Brief blip < 1s must not show.
+        assert_eq!(s.update(t0, 10), None);
+        assert_eq!(s.update(t0 + Duration::from_millis(900), 10), None);
+        assert!(!s.visible);
+        // Dropping to 0 resets the 1s timer.
+        assert_eq!(s.update(t0 + Duration::from_millis(950), 0), None);
+        assert_eq!(s.update(t0 + Duration::from_millis(1200), 10), None);
+        assert_eq!(s.update(t0 + Duration::from_millis(2100), 10), None);
+        assert!(!s.visible);
+
+        // Sustained > 0 for >= 1s shows the banner.
+        assert_eq!(
+            s.update(t0 + Duration::from_millis(2200), 1234),
+            Some(BannerTransition::Shown)
+        );
+        assert!(s.visible);
+
+        // Staying at 0 for < 10s keeps it visible.
+        assert_eq!(s.update(t0 + Duration::from_secs(5), 0), None);
+        assert_eq!(s.update(t0 + Duration::from_secs(14), 0), None);
+        assert!(s.visible);
+        // A single pipeline resets the 10s hide timer.
+        assert_eq!(s.update(t0 + Duration::from_secs(14) + Duration::from_millis(500), 1), None);
+        assert_eq!(s.update(t0 + Duration::from_secs(15), 0), None);
+        assert_eq!(s.update(t0 + Duration::from_secs(24), 0), None);
+        assert!(s.visible);
+
+        // Reaching 10s continuously at 0 hides it.
+        assert_eq!(
+            s.update(t0 + Duration::from_secs(25), 0),
+            Some(BannerTransition::Hidden)
+        );
+        assert!(!s.visible);
+
+        // Small post-load compilation bursts (<= 50) must NOT blink the banner back on.
+        assert_eq!(s.update(t0 + Duration::from_secs(30), 1), None);
+        assert_eq!(s.update(t0 + Duration::from_secs(35), 50), None);
+        assert!(!s.visible);
+
+        // A large burst (> 50) re-shows the banner, and it again waits 10s at 0 to hide.
+        assert_eq!(
+            s.update(t0 + Duration::from_secs(40), 51),
+            Some(BannerTransition::Shown)
+        );
+        assert!(s.visible);
+        assert_eq!(s.update(t0 + Duration::from_secs(41), 0), None);
+        assert_eq!(s.update(t0 + Duration::from_secs(50), 0), None);
+        assert!(s.visible);
+        assert_eq!(
+            s.update(t0 + Duration::from_secs(51), 0),
+            Some(BannerTransition::Hidden)
+        );
+        assert!(!s.visible);
     }
 
     #[test]

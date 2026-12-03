@@ -125,6 +125,32 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after upstream
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    if emulate_mesh()
+        && host_max_wave() == 32
+        && let StageIo::Ms(ms) = &parts.native.io
+    {
+        if !mesh_fast_on() && !mesh_full_on() {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "emulated mesh disabled (VICTORY_MESH_FAST=0 and VICTORY_MESH_FULL=0)",
+            });
+        }
+        let barrierless_lds = parts.native.wave64
+            && ms.lds_bytes > 0
+            && ms.threads <= 64
+            && !parts
+                .p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "s_barrier");
+        if barrierless_lds && !mesh_full_on() {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "barrier-less intra-wave LDS mesh shader refused (VICTORY_MESH_FULL=0)",
+            });
+        }
+    }
     let mut bad = HashMap::new();
     loop {
         match Lower::new(parts, &bad).run(counted) {
@@ -1290,13 +1316,15 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool], threads: 
     // In all four cases, group barriers at the region's entry and exit keep exact
     // Wave64 LDS ordering without any barrier inside a lane branch.
     let flags_on = std::env::var_os("VICTORY_LDS_FLAGS").is_none_or(|v| v != "0");
+    let regions_on = lds_regions_enabled();
     let mut bad_blocks = Vec::new();
     for r in (0..n).filter(|&r| reads[r] && writes[r]).collect::<Vec<_>>() {
         let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
         let safe = (flags_on && lds_flag_region(p, st, &blocks))
-            || lds_disjoint_region(p, st, &blocks)
-            || lds_single_lane_region(p, st, &blocks, threads)
-            || lds_atomic_cas_region(p, &blocks, threads);
+            || (regions_on
+                && (lds_disjoint_region(p, st, &blocks)
+                    || lds_single_lane_region(p, st, &blocks, threads)
+                    || lds_atomic_cas_region(p, &blocks, threads)));
         if !safe {
             for &b in &blocks {
                 if p.blocks[b].insts.iter().any(|i| {
@@ -1324,6 +1352,13 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool], threads: 
         }
     }
     Ok(meet)
+}
+
+/// Whether T23's LDS region relaxations (`lds_disjoint_region`,
+/// `lds_single_lane_region`, `lds_atomic_cas_region`) are enabled
+/// (`VICTORY_LDS_REGIONS=0` disables; default ON).
+pub(super) fn lds_regions_enabled() -> bool {
+    std::env::var_os("VICTORY_LDS_REGIONS").is_none_or(|v| v != "0")
 }
 
 /// Whether every LDS read in `blocks` accesses byte ranges statically
@@ -2272,6 +2307,79 @@ pub(super) fn mesh_force_wave32() -> bool {
     MESH_FORCE_WAVE32.get()
 }
 
+/// Emulated-barycentrics semantic name (credit: GabrieelDuart, `GabeGTA6` `da2af1f`).
+pub const EMULATED_BARYCENTRICS: &str = "VICTORYBARY";
+/// Prefix of emulated per-corner inputs (`VICTORYV1_<NAME>`, `VICTORYV2_<NAME>`).
+pub const EMULATED_CORNER: &str = "VICTORYV";
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_MESH_FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_MESH_FULL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_MESH_OOB_CULL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_PASCAL_BARY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether wave32 emulated mesh shaders try the `GabeGTA6` wave-independent fast path
+/// first (`VICTORY_MESH_FAST=0` disables it so every emulated MS uses full wave32 lowering;
+/// default ON).
+pub fn mesh_fast_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_FAST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_FAST").is_none_or(|v| v != "0"))
+}
+
+/// Whether wave32 emulated mesh shaders that fail the fast path fall back to full
+/// wave64->wave32 lowering (`VICTORY_MESH_FULL=0` refuses them instead for A/B isolation;
+/// default ON).
+pub fn mesh_full_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_FULL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_FULL").is_none_or(|v| v != "0"))
+}
+
+/// Whether wave32 emulated mesh shaders cull primitives with out-of-range 9-bit corner
+/// vertex indices in `emit_indices` (`VICTORY_MESH_OOB_CULL=0` disables it for A/B;
+/// default ON).
+pub fn mesh_oob_cull_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_OOB_CULL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_OOB_CULL").is_none_or(|v| v != "0"))
+}
+
+/// Whether hosts without hardware `SV_Barycentrics` emulate barycentrics and
+/// `attributeAtVertex` via `VICTORYBARY` + `VICTORYV1_*`/`VICTORYV2_*` inputs
+/// written by the emulated-mesh pass-through VS (credit: GabrieelDuart, `GabeGTA6`
+/// `da2af1f`; `VICTORY_PASCAL_BARY=1`, default OFF).
+pub fn pascal_bary_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PASCAL_BARY.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PASCAL_BARY").is_some_and(|v| v == "1"))
+}
+
+/// Whether this translation emulates barycentrics via `VICTORYBARY` / `VICTORYV*`
+/// (only when hardware lacks `SV_Barycentrics` and `VICTORY_PASCAL_BARY=1`).
+fn emulate_pascal_bary() -> bool {
+    !barycentrics_supported() && pascal_bary_on()
+}
+
+/// Whether pixel shaders have working barycentrics (native hardware or Pascal emulation).
+fn has_barycentrics() -> bool {
+    barycentrics_supported() || pascal_bary_on()
+}
+
 /// Runs `f` while lowering a wave64 compute program folded onto 32-lane waves
 /// ([`crate::fold`]: two console lanes per host lane).
 pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
@@ -2411,6 +2519,91 @@ fn own_bits_on() -> bool {
 pub fn table_slot_words() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_SLOT_WORDS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the wave32 `dpp()` `row_mask` console-lane fix is enabled
+/// (`VICTORY_W32_DPP_ROWMASK_FIX=0` disables; default ON on wave32).
+pub(super) fn w32_dpp_rowmask_fix_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_DPP_ROWMASK_FIX.get() {
+        return on;
+    }
+    std::env::var_os("VICTORY_W32_DPP_ROWMASK_FIX").is_none_or(|v| v != "0")
+}
+
+/// Whether non-uniform `v_readfirstlane_b32` forces cross-half exchange on wave32 hosts
+/// (`VICTORY_W32_FIRSTLANE_FIX=0` disables; default ON on wave32).
+pub(super) fn w32_firstlane_fix_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_W32_FIRSTLANE_FIX.get() {
+        return on;
+    }
+    std::env::var_os("VICTORY_W32_FIRSTLANE_FIX").is_none_or(|v| v != "0")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_W32_DPP_ROWMASK_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_W32_FIRSTLANE_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `p` contains a non-waterfall `v_readfirstlane_b32` whose VGPR source is not
+/// provably wave-uniform across all 64 console lanes. Without `exchange`, a console wave64
+/// shader split across two 32-lane host waves would otherwise read lane 0 in the lower half
+/// and lane 32 in the upper half.
+fn has_nonuniform_readfirstlane(x: &Parts<'_>, p: &Program) -> bool {
+    let mut candidate = false;
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            if inst.name() != "v_readfirstlane_b32" {
+                continue;
+            }
+            if inst
+                .writes
+                .first()
+                .is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+            {
+                continue;
+            }
+            if let Fields::Valu(v) = &inst.fields
+                && matches!(v.src.first(), Some(Operand::Vector { .. }))
+            {
+                candidate = true;
+                break;
+            }
+        }
+        if candidate {
+            break;
+        }
+    }
+    if !candidate {
+        return false;
+    }
+    let Some(all) = all_lane_blocks(x.st) else {
+        return true;
+    };
+    let uni = lane_uniform(p, x.st, &all, wave_tid(p, x));
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            if inst.name() != "v_readfirstlane_b32" {
+                continue;
+            }
+            if inst
+                .writes
+                .first()
+                .is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+            {
+                continue;
+            }
+            if let Fields::Valu(v) = &inst.fields
+                && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                && !inst.read(Reg::V(reg)).is_some_and(|val| uni.contains(&val))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -2815,6 +3008,7 @@ impl<'a> Lower<'a> {
         let emu_mesh_fast = emu_mesh
             && host_max_wave() == 32
             && matches!(x.native.io, StageIo::Ms(_))
+            && mesh_fast_on()
             && !MESH_FORCE_WAVE32.get()
             && !barrierless_mesh_lds;
         let compute_like = match &x.native.io {
@@ -2851,7 +3045,11 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0 || w32_firstlane_fix_on() && has_nonuniform_readfirstlane(x, p)) {
+                let firstlane_cross = w32_firstlane_fix_on() && has_nonuniform_readfirstlane(x, p);
+                if firstlane_cross {
+                    console_lanes = true;
+                }
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -2860,7 +3058,8 @@ impl<'a> Lower<'a> {
                         || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
+                    || !x.st.wide.is_empty()
+                    || firstlane_cross;
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
@@ -3239,8 +3438,10 @@ impl<'a> Lower<'a> {
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
-                if !barycentrics_supported() {
-                    // On GPUs without hardware barycentrics (RX 580 Polaris),
+                if !has_barycentrics() {
+                    // On GPUs without hardware barycentrics (RX 580 Polaris / Pascal
+                    // without `VICTORY_PASCAL_BARY=1`), strip redundant `Interp::Weighted`
+                    // at `first` sites of `Interp::Interpolated` pairs.
                     // `first_halves` (`Interp::Weighted`) paired with an
                     // `Interp::Interpolated` pair would read `SV_Barycentrics`
                     // or conflict as "one input interpolated two ways". Drop
@@ -4481,7 +4682,7 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
-        if !barycentrics_supported() {
+        if !has_barycentrics() {
             return Val::I32(self.s.m.i32(0));
         }
         let Some(mode) = interp_mode(kind) else {
@@ -4489,6 +4690,35 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if emulate_pascal_bary() {
+            // GabeGTA6 `da2af1f` (credit: GabrieelDuart): read interpolated
+            // corner weights from an ordinary `VICTORYBARY` input written by
+            // the emulated-mesh pass-through VS.
+            let ours = |e: &SigElement| e.kind == 0 && e.name == EMULATED_BARYCENTRICS;
+            let id = match self.s.inputs.iter().position(|e| ours(e) && e.interp == mode) {
+                Some(id) => id,
+                None => {
+                    let index = self.s.inputs.iter().filter(|e| ours(e)).count() as u32;
+                    let Some(row) = self.emulated_row() else {
+                        return Val::Missing("no input row left for emulated barycentrics");
+                    };
+                    self.s.inputs.push(SigElement {
+                        name: EMULATED_BARYCENTRICS.into(),
+                        index,
+                        kind: 0,
+                        comp: 9,
+                        interp: mode,
+                        row: Some(row),
+                        col: 0,
+                        cols: 3,
+                        usage: 0,
+                        half: false,
+                    });
+                    self.s.inputs.len() - 1
+                }
+            };
+            return self.load_any_input(id, index + 1);
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -4530,6 +4760,19 @@ impl<'a> Lower<'a> {
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
+    }
+
+    /// Next free pixel input row (< 32) for emulated barycentrics / corners (`GabeGTA6` `da2af1f`).
+    fn emulated_row(&self) -> Option<u32> {
+        let free = self
+            .s
+            .inputs
+            .iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0);
+        (free < 32).then_some(free)
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
@@ -6626,7 +6869,7 @@ impl<'a> Lower<'a> {
         let x = match (guard, reg) {
             (Some(g), Reg::V(_)) => {
                 let old = match inst.read(reg) {
-                    Some(o) if !barycentrics_supported() && self.is_unloaded_barycentric(o) => {
+                    Some(o) if !has_barycentrics() && self.is_unloaded_barycentric(o) => {
                         self.s.m.i32(0)
                     }
                     Some(o) => self.i32_of(o).unwrap_or_else(|_| self.s.m.i32(0)),
@@ -10425,8 +10668,21 @@ impl<'a> Lower<'a> {
         }
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // On wave32 hosts lowering a console wave64 shader (`halves.is_some()`), host
+            // `lane` is `0..31`, so console lanes `32..63` would test `row_mask` bits `0..1`
+            // instead of `2..3`. Use `console_thread() & 63` when `rows` differs across halves.
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let row_lane = if self.halves.is_some()
+                && w32_dpp_rowmask_fix_on()
+                && (rows & 3) != ((rows >> 2) & 3)
+            {
+                let ct = self.console_thread();
+                let m63 = k(self, 63);
+                self.s.m.bin(c, Bin::And, ct, m63)
+            } else {
+                lane
+            };
+            let ri = self.s.m.bin(c, Bin::LShr, row_lane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
@@ -13016,7 +13272,7 @@ impl<'a> Lower<'a> {
             // and P2 - P0, which is what the hardware holds for an
             // attribute the program also interpolates.
             Interp::Vertex { attribute, vertex } if self.interpolated(attribute.row) => {
-                if !barycentrics_supported() {
+                if !has_barycentrics() {
                     let zero = self.s.m.i32(0);
                     self.write(inst, Reg::V(reg), zero, None);
                     return Ok(());
@@ -13032,7 +13288,7 @@ impl<'a> Lower<'a> {
             Interp::Vertex { .. } => return Err("a non-provoking vertex value"),
             // A half of an interpolation with computed i or j: P0 + i P10,
             // or the old dst (f16: the third operand) + j P20.
-            Interp::Weighted { attribute } if !barycentrics_supported() => {
+            Interp::Weighted { attribute } if !has_barycentrics() => {
                 let mode = self
                     .x
                     .io
@@ -13187,7 +13443,7 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
-        if !barycentrics_supported() {
+        if !has_barycentrics() {
             return false;
         }
         self.x.io.interps.iter().any(|(_, i)| match *i {
@@ -13230,7 +13486,7 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        if !barycentrics_supported() {
+        if !has_barycentrics() {
             // Polaris/GCN4 has no SV_Barycentrics / attributeAtVertex; fall back
             // to the flat provoking vertex input instead of failing PSO creation.
             return match self.load_any_input(id, col) {
@@ -13257,6 +13513,43 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if emulate_pascal_bary() {
+            // GabeGTA6 `da2af1f` (credit: GabrieelDuart): corner 0 is the flat
+            // input itself; corners 1 and 2 are constant `VICTORYV{k}_<NAME>`
+            // inputs written by the emulated-mesh pass-through VS.
+            let at = if k == 0 {
+                Some(id)
+            } else {
+                let name = format!("{EMULATED_CORNER}{k}_{}", self.s.inputs[id].name);
+                let index = self.s.inputs[id].index;
+                match self
+                    .s
+                    .inputs
+                    .iter()
+                    .position(|o| o.kind == 0 && o.name == name && o.index == index)
+                {
+                    Some(at) => Some(at),
+                    None => self.emulated_row().map(|row| {
+                        let copy = SigElement {
+                            name,
+                            interp: 1,
+                            row: Some(row),
+                            usage: 0,
+                            ..self.s.inputs[id].clone()
+                        };
+                        self.s.inputs.push(copy);
+                        self.s.inputs.len() - 1
+                    }),
+                }
+            };
+            if let Some(at) = at {
+                return match self.load_any_input(at, col) {
+                    Val::I32(x) => self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32),
+                    _ => self.s.m.f32(0),
+                };
+            }
+            return self.s.m.f32(0);
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -15022,6 +15315,7 @@ impl<'a> Lower<'a> {
             // `min(max_vertices, threads)` instead of clamping to `max_vertices - 1`
             // in the pass-through VS.
             let stored = if host_max_wave() == 32
+                && mesh_oob_cull_on()
                 && let Some(written) = self.mesh_info.map(|m| {
                     m.max_vertices
                         .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
@@ -15603,7 +15897,7 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
-                    if !barycentrics_supported() && self.is_unloaded_barycentric(arg) {
+                    if !has_barycentrics() && self.is_unloaded_barycentric(arg) {
                         self.vals.insert(arg, Val::I32(self.s.m.i32(0)));
                     } else {
                         let _ = self.lazy_barycentric(arg);
@@ -15698,6 +15992,299 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+/// Builds a pixel-shader-matched pass-through `vs_6_6` for an emulated mesh
+/// pipeline when `VICTORY_PASCAL_BARY=1` is active (port of `GabrieelDuart/GabeGTA6`
+/// `da2af1f` adapted to `MESH_EMU_SPACE` scratch layout).
+///
+/// Returns `Ok(None)` when `ps_dxil`'s input signature does not declare
+/// `VICTORYBARY` or `VICTORYV1_*` / `VICTORYV2_*`, so unaffected pipelines keep
+/// using `emu.vs_dxil` directly.
+pub fn mesh_emu_vs_for_ps(
+    ms_container: &[u8],
+    emu: &super::MeshEmulation,
+    ps_dxil: &[u8],
+) -> Result<Option<Vec<u8>>, ShaderError> {
+    use crate::dxbc::{Container, FourCC};
+
+    let ps_c = Container::parse(ps_dxil)?;
+    let ps_inputs = match ps_c.part(FourCC::ISG1) {
+        Some(part) => super::signature(part.data)?,
+        None => return Ok(None),
+    };
+    let needs_bary = ps_inputs.iter().any(|e| {
+        e.kind == 0
+            && (e.name == EMULATED_BARYCENTRICS || e.name.starts_with(EMULATED_CORNER))
+    });
+    if !needs_bary {
+        return Ok(None);
+    }
+
+    let ms_c = Container::parse(ms_container)?;
+    let vertex = match ms_c.part(FourCC::OSG1) {
+        Some(part) => super::signature(part.data)?,
+        None => Vec::new(),
+    };
+    let mut prims = match ms_c.part(FourCC::PSG1) {
+        Some(part) => super::signature(part.data)?,
+        None => Vec::new(),
+    };
+    prims.retain(|e| !matches!(e.kind, 10 | 30));
+
+    let same = |a: &SigElement, b: &SigElement| -> bool {
+        if a.kind != 0 || b.kind != 0 {
+            a.kind == b.kind && a.index == b.index
+        } else {
+            a.name.eq_ignore_ascii_case(&b.name) && a.index == b.index
+        }
+    };
+    let vectors = |els: &[SigElement]| -> u32 {
+        els.iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0)
+    };
+    let vertex_dwords = vectors(&vertex) * 4;
+    let prim_dwords = vectors(&prims) * 4;
+    let verts_offset = 4 * emu.max_primitives;
+    let prims_offset = verts_offset + 4 * emu.max_vertices * vertex_dwords;
+
+    let Some(position) = vertex.iter().find(|e| e.kind == 3 && e.row.is_some()) else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "an emulated mesh shader without SV_Position",
+        });
+    };
+
+    #[derive(Clone, Copy)]
+    enum Source {
+        Vertex(u32),
+        Primitive(u32),
+        Zero,
+        Weights,
+        Corner(u32, u32),
+    }
+
+    let mut outputs: Vec<SigElement> = Vec::new();
+    let mut sources: Vec<Source> = Vec::new();
+    for e in ps_inputs
+        .iter()
+        .filter(|e| matches!(e.kind, 0 | 3 | 6 | 7) && e.row.is_some())
+    {
+        let corner = (e.kind == 0)
+            .then(|| e.name.strip_prefix(EMULATED_CORNER))
+            .flatten()
+            .and_then(|rest| {
+                let (k, name) = rest.split_once('_')?;
+                let k: u32 = k.parse().ok().filter(|k| (1..=2).contains(k))?;
+                Some((
+                    k,
+                    SigElement {
+                        name: name.into(),
+                        ..e.clone()
+                    },
+                ))
+            });
+        let source = if e.kind == 0 && e.name == EMULATED_BARYCENTRICS {
+            Source::Weights
+        } else if let Some((k, of)) = corner {
+            match vertex.iter().find(|v| same(v, &of) && v.row.is_some()) {
+                Some(v) => Source::Corner(k, v.row.unwrap_or(0) * 4 + u32::from(e.col.max(v.col))),
+                None => match prims.iter().find(|p| same(p, &of) && p.row.is_some()) {
+                    Some(p) => Source::Primitive(p.row.unwrap_or(0) * 4 + u32::from(e.col.max(p.col))),
+                    None => Source::Zero,
+                },
+            }
+        } else if let Some(v) = vertex.iter().find(|v| same(v, e) && v.row.is_some()) {
+            Source::Vertex(v.row.unwrap_or(0) * 4 + u32::from(e.col.max(v.col)))
+        } else if let Some(p) = prims.iter().find(|p| same(p, e) && p.row.is_some()) {
+            Source::Primitive(p.row.unwrap_or(0) * 4 + u32::from(e.col.max(p.col)))
+        } else {
+            Source::Zero
+        };
+        outputs.push(SigElement {
+            usage: (1 << e.cols) - 1,
+            ..e.clone()
+        });
+        sources.push(source);
+    }
+    if !outputs.iter().any(|e| e.kind == 3) {
+        let free = outputs
+            .iter()
+            .filter_map(|e| e.row)
+            .map(|r| r + 1)
+            .max()
+            .unwrap_or(0);
+        outputs.push(SigElement {
+            interp: 4,
+            row: Some(free),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            ..position.clone()
+        });
+        sources.push(Source::Vertex(
+            position.row.unwrap_or(0) * 4 + u32::from(position.col),
+        ));
+    }
+
+    let mut s = Shader::new(false);
+    s.inputs = vec![
+        SigElement {
+            name: "SV_VertexID".into(),
+            index: 0,
+            kind: 1,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        },
+        SigElement {
+            name: "SV_InstanceID".into(),
+            index: 0,
+            kind: 2,
+            comp: 5,
+            interp: 0,
+            row: Some(1),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        },
+    ];
+    s.outputs = outputs;
+
+    let srv = s.mesh_emu_srv_handle();
+    let b = s.entry;
+    let iu = s.m.undef(s.t.i32);
+    let z = s.m.i32(0);
+    let c0 = s.m.i8(0);
+    let vid = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[z, z, c0, iu]);
+    let one = s.m.i32(1);
+    let gid = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[one, z, c0, iu]);
+
+    let k3 = s.m.i32(3);
+    let prim_idx = s.m.bin(b, Bin::UDiv, vid, k3);
+    let corner = s.m.bin(b, Bin::URem, vid, k3);
+    let stride = s.m.i32(emu.group_stride_bytes);
+    let group_base = s.m.bin(b, Bin::Mul, gid, stride);
+
+    let k2 = s.m.i32(2);
+    let prim_byte = s.m.bin(b, Bin::Shl, prim_idx, k2);
+    let packed_off = s.m.bin(b, Bin::Add, group_base, prim_byte);
+    let align4 = s.m.i32(4);
+    let mask1 = s.m.i8(1);
+    let packed_r = s.op(
+        b,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        s.t.res_ret,
+        139,
+        &[srv, packed_off, iu, mask1, align4],
+    );
+    let packed_f = s.m.extract(b, packed_r, 0);
+    let packed = s.m.cast(b, Cast::Bitcast, packed_f, s.t.i32);
+    let culled = s.m.cmp(b, pred::SLT, packed, z);
+
+    let k10 = s.m.i32(10);
+    let mask9 = s.m.i32(0x1FF);
+    let max_v_m1 = s.m.i32(emu.max_vertices.saturating_sub(1));
+    let v_stride_b = s.m.i32(vertex_dwords * 4);
+    let verts_off_v = s.m.i32(verts_offset);
+    let v_base_0 = s.m.bin(b, Bin::Add, group_base, verts_off_v);
+
+    let corner_v_base = |s: &mut Shader, c_val: V| -> V {
+        let shift = s.m.bin(b, Bin::Mul, c_val, k10);
+        let shifted = s.m.bin(b, Bin::LShr, packed, shift);
+        let raw_vidx = s.m.bin(b, Bin::And, shifted, mask9);
+        let v_over = s.m.cmp(b, pred::IUGT, raw_vidx, max_v_m1);
+        let v_idx = s.m.select(b, v_over, max_v_m1, raw_vidx);
+        let v_off = s.m.bin(b, Bin::Mul, v_idx, v_stride_b);
+        s.m.bin(b, Bin::Add, v_base_0, v_off)
+    };
+    let v_base = corner_v_base(&mut s, corner);
+    let mut corner_bases = [None, None];
+    for c_idx in 1..=2u32 {
+        if sources.iter().any(|src| matches!(src, Source::Corner(k, _) if *k == c_idx)) {
+            let ck = s.m.i32(c_idx);
+            corner_bases[c_idx as usize - 1] = Some(corner_v_base(&mut s, ck));
+        }
+    }
+
+    let p_stride_b = s.m.i32(prim_dwords * 4);
+    let p_off = s.m.bin(b, Bin::Mul, prim_idx, p_stride_b);
+    let prims_off_v = s.m.i32(prims_offset);
+    let p_base_0 = s.m.bin(b, Bin::Add, group_base, prims_off_v);
+    let p_base = s.m.bin(b, Bin::Add, p_base_0, p_off);
+
+    let nan_i = s.m.i32(0x7FC0_0000);
+    for (id, source) in sources.into_iter().enumerate() {
+        let is_pos = s.outputs[id].kind == 3;
+        let is_float = s.outputs[id].comp == 9;
+        let cols = s.outputs[id].cols;
+        for c in 0..cols {
+            let (suffix, val) = match source {
+                Source::Weights => {
+                    // 1 >> (corner ^ col): 1 at corner col, 0 at the others.
+                    let col_v = s.m.i32(u32::from(c));
+                    let x = s.m.bin(b, Bin::Xor, corner, col_v);
+                    let w = s.m.bin(b, Bin::LShr, one, x);
+                    (".f32", s.m.cast(b, Cast::UiToFp, w, s.t.f32))
+                }
+                Source::Zero => {
+                    if is_float {
+                        (".f32", s.m.f32(0))
+                    } else {
+                        (".i32", z)
+                    }
+                }
+                Source::Vertex(slot0) | Source::Primitive(slot0) | Source::Corner(_, slot0) => {
+                    let base = match source {
+                        Source::Vertex(_) => v_base,
+                        Source::Primitive(_) => p_base,
+                        Source::Corner(k, _) => corner_bases[k as usize - 1].unwrap_or(v_base),
+                        _ => unreachable!(),
+                    };
+                    let byte = s.m.i32((slot0 + u32::from(c)) * 4);
+                    let addr = s.m.bin(b, Bin::Add, base, byte);
+                    let r = s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        s.t.res_ret,
+                        139,
+                        &[srv, addr, iu, mask1, align4],
+                    );
+                    let val_f = s.m.extract(b, r, 0);
+                    if is_pos {
+                        let as_i = s.m.cast(b, Cast::Bitcast, val_f, s.t.i32);
+                        let sel = s.m.select(b, culled, nan_i, as_i);
+                        (".f32", s.m.cast(b, Cast::Bitcast, sel, s.t.f32))
+                    } else if is_float {
+                        (".f32", val_f)
+                    } else {
+                        (".i32", s.m.cast(b, Cast::Bitcast, val_f, s.t.i32))
+                    }
+                }
+            };
+            let args = [s.m.i32(id as u32), z, s.m.i8(c), val];
+            s.op(
+                b,
+                &format!("storeOutput{suffix}"),
+                Attr::NoUnwind,
+                s.t.void,
+                5,
+                &args,
+            );
+        }
+    }
+    s.m.terminate(b, Term::Ret);
+    Ok(Some(s.finish()))
 }
 
 #[cfg(test)]

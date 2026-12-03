@@ -71,6 +71,14 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
 }
 
+impl Shader {
+    /// Raw console DXBC container bytes for this shader.
+    #[cfg(windows)]
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -152,9 +160,11 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = {
+                let (done, w32_form) = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    victory_shader::emit::take_last_cs_form();
+                    let r = translate(&self.container);
+                    (r, victory_shader::emit::take_last_cs_form())
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -172,13 +182,26 @@ impl Shader {
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        "shader translated"
-                    ),
+                    Ok(t) => {
+                        if let Some(wave32_form) = w32_form {
+                            tracing::info!(
+                                stage = self.stage,
+                                hash = %self.hash,
+                                user_data = t.host.user_data.len(),
+                                samplers = t.host.samplers.len(),
+                                wave32_form,
+                                "shader translated"
+                            );
+                        } else {
+                            tracing::info!(
+                                stage = self.stage,
+                                hash = %self.hash,
+                                user_data = t.host.user_data.len(),
+                                samplers = t.host.samplers.len(),
+                                "shader translated"
+                            );
+                        }
+                    }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,

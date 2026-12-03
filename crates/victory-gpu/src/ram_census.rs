@@ -165,7 +165,7 @@ pub(crate) fn log(_frames: f64) {
         "RAM/VRAM census (VICTORY_RAM_CENSUS=1, Wyrchik 1-13 + cool_fox VRAM): \
          proc_priv={:.0}MB ws={:.0}MB vram={:.0}/{:.0}MB(sh={:.0}MB,texpool={}MB) | \
          [1]alloc={}(free={}) \
-         [2]win={:.0}MB(n={},4m={:.0}MB/{}) exact={:.1}MB(n={},pool={:.0}MB,cap_evict={:.1}MB) \
+         [2]win={:.0}MB(n={},4m={:.0}MB/{},idle5s={:.0}MB/{},idle30s={:.0}MB/{},elig={:.0}MB/{},upload={:.0}MB,default={:.0}MB,ret={:.0}MB/{},cap_ev={:.0}MB,reuse={:.0}MB) exact={:.1}MB(n={},pool={:.0}MB,cap_evict={:.1}MB) \
          [3]send={:.0}MB(spare={:.0}MB,n={}) \
          [4]snap={:.0}MB(n={}) \
          [5]stage={:.0}MB(n={},pool={}MB,idle10s={:.0}MB/{}) \
@@ -191,6 +191,18 @@ pub(crate) fn log(_frames: f64) {
         sh.loose_count,
         mb(sh.loose_4m_bytes),
         sh.loose_4m_count,
+        mb(sh.loose_idle5s_bytes),
+        sh.loose_idle5s_count,
+        mb(sh.loose_idle30s_bytes),
+        sh.loose_idle30s_count,
+        mb(sh.loose_elig_bytes),
+        sh.loose_elig_count,
+        mb(sh.loose_upload_bytes),
+        mb(sh.loose_default_bytes),
+        mb(sh.loose_retired_bytes),
+        sh.loose_retired_count,
+        mb(sh.loose_cap_evicted_bytes),
+        mb(sh.loose_reuse_saved_bytes),
         mb(sh.exact_bytes),
         sh.exact_count,
         mb(exact_pool),

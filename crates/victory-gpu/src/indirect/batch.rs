@@ -115,23 +115,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
+            // The console supplies only X for mesh dispatches (e.g. (1593, 0, 0)
+            // for terrain/sand tessellation; Y and Z are unused/zero).
+            uint x = record[0];
+            if (x <= 65535u) {
+                asked = x;
+                uint gx = (kind == 11) ? min(x, job.w >> 16) : x;
+                if (kind == 11 && gx == 0u) {
+                    record[0] = 0u;
+                    record[1] = 0u;
+                    record[2] = 0u;
+                } else {
+                    record[0] = gx;
+                    record[1] = 1u;
+                    record[2] = 1u;
+                    cost = gx * 128u;
+                }
+            } else {
+                record[0] = 0u;
+                record[1] = 0u;
+                record[2] = 0u;
             }
-            asked = record[0];
-            if (kind == 11) {
-                record[0] = min(record[0], job.w >> 16);
-            }
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            if (kind == 11 && (record[0] == 0 || record[1] == 0 || record[2] == 0)) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
-            }
-            cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;
     }
@@ -298,33 +302,40 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
-            }
-            asked = record[0];
-            if (kind == 11) {
-                record[0] = min(record[0], job.w >> 16);
-            }
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
-            if (kind == 11 && (record[0] == 0 || record[1] == 0 || record[2] == 0)) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
-            } else if (kind == 12) {
-                wave_reset = job.x >> 16;
-                uint gblocks = job.w >> 16;
-                if (gblocks > 0 && hdr.w >= gblocks) {
-                    record[0] = min(record[0], hdr.w / gblocks);
+            // The console supplies only X for mesh dispatches (e.g. (1593, 0, 0)
+            // for terrain/sand tessellation; Y and Z are unused/zero).
+            uint x = record[0];
+            if (x <= 65535u) {
+                asked = x;
+                uint gx = (kind == 11) ? min(x, job.w >> 16) : x;
+                if (kind == 12) {
+                    wave_reset = job.x >> 16;
+                    uint gblocks = job.w >> 16;
+                    if (gblocks > 0 && hdr.w >= gblocks) {
+                        gx = min(gx, hdr.w / gblocks);
+                    }
+                    need_blocks = (gx > 0 && gblocks > 0)
+                        ? ((gx <= 0xffffffffu / gblocks) ? (gx * gblocks) : 0xffffffffu)
+                        : 0u;
                 }
-                uint instances = record[0] * record[1] * record[2];
-                need_blocks = (instances > 0 && gblocks > 0)
-                    ? ((instances <= 0xffffffffu / gblocks) ? (instances * gblocks) : 0xffffffffu)
-                    : 0u;
+                if ((kind == 11 || kind == 12) && gx == 0u) {
+                    record[0] = 0u;
+                    record[1] = 0u;
+                    record[2] = 0u;
+                } else {
+                    record[0] = gx;
+                    record[1] = 1u;
+                    record[2] = 1u;
+                    cost = gx * 128u;
+                }
+            } else {
+                if (kind == 12) {
+                    wave_reset = job.x >> 16;
+                }
+                record[0] = 0u;
+                record[1] = 0u;
+                record[2] = 0u;
             }
-            cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= (kind == 12) ? 1u : (job.x >> 16);
     }
