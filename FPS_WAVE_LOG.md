@@ -424,3 +424,14 @@ All ports are behind **DEFAULT-OFF** switches (0 shader-cache prefix changes, 0 
   - **Verification**:
     - `cargo test -j 4 -p victory-gpu --lib -- pipeline::make::tests list::tests`: **11/11 passed** (including `precise_barriers_classifies_texture_war_as_war_or_unknown` and updated `live_gameplay_caps_compute_and_screen_waits_after_boot`).
     - `cargo build --release -j 4 -p victory`: OK (`13,723,136` bytes, SHA256 `42DCCC87B5F345A496E1519039C0AED61C08151045DE26BF3828D873BC38F80B`).
+
+- **Task 34 — Beach Missing Sand Surface Audit (`victory_simo_050215\run.log`)**:
+  - Mapped all beach/terrain pipelines in `victory_simo_050215\run.log` + `shader_names.txt`: deformable tessellated sand (`meshlet_tessellation:CS_{InitCounts,CalcChunkOffsets}` + `MSTS_VS_TerrainTransformPassthrough` + `MST_DS_TerrainTransform_81e6aabb` + `PS_TexturedDeferred_11edf958`), standard terrain (`MS_VS_TransformTerrainNormalTint` + `PS_DeferredTexturedStdNC_48fb7423`), Terrain VT & indirection (`terrain_virtual_texture:CS_*`, `VS_TransformVT` + `PS_VirtualTextureWrite`, `terrain_indirection_texture:CS_*`, `texturecompression:CS_CompressBC*`), plus coastal trailmap/water-micro passes.
+  - Ruled out `skip.txt` (0 terrain/VT/water shaders skipped), shader translation/wave ops (`36/36` validated on both Wave64 & Wave32 with 0 warnings/APPROX), lazy PSO stalls (`dropped 0`), and mesh scratch overflow (`max 126 <= fit_32mb 809`).
+  - Ranked top 3 causes: (1) OldWolf `VICTORY_PATCH` `cuts_B` forcing `tessellation=0, deepsurfaceQuality=0` (`0x2243738`), `terrainQuality=0` (`0x224375c`), `smallCullThreshold=3.5` (`0x2243651`) — untouched by mod menu's `lodScale`; (2) Terrain VT page baking/streaming loss (`placed unordered texture view not mirrored` 512x on BC1/BC5/BC7 + `room for new textures false` / 33,886 waiting + `SKIP_WC_COMPARE` 355-384 MB/frame + `texback e=Unsupported`); (3) `MSTS_VS -> CS_CalcChunkOffsets -> MST_DS` indirect/sync/skip-clear interaction (`INDIRECT_WINDOW`/`INDIRECT_BATCH`/`CARD_STEPS`/`SKIP_CLEAR`). Delivered single A/B `TestEnv` string to isolate launcher overrides vs core VT/emulator bug (no speculative GPU code change).
+
+- **Task 32 Addendum — Compact Single-Line Loading Banner (`panel.rs`)**:
+  - Shrunk `VICTORY_LOADING_BANNER` in `crates/victory-gpu/src/host/panel.rs` from `628x48` (2 lines, `px=2`) to a compact single-line yellow-bordered pill (`BANNER_W = 360`, `BANNER_H = 19`, `BANNER_TOP = 8`, `px = 1`), dynamically fitted around `'Shaders loading (1,234 left) - picture may look broken'` (`~339x19` visible box with transparent outer canvas margin, zero GPU buffer churn on digit-count changes).
+  - **Verification**:
+    - `cargo test -j 4 -p victory-gpu -- panel::tests`: **5/5 passed**.
+    - `cargo build --release -j 4 -p victory`: OK (`13,852,672` bytes, SHA256 `9C536D36C6DF9CF50AB8ADEF1040131D736768F6648F5459E31A5F2BB90C9975`).

@@ -41,11 +41,12 @@ const BASE_H: u32 = 148;
 /// Screen margin from the top-left corner in physical pixels.
 const PANEL_POS: u32 = 8;
 
-/// Top-centre "shaders still loading" banner logical dimensions (1x at <=1600p, 2x at 4K).
-const BANNER_W: u32 = 628;
-const BANNER_H: u32 = 48;
+/// Top-centre "shaders loading" banner logical canvas dimensions (1x at <=1600p, 2x at 4K).
+/// The visible yellow-bordered pill shrinks tightly to the single-line text inside this canvas.
+const BANNER_W: u32 = 360;
+const BANNER_H: u32 = 19;
 /// Screen margin from the top edge for the loading banner in logical pixels.
-const BANNER_TOP: u32 = 10;
+const BANNER_TOP: u32 = 8;
 /// Show banner after pending pipeline count stays > 0 for at least this long.
 const BANNER_SHOW_DELAY: Duration = Duration::from_secs(1);
 /// Hide banner after pending pipeline count stays 0 for at least this long.
@@ -1088,21 +1089,27 @@ fn format_thousands(n: u64) -> String {
     out
 }
 
-/// Paints the top-centre "shaders still loading" banner onto a logical `BANNER_W x BANNER_H` canvas.
+/// Paints the compact single-line top-centre "shaders loading" banner onto a
+/// logical `BANNER_W x BANNER_H` canvas with the yellow-bordered box fitted
+/// tightly to the text width (transparent outside the box).
 fn paint_loading_banner(pending: u64) -> Canvas {
-    let mut c = Canvas::new(BANNER_W, BANNER_H, BANNER_BG);
-    c.border(0, 0, BANNER_W, BANNER_H, YELLOW);
-    c.border(1, 1, BANNER_W - 2, BANNER_H - 2, BORDER);
-    let line1 = format!("Shaders still loading ({} left)", format_thousands(pending));
-    let line2 = "- the picture can look broken until this goes away";
+    let mut c = Canvas::new(BANNER_W, BANNER_H, [0, 0, 0, 0]);
+    let line = format!(
+        "Shaders loading ({} left) - picture may look broken",
+        format_thousands(pending)
+    );
     let text_w = |s: &str, px: u32| -> u32 {
         let n = s.len() as u32;
         if n == 0 { 0 } else { n * (GLYPH.0 + 1) * px - px }
     };
-    let x1 = BANNER_W.saturating_sub(text_w(&line1, 2)) / 2;
-    let x2 = BANNER_W.saturating_sub(text_w(line2, 2)) / 2;
-    c.text(x1, 8, 2, YELLOW, &line1);
-    c.text(x2, 26, 2, WHITE, line2);
+    let tw = text_w(&line, 1);
+    let box_w = (tw + 16).min(BANNER_W);
+    let box_x = BANNER_W.saturating_sub(box_w) / 2;
+    c.rect(box_x, 0, box_w, BANNER_H, BANNER_BG);
+    c.border(box_x, 0, box_w, BANNER_H, YELLOW);
+    let tx = box_x + box_w.saturating_sub(tw) / 2;
+    let ty = BANNER_H.saturating_sub(GLYPH.1) / 2;
+    c.text(tx, ty, 1, YELLOW, &line);
     c
 }
 
@@ -1490,7 +1497,11 @@ mod tests {
 
         let canvas = paint_loading_banner(1_234);
         assert_eq!((canvas.w as u32, canvas.h as u32), (BANNER_W, BANNER_H));
-        // Must fit cleanly at 1280x720 without overlapping the top-left VICTORY_PANEL (x = 8..288).
+        // Compact single-line pill must fit cleanly at 1280x720 with wide margin from top-left HUD (x = 8..288).
+        let line = "Shaders loading (1,234 left) - picture may look broken";
+        let expected_box_w = ((line.len() as u32) * (GLYPH.0 + 1) - 1 + 16).min(BANNER_W);
+        let expected_box_x = BANNER_W.saturating_sub(expected_box_w) / 2;
+        assert!(expected_box_w < BANNER_W, "pill should fit tightly inside canvas");
         let x0_720p = 1280u32.saturating_sub(BANNER_W) / 2;
         assert!(x0_720p > PANEL_POS + BASE_W, "banner x0={x0_720p} overlaps top-left panel");
         for scale in [1u32, 2] {
@@ -1499,7 +1510,10 @@ mod tests {
             let pitch = (w * 4).next_multiple_of(256) as usize;
             let packed = canvas.pack_rgba(scale, pitch);
             assert_eq!(packed.len(), pitch * h as usize);
-            assert_eq!(&packed[0..4], &YELLOW);
+            // Outside the fitted box is transparent; box border is yellow.
+            assert_eq!(packed[3], 0, "margin outside fitted pill should be transparent");
+            let bx = (expected_box_x * scale * 4) as usize;
+            assert_eq!(&packed[bx..bx + 4], &YELLOW);
         }
     }
 
