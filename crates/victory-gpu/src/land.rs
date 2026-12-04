@@ -550,6 +550,20 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     pool.each(count, f);
 }
 
+/// Calls `f` with every number below `count`, on this thread and on threads
+/// kept for parallel per-slot work in the texture pass (`VICTORY_TEXPAR`,
+/// from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0). Spawned lazily
+/// only when `threads >= 2` and `count >= 2`.
+pub(crate) fn each_texpar(threads: usize, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    if count < 2 || threads < 2 {
+        (0..count).for_each(f);
+        return;
+    }
+    let t = threads.clamp(2, 8);
+    static POOLS: [OnceLock<&'static Pool>; 7] = [const { OnceLock::new() }; 7];
+    POOLS[t - 2].get_or_init(|| Pool::new("victory-texpar", t)).each(count, f);
+}
+
 /// A piece to land: the copy's number, the title address, its bytes.
 pub(crate) type Piece = (u64, usize, usize);
 

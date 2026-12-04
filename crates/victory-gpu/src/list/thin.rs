@@ -252,7 +252,11 @@ impl Recording {
             let pp_cpu = crate::prep_parts::thread_cpu_start();
             let pp_sub_before = crate::prep_parts::rec_sub_ticks();
             let _in_rec = crate::prep_parts::enter_rec();
+            // Buffer dynamic slot reference updates per chunk (`VICTORY_KEEP_REF_LOCAL=1`,
+            // from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
+            let _keep_ref = crate::descriptor::host::KeepRefScope::enter();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            drop(_keep_ref);
             drop(_in_rec);
             if pp_start != 0 {
                 let pp_now = crate::prep_parts::start();

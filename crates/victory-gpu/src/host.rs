@@ -256,6 +256,9 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    /// Batched resources retired once per translated list chunk (`VICTORY_KEEP_REF_LOCAL=1`,
+    /// from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
+    Resources(Vec<ID3D12Resource>),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -786,6 +789,30 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED_PENDING.fetch_add(1, Ordering::Relaxed);
     retired().push_back((started, Retired::Resource(object)));
+}
+
+/// [`retire_resource`] of several at once (`VICTORY_KEEP_REF_LOCAL=1`,
+/// from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    let n = objects.len() as u64;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
+    RETIRED_PENDING.fetch_add(1, Ordering::Relaxed);
+    if crate::descriptor::host::keep_ref_local_on() {
+        retired().push_back((started, Retired::Resources(objects)));
+    } else {
+        let mut r = retired();
+        r.extend(objects.into_iter().map(|object| (started, Retired::Resource(object))));
+    }
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -3615,13 +3642,57 @@ mod relay_tests {
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
+/// Default in-flight list ceiling (`late_most`) when `VICTORY_FLIGHT_PACE=1`
+/// and `VICTORY_LATE_WAIT_LISTS` is unset (from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
+const FLIGHT_PACE_LISTS: usize = 512;
+
+/// Whether flight-pipeline pacing fixes are enabled (`VICTORY_FLIGHT_PACE=1`,
+/// off by default; from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0):
+/// 1. Raises default `late_most()` from 256 to 512 lists (unless explicitly
+///    overridden via `VICTORY_LATE_WAIT_LISTS`) and drops `host.submitted`
+///    before waiting in `WHY_MOST`.
+/// 2. In `settle_now(WHY_FENCE | WHY_VALUE)` with `relay()` on, snapshots the
+///    currently queued/settling item watermark under `host.submitted` + `LINE`,
+///    releases `host.submitted` immediately, and waits in `relay_wait` for
+///    `landed_items >= want` so blocking fence/value waits never hold
+///    `host.submitted` across GPU waits.
+fn flight_pace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FLIGHT_PACE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("flight pacing enabled (VICTORY_FLIGHT_PACE=1)");
+        }
+        on
+    })
+}
+
+fn resolve_late_most(explicit: Option<usize>, pace: bool) -> usize {
+    explicit.unwrap_or(if pace { FLIGHT_PACE_LISTS } else { 256 }).max(1)
+}
+
+fn settle_now_releases_submit_lock(why: usize, relay_on: bool, pace: bool) -> bool {
+    pace && relay_on && (why == WHY_FENCE || why == WHY_VALUE)
+}
+
+fn settle_snapshot_target(taken: u64, queued: usize) -> u64 {
+    taken.saturating_add(queued as u64)
+}
+
+fn settle_target_reached(landed_items: u64, want: u64) -> bool {
+    landed_items >= want
+}
+
 fn late_most() -> usize {
     if let Some(live) = crate::switch::live_late_wait_lists() {
         return live;
     }
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        resolve_late_most(
+            std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()),
+            flight_pace(),
+        )
     })
 }
 
@@ -3990,6 +4061,11 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`relay`]: items ever drained from `line` by the relay thread, and
+    /// items whose landing is complete (`VICTORY_FLIGHT_PACE=1`,
+    /// from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
+    taken: u64,
+    landed_items: u64,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -4006,6 +4082,8 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    taken: 0,
+    landed_items: 0,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4660,6 +4738,17 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
+    // `VICTORY_FLIGHT_PACE=1` (from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0):
+    // snapshot queued/settling item watermark and release `host.submitted` before waiting.
+    if settle_now_releases_submit_lock(why, relay(), flight_pace()) {
+        let want = {
+            let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let l = line();
+            settle_snapshot_target(l.taken, l.line.len())
+        };
+        relay_wait(why, |l| settle_target_reached(l.landed_items, want));
+        return;
+    }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
 }
@@ -4912,6 +5001,7 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                line.taken += n as u64;
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -7061,8 +7151,11 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                taken,
+                landed_items,
                 ..
             } = &mut *line;
+            *landed_items = *taken;
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
@@ -7352,6 +7445,17 @@ impl Host {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
+            // `VICTORY_FLIGHT_PACE=1` (from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0):
+            // drop `submitted` before waiting so submitters are not blocked behind `WHY_MOST`.
+            if flight_pace() {
+                drop(submitted);
+                relay_wait(WHY_MOST, |line| line.lists < late_most());
+                if !apart {
+                    let _landing = crate::timeline::span("landed lists reset and given back");
+                    land();
+                }
+                return;
+            }
             relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
@@ -15070,6 +15174,124 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+#[cfg(test)]
+mod flight_pace_tests {
+    use super::*;
+
+    #[test]
+    fn flight_pace_unset_matches_defaults() {
+        assert_eq!(resolve_late_most(None, false), 256);
+        assert_eq!(resolve_late_most(Some(128), false), 128);
+        assert_eq!(resolve_late_most(Some(0), false), 1);
+        for why in [WHY_SYNC, WHY_VALUE, WHY_MOST, WHY_FENCE] {
+            assert!(!settle_now_releases_submit_lock(why, true, false));
+            assert!(!settle_now_releases_submit_lock(why, false, false));
+        }
+    }
+
+    #[test]
+    fn flight_pace_on_raises_late_most_and_respects_override() {
+        assert_eq!(resolve_late_most(None, true), FLIGHT_PACE_LISTS);
+        assert_eq!(FLIGHT_PACE_LISTS, 512);
+        assert_eq!(resolve_late_most(Some(384), true), 384);
+        assert_eq!(resolve_late_most(Some(0), true), 1);
+    }
+
+    #[test]
+    fn flight_pace_releases_submit_lock_only_for_fence_and_value_with_relay() {
+        assert!(settle_now_releases_submit_lock(WHY_FENCE, true, true));
+        assert!(settle_now_releases_submit_lock(WHY_VALUE, true, true));
+        assert!(!settle_now_releases_submit_lock(WHY_SYNC, true, true));
+        assert!(!settle_now_releases_submit_lock(WHY_MOST, true, true));
+        assert!(!settle_now_releases_submit_lock(WHY_FENCE, false, true));
+        assert!(!settle_now_releases_submit_lock(WHY_VALUE, false, true));
+    }
+
+    #[test]
+    fn settle_snapshot_watermark_covers_queued_and_settling_items() {
+        let idle = settle_snapshot_target(10, 0);
+        assert_eq!(idle, 10);
+        assert!(settle_target_reached(10, idle));
+
+        let settling = settle_snapshot_target(10, 0);
+        assert!(!settle_target_reached(8, settling));
+        assert!(!settle_target_reached(9, settling));
+        assert!(settle_target_reached(10, settling));
+
+        let queued = settle_snapshot_target(10, 3);
+        assert_eq!(queued, 13);
+        assert!(!settle_target_reached(12, queued));
+        assert!(settle_target_reached(13, queued));
+        assert!(settle_target_reached(15, queued));
+    }
+
+    #[test]
+    fn target_snapshot_settle_does_not_block_concurrent_submitter() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        struct MockLine {
+            taken: u64,
+            queued: usize,
+            landed_items: u64,
+            waiting: bool,
+        }
+
+        let submitted = Arc::new(Mutex::new(2u64));
+        let line = Arc::new(Mutex::new(MockLine {
+            taken: 0,
+            queued: 2,
+            landed_items: 0,
+            waiting: false,
+        }));
+        let landed = Arc::new(Condvar::new());
+
+        let sub_a = Arc::clone(&submitted);
+        let line_a = Arc::clone(&line);
+        let cv_a = Arc::clone(&landed);
+        let waiter = std::thread::spawn(move || {
+            let want = {
+                let _s = sub_a.lock().unwrap();
+                let l = line_a.lock().unwrap();
+                settle_snapshot_target(l.taken, l.queued)
+            };
+            assert_eq!(want, 2);
+            let mut l = line_a.lock().unwrap();
+            l.waiting = true;
+            cv_a.notify_all();
+            while !settle_target_reached(l.landed_items, want) {
+                l = cv_a.wait(l).unwrap();
+            }
+            l.landed_items
+        });
+
+        {
+            let mut l = line.lock().unwrap();
+            while !l.waiting {
+                l = landed.wait(l).unwrap();
+            }
+        }
+
+        {
+            let mut s = submitted.try_lock().expect("submit lock must not be held across relay wait");
+            *s += 1;
+            let mut l = line.lock().unwrap();
+            l.queued += 1;
+        }
+
+        {
+            let mut l = line.lock().unwrap();
+            l.taken += 2;
+            l.queued -= 2;
+            l.landed_items = l.taken;
+            landed.notify_all();
+        }
+
+        let seen_landed = waiter.join().expect("waiter thread panicked");
+        assert_eq!(seen_landed, 2);
+        assert_eq!(line.lock().unwrap().queued, 1);
     }
 }
 

@@ -15,6 +15,11 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+// Lock-free dynamic descriptor slot tracking (`VICTORY_KEEP_REF_LOCAL=1`,
+// from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
+mod keep_ref_local;
+pub(crate) use keep_ref_local::{KeepRefScope, keep_ref_local_on};
+
 /// Diagnostics: [`HostHeap::recorded`]'s notes, by host heap and slot (the
 /// note's number, whether a draw's table), and how many there were.
 #[cfg(feature = "diagnostics")]
@@ -171,6 +176,8 @@ impl Made {
 }
 
 pub(crate) struct HostHeap {
+    /// Unique heap id for `keep_ref_local` (`VICTORY_KEEP_REF_LOCAL=1`).
+    id: u64,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -224,6 +231,12 @@ pub(crate) struct HostHeap {
     /// letting single-owner dynamic slots (`index >= count`) skip the per-slot
     /// mutex lock and COM AddRef/Release under `@views_fast_key=1` (Hydra PR #23).
     kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
+    /// With `VICTORY_KEEP_REF_LOCAL=1` (from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0):
+    /// lock-free raw pointer per dynamic slot (`index >= count`), replacing `kept[count..]`.
+    dynamic_kept: Box<[std::sync::atomic::AtomicUsize]>,
+    /// With `VICTORY_KEEP_REF_LOCAL=1`: 32-shard heap-wide refcount table holding at
+    /// most one COM reference per distinct resource in dynamic slots.
+    dynamic_refs: Option<std::sync::Arc<keep_ref_local::DynamicRefTable>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2249,8 +2262,11 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let local_keep_ref = keep_ref_local_on() && extra > 0;
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let mut h = HostHeap {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2272,8 +2288,12 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            kept: (0..if local_keep_ref { count } else { count + extra }).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..if local_keep_ref { count } else { count + extra }).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
+            dynamic_kept: (0..if local_keep_ref { extra } else { 0 })
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
+            dynamic_refs: local_keep_ref.then(|| std::sync::Arc::new(keep_ref_local::DynamicRefTable::new())),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3506,6 +3526,61 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        if let Some(refs) = &self.dynamic_refs {
+            let mut resources = Vec::new();
+            let clear_discarded = discarded
+                && self
+                    .texture_pressure
+                    .load(std::sync::atomic::Ordering::Relaxed);
+            if clear_discarded {
+                keep_ref_local::flush_current_for(self.id);
+            }
+            let mut deltas = std::collections::HashMap::with_hasher(
+                std::hash::BuildHasherDefault::<crate::host::AddressHash>::default(),
+            );
+            {
+                let mut guard = match self.next.try_lock() {
+                    Ok(g) => g,
+                    Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+                        self.next.lock().unwrap_or_else(|e| e.into_inner())
+                    }),
+                };
+                let end = (at + n).min(self.dynamic) as usize;
+                if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                    let given = slots.iter().filter(|taken| **taken).count() as u32;
+                    if clear_discarded && given != 0 {
+                        let count = slots.len() as u32;
+                        if let (Some(block), Some(host)) = (&self.null_views, host()) {
+                            // SAFETY: this heap holds the initialized null block.
+                            let source = unsafe { block.GetCPUDescriptorHandleForHeapStart() };
+                            self.copy_nulls(
+                                host,
+                                source,
+                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                first,
+                                count,
+                            );
+                        } else {
+                            for index in first..first + count {
+                                null_view(self.cpu(index));
+                            }
+                        }
+                        for dyn_slot in &self.dynamic_kept[at as usize..at as usize + count as usize] {
+                            let old_raw = keep_ref_local::swap_slot(dyn_slot, 0);
+                            if old_raw != 0 {
+                                *deltas.entry(old_raw).or_insert(0) -= 1;
+                            }
+                        }
+                    }
+                    self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                    self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                    slots.fill(false);
+                }
+            }
+            refs.apply_release_deltas(deltas, &mut resources);
+            crate::host::retire_resources(resources);
+            return;
+        }
         let mut resources = Vec::new();
         {
             let mut guard = match self.next.try_lock() {
@@ -3565,6 +3640,66 @@ impl HostHeap {
             && self
                 .texture_pressure
                 .load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(refs) = &self.dynamic_refs {
+            if clear_discarded {
+                keep_ref_local::flush_current_for(self.id);
+            }
+            let mut deltas = std::collections::HashMap::with_hasher(
+                std::hash::BuildHasherDefault::<crate::host::AddressHash>::default(),
+            );
+            {
+                let mut guard = match self.next.try_lock() {
+                    Ok(g) => g,
+                    Err(_) => crate::prep_parts::rec_wait(crate::prep_parts::Part::RecWaitDesc, || {
+                        self.next.lock().unwrap_or_else(|e| e.into_inner())
+                    }),
+                };
+                let mut given_total = 0u32;
+                for &(first, n) in ranges {
+                    let Some(at) = first.checked_sub(self.count) else {
+                        continue;
+                    };
+                    let end = (at + n).min(self.dynamic) as usize;
+                    if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                        let given = slots.iter().filter(|taken| **taken).count() as u32;
+                        if clear_discarded && given != 0 {
+                            let count = slots.len() as u32;
+                            if let (Some(block), Some(host)) = (&self.null_views, host()) {
+                                // SAFETY: this heap holds the initialized null block.
+                                let source = unsafe { block.GetCPUDescriptorHandleForHeapStart() };
+                                self.copy_nulls(
+                                    host,
+                                    source,
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                    first,
+                                    count,
+                                );
+                            } else {
+                                for index in first..first + count {
+                                    null_view(self.cpu(index));
+                                }
+                            }
+                            for dyn_slot in &self.dynamic_kept[at as usize..at as usize + count as usize] {
+                                let old_raw = keep_ref_local::swap_slot(dyn_slot, 0);
+                                if old_raw != 0 {
+                                    *deltas.entry(old_raw).or_insert(0) -= 1;
+                                }
+                            }
+                        }
+                        given_total += given;
+                        slots.fill(false);
+                    }
+                }
+                if given_total > 0 {
+                    self.free.fetch_add(given_total, std::sync::atomic::Ordering::Relaxed);
+                    self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let mut resources = Vec::new();
+            refs.apply_release_deltas(deltas, &mut resources);
+            crate::host::retire_resources(resources);
+            return;
+        }
         let mut resources = Vec::new();
         {
             let mut guard = match self.next.try_lock() {
@@ -3900,6 +4035,13 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        if let Some(refs) = &self.dynamic_refs
+            && let Some(d) = index.checked_sub(self.count)
+            && let Some(slot) = self.dynamic_kept.get(d as usize)
+        {
+            keep_ref_local::keep_dynamic_owned(self.id, refs, slot, resource);
+            return;
+        }
         use std::sync::atomic::Ordering::Relaxed;
         use windows::core::Interface;
         let idx = index as usize;
@@ -3930,6 +4072,13 @@ impl HostHeap {
     /// Like [`HostHeap::keep`], borrowing `resource` so hits on single-owner
     /// dynamic slots avoid COM `AddRef`/`Release` and the per-slot mutex.
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        if let Some(refs) = &self.dynamic_refs
+            && let Some(d) = index.checked_sub(self.count)
+            && let Some(slot) = self.dynamic_kept.get(d as usize)
+        {
+            keep_ref_local::keep_dynamic_ref(self.id, refs, slot, resource, None);
+            return;
+        }
         use std::sync::atomic::Ordering::Relaxed;
         use windows::core::Interface;
         let idx = index as usize;
@@ -3956,6 +4105,11 @@ impl HostHeap {
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+        if let Some(d) = index.checked_sub(self.count)
+            && self.dynamic_refs.is_some()
+        {
+            return self.dynamic_kept.get(d as usize).and_then(keep_ref_local::clone_slot);
+        }
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 

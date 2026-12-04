@@ -16,6 +16,9 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+// Parallel per-slot preparation for the bindless texture pass (`VICTORY_TEXPAR`,
+// from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
+pub(crate) mod par;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -2016,7 +2019,6 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
-    let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
@@ -2028,6 +2030,18 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     {
         return Some(s.clone());
     }
+    let s = build_staging_inner(resource, copy, first, on_demand)?;
+    map.insert(resource as usize, s.clone());
+    Some(s)
+}
+
+fn build_staging_inner(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    on_demand: bool,
+) -> Option<Arc<Staging>> {
+    let texture = &copy.texture;
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
@@ -2094,7 +2108,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
-    let s = Arc::new(Staging {
+    Some(Arc::new(Staging {
         buffer,
         base,
         _piece: piece,
@@ -2123,9 +2137,70 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
-    });
-    map.insert(resource as usize, s.clone());
-    Some(s)
+    }))
+}
+
+/// Read-only pre-check matching [`unchanged`] for parallel texture-pass workers
+/// (`VICTORY_TEXPAR`, from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0):
+/// returns `Some((copy_serial, is_unchanged))` only when `resource` already has
+/// a host copy covering `first`.
+pub(crate) fn unchanged_precheck(resource: This, first: u32) -> Option<(u64, bool)> {
+    let copy = crate::resource::made_copy(resource)?;
+    let (_, desc) = crate::resource::texture_memory(resource)?;
+    let layout = crate::resource::texture_layout(&desc)?;
+    let need = crate::resource::read_from(&layout.planes[0].layout, first);
+    if copy.base > need {
+        return None;
+    }
+    let serial = copy.serial;
+    Some((serial, unchanged(resource, first)))
+}
+
+/// Builds a detached [`Staging`] buffer without holding the global `STAGING` mutex
+/// (`VICTORY_TEXPAR`, from larpxiaohu/victory-xiaohu v2.2 (b4a59d300), GPL-3.0).
+pub(crate) fn build_staging_detached(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    picking: Option<u64>,
+    baking: bool,
+) -> (Option<Arc<Staging>>, bool) {
+    struct ThreadState {
+        picking: Option<u64>,
+        baking: bool,
+    }
+    impl Drop for ThreadState {
+        fn drop(&mut self) {
+            PICKING.set(self.picking);
+            BAKING.set(self.baking);
+        }
+    }
+    let _guard = ThreadState { picking: PICKING.replace(picking), baking: BAKING.replace(baking) };
+    let _ = crate::residency::take_staging_deferred();
+    let on_demand = crate::resource::host_tiled(resource).is_some();
+    let made = build_staging_inner(resource, copy, first, on_demand);
+    let deferred = crate::residency::take_staging_deferred();
+    (made, deferred)
+}
+
+/// Installs a worker-prepared [`Staging`] into `STAGING` if `resource` is not
+/// already staged for `first`/`copy.serial`. Returns `true` if installed.
+pub(crate) fn install_prepared_staging(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    prepared: Arc<Staging>,
+) -> bool {
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if let Some(s) = map.get(&(resource as usize))
+        && s.first <= first.max(copy.base)
+        && s.serial == copy.serial
+    {
+        return false;
+    }
+    map.insert(resource as usize, prepared);
+    true
 }
 
 #[cfg(test)]
