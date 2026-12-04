@@ -30,6 +30,7 @@ static class W
     [DllImport("kernel32")] public static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32")] public static extern bool VirtualProtectEx(IntPtr h, IntPtr a, IntPtr n, uint p, out uint old);
     [DllImport("kernel32")] public static extern bool FlushInstructionCache(IntPtr h, IntPtr a, IntPtr n);
+    [DllImport("kernel32")] public static extern IntPtr VirtualAllocEx(IntPtr h, IntPtr a, IntPtr n, uint type, uint prot);
     public struct R { public int L, T, Rt, B; }
 }
 
@@ -48,6 +49,9 @@ class Item
     public long Imm, ImmAt;
     public string ImmHead;
     public bool GameStep;       // oyun adimi: deger ms, iki komutun okudugu sabit degisir
+    public int[] Mul;           // DUNYA: LOD olcek blogunun (0xa15e100, 32 float) bu kayitlarini carpar
+    public bool DefOff;         // gecis grubu: yeni kurulumda kapali mi
+    public string Def;          // sayi ayari: yeni kurulumdaki deger (aciklamanin altinda gosterilir)
     public Action Run;          // eylem
     public Func<string> Info;   // yalniz gosterilen deger (SHADERS sayfasi)
     public Func<int> Tone;      // 0 notr, 1 iyi, 2 uyari, 3 kotu
@@ -179,7 +183,7 @@ class Menu : Form
     bool migrated;
     string lang = "en";
     bool Rtl => Loc.IsRtl(lang);
-    long modBase, cacheFiles = -1, cacheBytes;
+    long modBase, modSize, cacheFiles = -1, cacheBytes;
     float ms;
     IntPtr game;
     string run, info = "";
@@ -199,7 +203,9 @@ class Menu : Form
     // Son cizimdeki sekme ve satir kutulari (fare icin).
     readonly List<(RectangleF r, int n)> tabHits = new(), rowHits = new();
 
-    void G(string pg, string key, string name, string note, bool off = false) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Off = off });
+    void G(string pg, string key, string name, string note, bool off = false) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Off = off, DefOff = off });
+    /// The value a fresh install starts with (launcher, game or engine default), shown under the note.
+    void Def(string v) => all[^1].Def = v;
     void V(string pg, string key, string name, string note, long rva, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Rva = rva, Steps = s });
     void L(string pg, string key, string name, string note, params float[] s) => all.Add(new Item { Page = pg, Key = key, Name = name, Note = note, Live = key, Steps = s });
     void Patched(long imm, long at, string head) { var x = all[^1]; x.Imm = imm; x.ImmAt = at; x.ImmHead = head; }
@@ -243,22 +249,47 @@ class Menu : Form
         G(x9, "ao", "Ambient occlusion", "Soft dark in corners and creases. Off: no fps gain");
         G(x9, "farshadow", "Far shadows", "Shadows far away. Off: no fps gain");
         G(x9, "rt", "RT resolve", "Last step of ray-traced light. Off: no fps gain");
-        V(m, "lod", "Object detail distance", "How far detailed models reach. Higher = nicer, slower", 0xa15e200, 0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f);
+        // Defaults (12-04): launcher quality patches (SimoQualityPatches): lod 0.1, small 3.5, vehicle 1.5;
+        // game step 67 = the title's own; WORLD x1 = the title's own; live values: engine defaults.
+        V(m, "lod", "Object detail distance", "How far trees, props and small details are drawn. HIGHER = more detail, slower", 0xa15e200, 0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f);
         Patched(0x224360b, 0x224360f, "8905EBABF107"); // mov eax, imm ; mov [lod], eax
-        V(m, "small", "Small object culling", "Hides small far objects. Lower = more objects, slower", 0x684984c, 0.5f, 1f, 1.5f, 2f, 2.5f, 3.5f, 5f, 7f);
+        Def("0.1");
+        V(m, "small", "Small object culling", "Hides small objects far away. HIGHER = more hidden, faster", 0x684984c, 0.5f, 1f, 1.5f, 2f, 2.5f, 3.5f, 5f, 7f);
         Patched(0x2243657, 0x2243651, "C705F1616004"); // mov dword [small], imm
-        V(m, "veh", "Vehicle detail cut", "Simpler cars at a distance. Lower = nicer, slower", 0x8fe0850, 0f, 0.5f, 1f, 1.5f, 2f, 3f);
+        Def("3.5");
+        V(m, "veh", "Vehicle detail cut", "Simpler car models far away. HIGHER = simpler cars, faster", 0x8fe0850, 0f, 0.5f, 1f, 1.5f, 2f, 3f);
         Patched(0x2243726, 0x2243720, "C70526D1D906"); // mov dword [veh], imm
+        Def("1.5");
         all.Add(new Item { Page = m, Key = "step", Name = "Game speed at low fps (ms)",
-            Note = "67 = the game's own: slow motion under 15 fps; 100+ = world at real speed (idea: El1xr / Mandy)",
+            Note = "67 = the game's own: slow motion under 15 fps. 100+ = the world keeps real speed (idea: El1xr / Mandy)",
             GameStep = true, Steps = new[] { 67f, 100f, 125f, 200f } });
-        L(i, "ambient", "Ambient light", "Brightens shadows that are too black", 0.3f, 0.6f, 0.8f, 1f, 1.3f, 1.6f, 2f, 3f);
-        L(i, "texmax", "Texture size limit", "1 = no limit. Lower = blurrier, uses less video memory", 1f, 256f, 512f, 1024f, 2048f, 4096f);
-        L(i, "shade", "Crease shading", "Darkens folds and corners for depth", 0f, 0.3f, 0.6f, 1f);
+        Def("67");
+        // 12-04 (live tests with the user): the title works out 32 LOD scales once a frame (0xa15e100 + 4 * index);
+        // these rows multiply parts of them (LodHook). Index 29 (0xa15e174) took the far city outline away;
+        // 0 and 11-17 follow the object detail distance (trees, props); 7 = vehicles; 1-2 = lights (car lamps
+        // went and came back); 3-6, 8-10: nothing seen yet (test row).
+        const string wd = "WORLD";
+        void M(string key, string name, string note, int[] idx, params float[] s) { all.Add(new Item { Page = wd, Key = key, Name = name, Note = note, Mul = idx, Steps = s }); Def("x1"); }
+        M("w_skyline", "Far city skyline", "The city outline far away. OFF = no far buildings, faster", new[] { 29 }, 0f, 0.01f, 0.05f, 0.25f, 0.5f, 1f, 2f);
+        M("w_objects", "Trees and props", "How far trees and props show (on top of Object detail distance). LOWER = faster, more pop-in", new[] { 0, 11, 12, 13, 14, 15, 16, 17 }, 0.1f, 0.25f, 0.5f, 0.75f, 1f, 1.5f, 2f);
+        M("w_vehicles", "Vehicles", "How far cars show. LOWER = faster, cars appear closer to you", new[] { 7 }, 0.1f, 0.25f, 0.5f, 0.75f, 1f, 1.5f, 2f);
+        M("w_lights", "Light distance (test)", "How far lamps and car lights show. LOWER = faster, fewer lights far away", new[] { 1, 2 }, 0f, 0.1f, 0.25f, 0.5f, 1f, 1.5f, 2f);
+        M("w_groupb", "Ground and road detail (test)", "Test row, effect not known yet. Change it and tell us what you see", new[] { 3, 4, 5, 6, 8, 9, 10 }, 0f, 0.1f, 0.25f, 0.5f, 1f, 1.5f, 2f);
+        M("w_groupd", "Detail group D (test)", "Test row, effect not known yet. Change it and tell us what you see", new[] { 18, 19, 20, 21, 22, 23, 24, 25 }, 0f, 0.1f, 0.25f, 0.5f, 1f, 1.5f, 2f);
+        M("w_groupe", "Detail group E (test)", "Test row, effect not known yet. Change it and tell us what you see", new[] { 26, 27, 28, 30, 31 }, 0f, 0.1f, 0.25f, 0.5f, 1f, 1.5f, 2f);
+        L(i, "ambient", "Ambient light", "Light in shadows. HIGHER = brighter shadows", 0.3f, 0.6f, 0.8f, 1f, 1.3f, 1.6f, 2f, 3f);
+        Def("1");
+        L(i, "texmax", "Texture size limit", "Largest texture size. 1 = no limit. LOWER = blurrier, uses less video memory", 1f, 256f, 512f, 1024f, 2048f, 4096f);
+        Def("1 (4 GB: 512)");
+        L(i, "shade", "Crease shading", "Darkens folds and corners for depth. 0 = off", 0f, 0.3f, 0.6f, 1f);
+        Def("1");
         // 12-02 (v0.2.8): live settings of the new exe (@sharpen, @fpscap, @pipewait).
-        L(i, "sharpen", "Sharpening", "Crisper picture, 0 = off. Works with the Series S profile", 0f, 0.3f, 0.6f, 0.95f, 1.3f);
-        L(i, "fpscap", "Frame limit", "Steadier picture: fps never goes above this. 0 = no limit", 0f, 20f, 25f, 30f);
-        L(o, "fps_wave", "FPS boost", "1 = on (default), 0 = off: back to v0.2.7 if the picture breaks", 1f, 0f);
+        L(i, "sharpen", "Sharpening", "Sharper picture. 0 = off. HIGHER = sharper", 0f, 0.3f, 0.6f, 0.95f, 1.3f);
+        Def("0");
+        L(i, "fpscap", "Frame limit", "Fps never goes above this, for a steadier picture. 0 = no limit", 0f, 20f, 25f, 30f);
+        Def("0");
+        L(o, "fps_wave", "FPS boost", "1 = on, 0 = off (back to v0.2.7 if the picture breaks)", 1f, 0f);
+        Def("1");
         const string fl = "POP";
         G(fl, "hzbcpu", "CPU occluder image", "Objects vanishing? Stand still, turn this off: back = found it");
         G(fl, "hzb", "Occlusion map (all)", "Objects vanishing? Stand still, turn this off: back = found it");
@@ -273,7 +304,8 @@ class Menu : Form
             () => tail.FpsSeen ? tail.BeingMade.ToString("N0", Inv) : "-", () => !tail.FpsSeen ? 0 : tail.BeingMade > 0 ? 2 : 1);
         I(sh, "Draws waiting (per frame)", "draws without a ready pipeline are skipped: missing hair/objects",
             () => tail.FpsSeen ? tail.Dropped.ToString("N0", Inv) : "-", () => !tail.FpsSeen ? 0 : tail.Dropped > 0 ? 3 : 1);
-        L(sh, "pipewait", "Missing objects vs stutter", "Shader wait per frame (ms). Higher = fewer missing faces and objects, more hitches", 500f, 1000f, 2000f, 5000f);
+        L(sh, "pipewait", "Missing objects vs stutter", "How long a frame waits for new shaders (ms). HIGHER = fewer missing faces and objects, more stutter", 500f, 1000f, 2000f, 5000f);
+        Def("500");
         I(sh, "Pipelines compiled new", "built from scratch by the driver this run (the slow kind)",
             () => tail.Made.ToString("N0", Inv), () => tail.Made > 0 ? 2 : 0);
         I(sh, "Loaded from cache", "ready from earlier runs (fast)",
@@ -286,8 +318,10 @@ class Menu : Form
             () => tail.KnownPipes > 0 ? $"{tail.KnownPipes.ToString("N0", Inv)} / {tail.KnownShaders.ToString("N0", Inv)}" : "-");
         I(sh, "Shader cache on disk", "filled by Prepare; deleting it makes the first start very slow",
             () => cacheFiles < 0 ? "-" : $"{cacheFiles.ToString("N0", Inv)} · {(cacheBytes / 1048576.0).ToString("0", Inv)} MB", () => cacheFiles < 0 ? 0 : cacheFiles < 10000 ? 2 : 1);
-        L(o, "fg", "Frame generation (iGPU)", "1 = off; game must be started with -Fg (new exe)", 1f, 2f, 3f);
-        L(o, "audio", "Sound", "0 = off (saves CPU), 1 = on", 0f, 1f);
+        L(o, "fg", "Frame generation (iGPU)", "Extra frames made on the processor's graphics. 1 = off. Works only if frame gen is on in the launcher", 1f, 2f, 3f);
+        Def("1");
+        L(o, "audio", "Sound", "0 = off (saves some CPU), 1 = on", 0f, 1f);
+        Def("1");
         A(o, "Take screenshot", "to desktop, no menu", Shot);
         ADyn(o, "lang", () => F("Language: {0}", Loc.NativeName(lang)), "switch language", () => { lang = Loc.Next(lang); SaveFile(Auto); });
         A(o, "Full image (all on)", "every pass runs", () => { foreach (var x in all.Where(x => x.IsGroup && x.Key != "killfx")) x.Off = false; Apply(); });
@@ -443,7 +477,7 @@ class Menu : Form
 
     int Near(Item x)
     {
-        float v = x.Rva != 0 ? ReadF(x.Rva) ?? x.Steps[0] : 0.6f;
+        float v = x.Mul != null ? 1f : x.Rva != 0 ? ReadF(x.Rva) ?? x.Steps[0] : 0.6f;
         return Enumerable.Range(0, x.Steps.Length).MinBy(n => Math.Abs(x.Steps[n] - v));
     }
 
@@ -467,6 +501,7 @@ class Menu : Form
                 if (mod.ModuleName.StartsWith("victory-image-b99f876b"))
                 {
                     modBase = mod.BaseAddress.ToInt64();
+                    modSize = mod.ModuleMemorySize;
                     var b = Read(0x1df504d, 8); // bildigimiz surum mu
                     codeOk = b != null && Convert.ToHexString(b) is "C5F81105AB913608" or "C5F81105AF913608";
                     break;
@@ -524,6 +559,105 @@ class Menu : Form
         return k;
     }
 
+    // WORLD page. Once a frame the title stores 32 LOD scales at 0xa15e100 (0x3e579f5..0x3e57a75); the last
+    // store (vmovss [0xa15e128], xmm6, 8 bytes) becomes a jump to a few instructions of ours: that store, then
+    // the 32 floats times our table (cave + 0x80; 1 = as the title has it), then back to 0x3e57a7d. xmm0/ymm0
+    // is free there (both paths after it load xmm0 first). Found with the user 12-04.
+    const long LodStore = 0x3e57a75, LodBack = 0x3e57a7d, LodBlock = 0xa15e100, LodStoreTo = 0xa15e128;
+    const string LodStoreBytes = "C5FA1135AB663006";
+    long cave;
+    int cavePid;
+
+    bool WriteAbs(long at, byte[] bytes)
+    {
+        var h = W.OpenProcess(0x438, false, pid);
+        if (h == IntPtr.Zero) return false;
+        bool k = W.WriteProcessMemory(h, (IntPtr)at, bytes, (IntPtr)bytes.Length, out _);
+        W.CloseHandle(h);
+        return k;
+    }
+
+    byte[] ReadAbs(long at, int n)
+    {
+        var h = W.OpenProcess(0x410, false, pid);
+        if (h == IntPtr.Zero) return null;
+        var b = new byte[n];
+        bool k = W.ReadProcessMemory(h, (IntPtr)at, b, (IntPtr)n, out _);
+        W.CloseHandle(h);
+        return k ? b : null;
+    }
+
+    byte[] LodCaveCode(long at)
+    {
+        var c = new List<byte>();
+        void Rip(byte[] op, long target)
+        {
+            long end = at + c.Count + op.Length + 4;
+            c.AddRange(op);
+            c.AddRange(BitConverter.GetBytes((int)(target - end)));
+        }
+        Rip(new byte[] { 0xC5, 0xFA, 0x11, 0x35 }, modBase + LodStoreTo);      // vmovss [0xa15e128], xmm6 (the store we replaced)
+        for (int k = 0; k < 4; k++)
+        {
+            Rip(new byte[] { 0xC5, 0xFC, 0x10, 0x05 }, modBase + LodBlock + 32 * k); // vmovups ymm0, [block + 32k]
+            Rip(new byte[] { 0xC5, 0xFC, 0x59, 0x05 }, at + 0x80 + 32 * k);         // vmulps ymm0, ymm0, [table + 32k]
+            Rip(new byte[] { 0xC5, 0xFC, 0x11, 0x05 }, modBase + LodBlock + 32 * k); // vmovups [block + 32k], ymm0
+        }
+        c.Add(0xE9);                                                            // jmp 0x3e57a7d
+        c.AddRange(BitConverter.GetBytes((int)(modBase + LodBack - (at + c.Count + 4))));
+        return c.ToArray();
+    }
+
+    /// Puts the jump in once per game process (a menu started again finds its cave through the jump).
+    bool LodHook()
+    {
+        if (!codeOk || modBase == 0) return false;
+        if (cave != 0 && cavePid == pid) return true;
+        var cur = Read(LodStore, 8);
+        if (cur == null) return false;
+        if (cur[0] == 0xE9)
+        {
+            long found = modBase + LodStore + 5 + BitConverter.ToInt32(cur, 1);
+            var code = LodCaveCode(found);
+            var there = ReadAbs(found, code.Length);
+            if (there == null || !there.AsSpan().SequenceEqual(code)) return false;
+            cave = found; cavePid = pid;
+            return true;
+        }
+        if (Convert.ToHexString(cur) != LodStoreBytes) return false;
+        var h = W.OpenProcess(0x438, false, pid);
+        if (h == IntPtr.Zero) return false;
+        long got = 0, from = (modBase + modSize + 0xFFFF) & ~0xFFFFL;
+        // Within reach of a 32-bit jump: past the image first, then below it.
+        for (long a = from; got == 0 && a < from + 0x60000000; a += 0x10000)
+            got = (long)W.VirtualAllocEx(h, (IntPtr)a, (IntPtr)0x1000, 0x3000, 0x40);
+        for (long a = (modBase - 0x10000) & ~0xFFFFL; got == 0 && a > modBase - 0x60000000; a -= 0x10000)
+            got = (long)W.VirtualAllocEx(h, (IntPtr)a, (IntPtr)0x1000, 0x3000, 0x40);
+        W.CloseHandle(h);
+        if (got == 0) return false;
+        var ones = new byte[128];
+        for (int n = 0; n < 32; n++) BitConverter.GetBytes(1f).CopyTo(ones, 4 * n);
+        if (!WriteAbs(got + 0x80, ones) || !WriteAbs(got, LodCaveCode(got))) return false;
+        var jump = new byte[8];
+        jump[0] = 0xE9;
+        BitConverter.GetBytes((int)(got - (modBase + LodStore + 5))).CopyTo(jump, 1);
+        jump[5] = jump[6] = jump[7] = 0x90;
+        if (!WriteCode(LodStore, jump)) return false;
+        cave = got; cavePid = pid;
+        return true;
+    }
+
+    bool WriteLodTable()
+    {
+        var t = new float[32];
+        Array.Fill(t, 1f);
+        foreach (var x in all.Where(x => x.Mul != null && x.At >= 0))
+            foreach (var n in x.Mul) t[n] = Math.Max(x.Steps[x.At], 0.0001f); // never 0: the title divides by some
+        var b = new byte[128];
+        for (int n = 0; n < 32; n++) BitConverter.GetBytes(t[n]).CopyTo(b, 4 * n);
+        return WriteAbs(cave + 0x80, b);
+    }
+
     // The game moves its world clamp(frame time, ..., 1/15 s) per frame (+0x2226040): below 15 fps the world runs
     // slow. The two loads of that ceiling (vmovss xmm, [rip+disp32]) are pointed at another constant the image has.
     // Places and constants from ProjectLeonida/mandy hooks.rs (after kylepelham/El1xr 9372c47f, GPL-3.0), 1.0.2.1.
@@ -570,6 +704,8 @@ class Menu : Form
             }
             foreach (var x in all.Where(x => x.GameStep && x.At >= 0 && modBase != 0))
                 if (!SetGameStep((int)x.Steps[x.At])) Say(F("write failed: {0}", ItemName(x)));
+            if (modBase != 0 && ((cave != 0 && cavePid == pid) || all.Any(x => x.Mul != null && x.At >= 0)))
+                if (!LodHook() || !WriteLodTable()) Say(F("write failed: {0}", T("WORLD")));
             SaveFile(Auto);
             hist.Clear(); // ortalama yeni ayarla baslasin
         }
@@ -863,7 +999,8 @@ class Menu : Form
 
         // satirlar
         var rows = Rows;
-        const int rh = 30;
+        // 30 px a row, less on full pages (TOOLS) so the last rows stay above the note card.
+        int rh = Math.Clamp((int)((Ht - 134 - y) / Math.Max(rows.Count, 1)), 22, 30);
         for (int n = 0; n < rows.Count; n++, y += rh)
         {
             var it = rows[n];
@@ -892,19 +1029,25 @@ class Menu : Form
             }
             else
             {
-                string v = it.At >= 0 ? it.Steps[it.At].ToString("0.##", Inv) : it.Rva != 0 ? (ReadF(it.Rva)?.ToString("0.##", Inv) ?? "-") : T("default");
+                string v = it.Mul != null && it.At >= 0 ? (it.Steps[it.At] == 0 ? T("OFF") : "x" + it.Steps[it.At].ToString("0.##", Inv))
+                    : it.At >= 0 ? it.Steps[it.At].ToString("0.##", Inv) : it.Rva != 0 ? (ReadF(it.Rva)?.ToString("0.##", Inv) ?? "-") : T("default");
                 float pillAnchor = rtl ? anchor + (on ? 12 : 0) : anchor - (on ? 12 : 0);
                 Pill(g, v, fVal, it.At >= 0 ? Accent : Neutral, pillAnchor, y, rh - 2, on, rtl, sfRtlCenter);
             }
         }
 
         // aciklama karti
-        var note = new RectangleF(18, Ht - 100, Wd - 36, 52);
+        var note = new RectangleF(18, Ht - 128, Wd - 36, 80);
         Fill(g, Card, note, 10);
         if (row < rows.Count)
         {
+            var cur = rows[row];
             using var nb = new SolidBrush(Color.FromArgb(205, 210, 220));
-            g.DrawString(T(rows[row].Note), fSmall, nb, new RectangleF(note.X + 12, note.Y + 8, note.Width - 24, note.Height - 12), sf);
+            g.DrawString(T(cur.Note), fSmall, nb, new RectangleF(note.X + 12, note.Y + 7, note.Width - 24, 50), sf);
+            // 12-04 (user): the default under every note, so a changed value can be put back.
+            string def = cur.IsGroup ? T(cur.DefOff ? "OFF" : "ON") : cur.Def;
+            if (def != null)
+                g.DrawString(F("Default: {0}", def), fSmall, accent, new RectangleF(note.X + 12, note.Bottom - 22, note.Width - 24, 18), sf);
         }
 
         // alt: tuslar ya da mesaj
