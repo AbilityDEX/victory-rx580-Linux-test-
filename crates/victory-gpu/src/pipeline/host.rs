@@ -389,6 +389,44 @@ pub(crate) struct EmulatedMeshPipeline {
     pub(crate) vs_srv_param: u32,
     pub(crate) max_primitives: u32,
     pub(crate) group_stride_bytes: u32,
+    /// The groups also write index lists, drawn indexed (`VICTORY_EMU_INDEXED`).
+    pub(crate) indexed: bool,
+}
+
+impl EmulatedMeshPipeline {
+    /// The bytes a group takes in a slot: its data, and with
+    /// [`Self::indexed`] its `max_primitives` index triples after all groups'.
+    pub(crate) fn group_bytes(&self) -> u64 {
+        u64::from(self.group_stride_bytes)
+            + if self.indexed { 12 * u64::from(self.max_primitives) } else { 0 }
+    }
+
+    /// The groups a slot of `slot_bytes` holds (at most 65,535; 0: none).
+    pub(crate) fn capacity(&self, slot_bytes: u64) -> u32 {
+        match self.group_bytes() {
+            0 => 0,
+            g => u32::try_from(slot_bytes / g).unwrap_or(u32::MAX).min(65_535),
+        }
+    }
+
+    /// With [`Self::indexed`]: the index buffer of a slot at `gpu` filled for
+    /// `capacity` groups (as the compute pass was told).
+    pub(crate) fn index_view(
+        &self,
+        gpu: u64,
+        capacity: u32,
+    ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_VIEW> {
+        if !self.indexed {
+            return None;
+        }
+        let at = u64::from(capacity) * u64::from(self.group_stride_bytes);
+        let bytes = u64::from(capacity) * 12 * u64::from(self.max_primitives);
+        Some(windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: gpu + at,
+            SizeInBytes: u32::try_from(bytes).ok()?,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        })
+    }
 }
 
 pub(crate) struct HostPipeline {
@@ -972,7 +1010,19 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host emulated mesh pipeline");
+            tracing::info!(?shaders, indexed = emu.indexed, "host emulated mesh pipeline");
+            {
+                // How many emulated mesh pipelines draw indexed (`VICTORY_EMU_INDEXED`)
+                // and how many keep the corner path (per-primitive outputs).
+                static KINDS: [std::sync::atomic::AtomicU64; 2] =
+                    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+                KINDS[usize::from(!emu.indexed)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let [i, c] = [0, 1].map(|k| KINDS[k].load(std::sync::atomic::Ordering::Relaxed));
+                let n = i + c;
+                if matches!(n, 1 | 10 | 100) || n % 250 == 0 {
+                    tracing::info!(indexed = i, corner = c, "emulated mesh pipelines so far");
+                }
+            }
             if victory_shader::emit::host_settings()[0] == 32 {
                 static EMU_MS_OK: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
@@ -1021,6 +1071,7 @@ impl HostPipeline {
                     vs_srv_param,
                     max_primitives: emu.max_primitives,
                     group_stride_bytes: emu.group_stride_bytes,
+                    indexed: emu.indexed,
                 }),
                 slots: 0,
                 inputs: Vec::new(),

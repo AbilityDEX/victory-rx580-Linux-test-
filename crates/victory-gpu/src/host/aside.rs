@@ -20,16 +20,20 @@ pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
 
 /// Since the last frame line: microseconds lists waited at their close.
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The same, where lists were submitted (`@coming_at_submit=1`).
+pub(crate) static WAITED_SUBMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Coming {
-    /// What was found.
-    pub(crate) fn wait(&self) -> Vec<Refresh> {
+    /// What was found (`at_submit`: waited for where the list is submitted,
+    /// not at its close).
+    pub(crate) fn wait(&self, at_submit: bool) -> Vec<Refresh> {
         let began = std::time::Instant::now();
         let _waiting = crate::timeline::span("a list's close waits for the heap's views");
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.take() {
-                WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let waited = if at_submit { &WAITED_SUBMIT } else { &WAITED };
+                waited.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 return found;
             }
             found = self.1.wait(found).unwrap_or_else(|e| e.into_inner());
@@ -135,8 +139,8 @@ mod tests {
         });
         assert!(coming.0.lock().unwrap().is_none());
         go.send(()).unwrap();
-        assert!(coming.wait().is_empty());
-        assert!(begin(|| panic!("a panic of the work")).wait().is_empty());
-        assert!(begin(Vec::new).wait().is_empty());
+        assert!(coming.wait(false).is_empty());
+        assert!(begin(|| panic!("a panic of the work")).wait(true).is_empty());
+        assert!(begin(Vec::new).wait(false).is_empty());
     }
 }

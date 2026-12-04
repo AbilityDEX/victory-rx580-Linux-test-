@@ -92,10 +92,23 @@ pub(crate) enum LiveFlag {
     TableContentDedup = 45,
     // Task 22 (Wyrchik tips — exact fence/value waits):
     ExactFenceWait = 46,
+    // Darner port (12-04): needless UAV barriers left out.
+    UavFold = 47,
+    // 12-04: the same render targets again keep emulated mesh batches.
+    EmuKeepBatch = 48,
+    // Diagnostics builds only (timing experiments, a picture may break).
+    BarrierTestGroups = 49,
+    BarrierTestIndirect = 50,
+    // 12-04: a list's close does not wait for the heap pass begun beside it;
+    // its submission does (`crate::host::HostList::take_coming`).
+    ComingAtSubmit = 51,
+    // 12-04 hitches: our streaming (DirectStorage) workers run below normal,
+    // level with the title's job threads (`crate::cores::stream_priority`).
+    StreamLow = 52,
 }
 
 #[cfg(windows)]
-const LIVE_COUNT: usize = 47;
+const LIVE_COUNT: usize = 53;
 
 #[cfg(windows)]
 const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
@@ -146,6 +159,12 @@ const LIVE_KEYS: [(&str, LiveFlag); LIVE_COUNT] = [
     ("frame_view_cache", LiveFlag::FrameViewCache),
     ("table_content_dedup", LiveFlag::TableContentDedup),
     ("exact_fence_wait", LiveFlag::ExactFenceWait),
+    ("uav_fold", LiveFlag::UavFold),
+    ("emu_keep_batch", LiveFlag::EmuKeepBatch),
+    ("barrier_test_groups", LiveFlag::BarrierTestGroups),
+    ("barrier_test_indirect", LiveFlag::BarrierTestIndirect),
+    ("coming_at_submit", LiveFlag::ComingAtSubmit),
+    ("stream_low", LiveFlag::StreamLow),
 ];
 
 /// Which v0.2.8 fps-wave default group a live flag belongs to.
@@ -272,6 +291,18 @@ static LIVE_FPS_WAVE_HOST: AtomicU8 = AtomicU8::new(0);
 #[cfg(windows)]
 static LIVE_LATE_WAIT_LISTS: AtomicUsize = AtomicUsize::new(0);
 
+/// Live integer override for how many threads (this one counted) make the
+/// views picked by index (`@view_threads=<N>`, 1..=6; `0` = unset, the
+/// `VICTORY_VIEW_THREADS` / CPU profile count). See `crate::land::each_view`.
+#[cfg(windows)]
+static LIVE_VIEW_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Live priority for the title's threads that ask for "highest"
+/// (`@title_highest=<-2..1>`, as `VICTORY_TITLE_HIGHEST`), stored plus 10;
+/// `0` = unset (each keeps the priority it was given at start).
+#[cfg(windows)]
+static LIVE_TITLE_HIGHEST: AtomicUsize = AtomicUsize::new(0);
+
 /// Cached `VICTORY_FPS_WAVE` master env check (default ON unless `"0"`).
 #[cfg(windows)]
 #[inline(always)]
@@ -359,11 +390,29 @@ pub(crate) fn read_live(text: &str) {
     let mut fps_wave_gpu = 0u8;
     let mut fps_wave_host = 0u8;
     let mut late_lists = 0usize;
+    let mut view_threads = 0usize;
+    let mut title_highest = 0usize;
     for line in text.lines() {
         let Some(rest) = line.trim().strip_prefix('@') else { continue };
         let Some((k, v)) = rest.split_once('=') else { continue };
         let k = k.trim();
         let v = v.trim();
+        if k.eq_ignore_ascii_case("title_highest") {
+            if let Ok(n) = v.parse::<i32>()
+                && (-2..=1).contains(&n)
+            {
+                title_highest = (n + 10) as usize;
+            }
+            continue;
+        }
+        if k.eq_ignore_ascii_case("view_threads") {
+            if let Ok(n) = v.parse::<usize>()
+                && n > 0
+            {
+                view_threads = n.clamp(1, 6);
+            }
+            continue;
+        }
         if k.eq_ignore_ascii_case("late_wait_lists") {
             if let Ok(n) = v.parse::<usize>()
                 && n > 0
@@ -418,6 +467,25 @@ pub(crate) fn read_live(text: &str) {
         );
     }
     LIVE_LATE_WAIT_LISTS.store(late_lists, Relaxed);
+    if LIVE_VIEW_THREADS.swap(view_threads, Relaxed) != view_threads {
+        tracing::info!(view_threads, "live @view_threads changed (0 = the started count)");
+    }
+    LIVE_TITLE_HIGHEST.store(title_highest, Relaxed);
+}
+
+/// Live `@title_highest=<-2..1>` if set, else `None`.
+#[cfg(windows)]
+pub(crate) fn live_title_highest() -> Option<i32> {
+    let n = LIVE_TITLE_HIGHEST.load(Relaxed);
+    (n > 0).then(|| n as i32 - 10)
+}
+
+/// Live `@view_threads=<N>` override if set (> 0), else `None`.
+#[cfg(windows)]
+#[inline(always)]
+pub(crate) fn live_view_threads() -> Option<usize> {
+    let n = LIVE_VIEW_THREADS.load(Relaxed);
+    (n > 0).then_some(n)
 }
 
 /// Logs one startup line announcing the resolved v0.2.8 fps-wave master,

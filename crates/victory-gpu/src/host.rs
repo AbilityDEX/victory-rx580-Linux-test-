@@ -44,6 +44,14 @@ pub(crate) const MESH_EMU_MAX_SLOTS: usize = 16;
 /// batched UAV->SRV barrier -> GFX0..GFXn) before flushing (`VICTORY_MESH_BATCH`,
 /// default 8; set `1` to disable batching and allocate a single 32 MiB slot).
 pub(crate) fn mesh_batch_limit() -> usize {
+    match MESH_BATCH_LIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => mesh_batch_slots(),
+        live => live.min(mesh_batch_slots()),
+    }
+}
+
+/// Slots made at the start: `VICTORY_MESH_BATCH` (default 8, `1..=16`).
+fn mesh_batch_slots() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_MESH_BATCH")
@@ -52,6 +60,23 @@ pub(crate) fn mesh_batch_limit() -> usize {
             .unwrap_or(8)
             .clamp(1, MESH_EMU_MAX_SLOTS)
     })
+}
+
+/// A batch size set while the title runs: the line `@mesh_batch=<2..16>` of
+/// the skip file (0 or none: `VICTORY_MESH_BATCH`), at most the slots made
+/// at the start. With more slots made than used, the batches are shorter.
+static MESH_BATCH_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Takes the line `@mesh_batch=<n>` of the skip file.
+pub(crate) fn read_live_mesh_batch(text: &str) {
+    let n = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@mesh_batch=")?.trim().parse::<usize>().ok())
+        .filter(|n| (2..=MESH_EMU_MAX_SLOTS).contains(n))
+        .unwrap_or(0);
+    if MESH_BATCH_LIVE.swap(n, std::sync::atomic::Ordering::Relaxed) != n {
+        tracing::info!(live = n, slots = mesh_batch_slots(), "emulated mesh batch (@mesh_batch; 0: VICTORY_MESH_BATCH)");
+    }
 }
 
 /// Bytes of one emulated mesh slot: `VICTORY_MESH_SLOT_MB=<8..64>` (default
@@ -141,6 +166,18 @@ pub(crate) fn vram_budget_cap() -> Option<u64> {
         tracing::info!(mb, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
         Some(mb << 20)
     })
+}
+
+/// The state mesh emulation slots are read in by draws: shader resource,
+/// and with `VICTORY_EMU_INDEXED=1` index buffer too.
+pub(crate) fn emu_read_state() -> D3D12_RESOURCE_STATES {
+    if victory_shader::emit::emu_indexed_on() {
+        D3D12_RESOURCE_STATES(
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_INDEX_BUFFER.0,
+        )
+    } else {
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    }
 }
 
 pub(crate) struct MeshEmuBuffers {
@@ -947,6 +984,9 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
+    if let Some(host) = made_host() {
+        crate::hang_guard::device_removed(&host.device);
+    }
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
         return;
@@ -969,6 +1009,23 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 /// frame-rate line.
 static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Times the frame-rate line took (swapped to 0) the counters above: the
+/// slow-frame line ([`Meter::slow_frame`]) reads them whole after that.
+static LINE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_SLOW_FRAME_MS=<ms>` (off without it): one line for each frame at
+/// least that long between presents and well over the frames before it.
+fn slow_frame_ms() -> f64 {
+    static MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_SLOW_FRAME_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|ms| *ms > 0.0)
+            .unwrap_or(0.0)
+    })
+}
 
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued; how much of
@@ -1238,6 +1295,18 @@ fn create() -> windows::core::Result<Host> {
                 );
             } else {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
+            }
+        } else if crate::hang_guard::on() {
+            // The hang guard: breadcrumbs only (which list a hung card
+            // stopped in), no names, markers or page faults.
+            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+            if D3D12GetDebugInterface(&mut dred).is_ok()
+                && let Some(dred) = dred
+            {
+                dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                tracing::info!("hang guard on: the card's breadcrumbs name what a hang stopped in (VICTORY_HANG_GUARD=0: off)");
+            } else {
+                tracing::warn!("hang guard: no device-removed data settings on this system");
             }
         }
         let mut device: Option<ID3D12Device> = None;
@@ -1614,7 +1683,9 @@ fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
         return Some(buf);
     }
-    let made = host()?.uav_buffer(size)?;
+    // 256 bytes past the batches: an indexed emulated mesh draw of a
+    // record's last argument slot reads 4 bytes past it (`VICTORY_EMU_INDEXED`).
+    let made = host()?.uav_buffer(size + 256)?;
     name(&made, || format!("indirect batches {size:#x}"));
     Some(made)
 }
@@ -4402,6 +4473,10 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+    // (Their steps whole first: `@coming_at_submit=1`.)
+    for list in next {
+        list.coming_for_submit();
+    }
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
         return false;
     }
@@ -5505,7 +5580,7 @@ impl Host {
         const META_SIZE: u64 = 256;
         self.mesh_emu
             .get_or_init(|| {
-                let slot_count = mesh_batch_limit();
+                let slot_count = mesh_batch_slots();
                 let out_size: u64 = mesh_slot_bytes(slot_count);
                 let heap = D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -5865,6 +5940,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
+            crate::hang_guard::list_made(list.as_raw() as usize, &pipelines);
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
@@ -7158,6 +7234,9 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        for run in runs {
+            run.coming_for_submit();
+        }
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         let _ = self.submit(runs, &[], false, false, None);
@@ -7194,6 +7273,9 @@ impl Host {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
+        }
+        for &i in &order {
+            lists[i].host().coming_for_submit();
         }
         late_threads();
         if let Some(cut) = {
@@ -8758,7 +8840,7 @@ impl HostList {
                 barriers.push(transition(
                     buf,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    emu_read_state(),
                 ));
             }
         }
@@ -8783,7 +8865,7 @@ impl HostList {
             if need & (1u16 << i) != 0 {
                 barriers.push(transition(
                     buf,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    emu_read_state(),
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 ));
             }
@@ -8818,7 +8900,11 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        // (`@coming_at_submit=1`: the submission takes them, not the close:
+        // the thread that recorded the list goes on to the next one.)
+        if !crate::live_off!(crate::switch::LiveFlag::ComingAtSubmit, "VICTORY_COMING_AT_SUBMIT") {
+            self.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -8851,12 +8937,23 @@ impl HostList {
 
     /// The refreshes that were still to come are put among the steps.
     fn take_coming(&self) {
+        self.take_coming_at(false);
+    }
+
+    /// As [`HostList::take_coming`], where the list is submitted
+    /// (`@coming_at_submit=1` left them to it; nothing if they were put
+    /// among the steps already).
+    pub(crate) fn coming_for_submit(&self) {
+        self.take_coming_at(true);
+    }
+
+    fn take_coming_at(&self, at_submit: bool) {
         let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
         let found = {
             let _pp = crate::prep_parts::Scope::plain(crate::prep_parts::Part::RecCloseWait);
-            coming.wait()
+            coming.wait(at_submit)
         };
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
@@ -10513,11 +10610,13 @@ fn split_line(frames: f64) {
     }
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close, {:.1} where they were \
+         submitted (@coming_at_submit)",
         h[0],
         h[1],
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        aside::WAITED_SUBMIT.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
 }
 
@@ -12406,9 +12505,37 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// For the slow-frame line: the last present, frames presented, the usual
+    /// frame (ms, moving average), the counters at the last present and the
+    /// line epoch then.
+    last_frame: std::time::Instant,
+    frame_no: u64,
+    usual_ms: f64,
+    snap: [u64; 8],
+    snap_epoch: u64,
+    /// For the window title's state: the last present and the longest time
+    /// between two presents since the last title.
+    prev_present: std::time::Instant,
+    worst_gap_ms: f64,
     /// The caption the window had, once read.
     #[allow(dead_code)]
     caption: Option<Vec<u16>>,
+}
+
+/// What the game is doing, for the window title: shaders still being built
+/// (draws without one are left out meanwhile), a stutter in the last second
+/// (a frame of 2.5 times the average and 200 ms or more), many textures
+/// coming in, or nothing of these.
+fn title_state(making: u64, worst_ms: f64, avg_ms: f64, texture_mb: f64) -> String {
+    if making > 0 {
+        format!("building shaders ({making} left)")
+    } else if worst_ms >= 200.0 && worst_ms >= avg_ms * 2.5 {
+        format!("stutter ({worst_ms:.0} ms frame)")
+    } else if texture_mb >= 48.0 {
+        "loading textures".to_owned()
+    } else {
+        "running".to_owned()
+    }
 }
 
 impl Meter {
@@ -12422,8 +12549,70 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            last_frame: now,
+            frame_no: 0,
+            usual_ms: 0.0,
+            snap: [0; 8],
+            snap_epoch: 0,
+            prev_present: now,
+            worst_gap_ms: 0.0,
             caption: None,
         }
+    }
+
+    /// The slow-frame line (`VICTORY_SLOW_FRAME_MS`): where the time between
+    /// two presents went. Ours: preparing submissions (of it title memory
+    /// copies and texture refreshes), waiting for the card, copying back;
+    /// the rest is outside our submissions (the title's own work and waits,
+    /// or a thread of ours it waited for).
+    fn slow_frame(&mut self) {
+        let limit = slow_frame_ms();
+        if limit <= 0.0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let gap = now.duration_since(self.last_frame).as_secs_f64() * 1000.0;
+        self.last_frame = now;
+        self.frame_no += 1;
+        let epoch = LINE_EPOCH.load(Ordering::Relaxed);
+        let cur = [
+            SUBMISSION_US[0].load(Ordering::Relaxed),
+            SUBMISSION_US[1].load(Ordering::Relaxed),
+            PREPARING[0].load(Ordering::Relaxed),
+            PREPARING[1].load(Ordering::Relaxed),
+            PREPARING[2].load(Ordering::Relaxed),
+            PREPARING[3].load(Ordering::Relaxed),
+            COPY_BACK[0].load(Ordering::Relaxed),
+            crate::draw::drawn(),
+        ];
+        let taken = epoch != self.snap_epoch;
+        let d: [u64; 8] =
+            std::array::from_fn(|i| if taken && i < 7 { cur[i] } else { cur[i].saturating_sub(self.snap[i]) });
+        (self.snap, self.snap_epoch) = (cur, epoch);
+        let usual = self.usual_ms;
+        // The usual frame follows slowly and takes a spike only in part.
+        self.usual_ms = if usual == 0.0 { gap } else { usual * 0.9 + gap.min(usual * 2.0) * 0.1 };
+        if self.frame_no < 3 || gap < limit || gap < usual * 1.6 {
+            return;
+        }
+        let ms = |us: u64| us as f64 / 1e3;
+        let ours = ms(d[0]) + ms(d[1]) + ms(d[6]);
+        tracing::info!(
+            "slow frame {}: {gap:.0} ms between presents (usual {usual:.0}); ours: preparing {:.1} ms (copies {:.1} ms {:.1} MB, \
+             textures {:.1} ms {:.1} MB), waiting for the card {:.1} ms, copying back {:.1} ms; outside our submissions \
+             {:.0} ms; {} draws, {} pipelines waiting (VICTORY_SLOW_FRAME_MS)",
+            self.frame_no,
+            ms(d[0]),
+            ms(d[2]),
+            d[3] as f64 / 1e6,
+            ms(d[4]),
+            d[5] as f64 / 1e6,
+            ms(d[1]),
+            ms(d[6]),
+            (gap - ours).max(0.0),
+            d[7],
+            crate::pipeline::making()
+        );
     }
 
     /// Whether the next frame counted makes the frame-rate line.
@@ -12451,10 +12640,17 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        self.slow_frame();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
+        }
+        {
+            let now = std::time::Instant::now();
+            let gap = now.duration_since(self.prev_present).as_secs_f64() * 1000.0;
+            self.prev_present = now;
+            self.worst_gap_ms = self.worst_gap_ms.max(gap);
         }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -12466,6 +12662,14 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        // What the game is doing, for the window title (read before the
+        // lines' thread takes the counters).
+        let state = title_state(
+            crate::pipeline::making(),
+            std::mem::take(&mut self.worst_gap_ms),
+            ms,
+            PREPARING[3].load(Ordering::Relaxed) as f64 / 1e6 / frames,
+        );
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
         // ([`meter_lines`]), not by the presenting thread, the lane: about
@@ -12489,6 +12693,7 @@ impl Meter {
             let [back_ms, back_mb] = [0, 1].map(|i| {
                 COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
             });
+            LINE_EPOCH.fetch_add(1, Ordering::Relaxed);
             let dropped = crate::draw::take_dropped() as f64 / frames;
             let skipped_list = crate::draw::take_skipped_by_list() as f64 / frames;
             let skipped_builder = crate::draw::take_skipped_builder() as f64 / frames;
@@ -12750,9 +12955,9 @@ impl Meter {
         let mult = crate::igpu_fg::active_multiplier();
         let text = if mult >= 2 {
             let shown_fps = crate::igpu_fg::display_fps().unwrap_or(fps * f64::from(mult));
-            format!("{base_title} | {shown_fps:.0} fps (iGPU {mult}x, base {fps:.1}) {ms:.1} ms/frame")
+            format!("{base_title} | {state} | {shown_fps:.0} fps (iGPU {mult}x, base {fps:.1}) {ms:.1} ms/frame")
         } else {
-            format!("{base_title} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+            format!("{base_title} | {state} | {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
         };
         let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);

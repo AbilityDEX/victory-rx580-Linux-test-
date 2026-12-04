@@ -80,6 +80,13 @@ const GREEN: [u8; 4] = [138, 236, 72, 255];
 const YELLOW: [u8; 4] = [245, 208, 66, 255];
 const ORANGE: [u8; 4] = [246, 134, 54, 255];
 const RED: [u8; 4] = [242, 76, 66, 255];
+/// Old Wolf orange (the launcher icon's).
+const WOLF: [u8; 4] = [222, 118, 8, 255];
+
+/// The Old Wolf icon, `LOGO` x `LOGO` RGBA with straight alpha (made from
+/// the launcher's `Assets/OldWolf.ico`).
+const LOGO: u32 = 14;
+const LOGO_RGBA: &[u8] = include_bytes!("panel_logo.rgba");
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -243,6 +250,28 @@ impl Canvas {
         let y1 = (y + h).min(self.h as u32) as usize;
         for yy in (y as usize).min(y1)..y1 {
             self.rgba[yy * self.w + (x as usize).min(x1)..yy * self.w + x1].fill(color);
+        }
+    }
+
+    /// Lays `w` x `h` RGBA pixels (straight alpha) over the canvas at `(x, y)`.
+    fn image(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let (cx, cy) = ((x + xx) as usize, (y + yy) as usize);
+                let at = ((yy * w + xx) * 4) as usize;
+                if cx >= self.w || cy >= self.h || at + 4 > rgba.len() {
+                    continue;
+                }
+                let a = u32::from(rgba[at + 3]);
+                if a == 0 {
+                    continue;
+                }
+                let under = &mut self.rgba[cy * self.w + cx];
+                for i in 0..3 {
+                    under[i] = ((u32::from(rgba[at + i]) * a + u32::from(under[i]) * (255 - a)) / 255) as u8;
+                }
+                under[3] = under[3].max(rgba[at + 3]);
+            }
         }
     }
 
@@ -589,10 +618,10 @@ fn paint_hud(s: &Snapshot) -> Canvas {
         s.fps
     };
     let fps_str = format!("{:.0} FPS", shown_fps.round());
-    let next_x = c.text(8, 6, 2, fps_color(shown_fps), &fps_str);
+    let mut next_x = c.text(8, 6, 2, fps_color(shown_fps), &fps_str);
     if mult >= 2 {
         let fg_badge = format!("IGPU {}X", mult);
-        c.text(next_x + 6, 10, 1, GREEN, &fg_badge);
+        next_x = c.text(next_x + 6, 10, 1, GREEN, &fg_badge);
     }
     let badge = if mult >= 2 {
         format!("B{:.1}|{}X{}", s.fps, s.width, s.height)
@@ -601,6 +630,18 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     };
     let bx = BASE_W.saturating_sub(8 + badge.len() as u32 * 6);
     c.text_sep(bx, 10, 1, MUTED, &badge);
+
+    // Old Wolf mark in the header's gap, left of the badge: the wolf and its
+    // name, or the wolf alone where the name does not fit.
+    let name_w = "OLD WOLF".len() as u32 * 6 - 1;
+    let with_name = LOGO + 4 + name_w;
+    if bx >= next_x + 8 + with_name + 8 {
+        let lx = bx - 8 - with_name;
+        c.image(lx, 4, LOGO, LOGO, LOGO_RGBA);
+        c.text(lx + LOGO + 4, 10, 1, WOLF, "OLD WOLF");
+    } else if bx >= next_x + 8 + LOGO + 8 {
+        c.image(bx - 8 - LOGO, 4, LOGO, LOGO, LOGO_RGBA);
+    }
 
     // 2. Draws | Dropped | GPU ms.
     let row2 = format!("DRW {} | DRP {} | GPU {:.0}MS", s.draws, s.dropped, s.gpu_ms);

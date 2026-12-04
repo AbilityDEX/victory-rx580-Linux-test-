@@ -1780,6 +1780,8 @@ fn emulated_wave64_mesh_ballot_readlane_lowers_to_wave32() {
 
     assert_eq!(psv0_wave_and_threads(&shader.dxil), (32, 32, 64));
     let mut emu = shader.mesh_emulation.clone().expect("mesh_emulation");
+    // No per-primitive outputs: indexed under `VICTORY_EMU_INDEXED=1`.
+    assert_eq!(emu.indexed, super::emu_indexed_on());
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil)
             .expect("lowered wave32 emulated-mesh CS DXIL validates");

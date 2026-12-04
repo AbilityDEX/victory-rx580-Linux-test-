@@ -494,10 +494,22 @@ pub(crate) fn translation() -> [u8; 32] {
 /// shaders whose `DB_SHADER_CONTROL` bit 12 triggers `ForceEarlyDepthStencil`.
 fn key_for(container: &[u8]) -> [u8; 32] {
     let base = build();
-    if victory_shader::emit::early_depth_affected(container) {
+    let base = if victory_shader::emit::early_depth_affected(container) {
         let mut h = blake3::Hasher::new();
         h.update(&base);
         h.update(b"VICTORY_EARLY_DEPTH=1");
+        *h.finalize().as_bytes()
+    } else {
+        base
+    };
+    // `VICTORY_EMU_VS_CULL=1` / `VICTORY_EMU_INDEXED=1`: only mesh shaders'
+    // translations change.
+    if let Some(tag) = victory_shader::emit::mesh_emu_tag()
+        && victory_shader::emit::emu_vs_cull_affected(container)
+    {
+        let mut h = blake3::Hasher::new();
+        h.update(&base);
+        h.update(tag);
         *h.finalize().as_bytes()
     } else {
         base
@@ -808,7 +820,8 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
     }
     match &s.mesh_emulation {
         Some(emu) => {
-            word(&mut out, 1);
+            // 2: an indexed emulation (`VICTORY_EMU_INDEXED`), else 1 as before.
+            word(&mut out, if emu.indexed { 2 } else { 1 });
             word(&mut out, emu.vs_dxil.len() as u32);
             out.extend(&emu.vs_dxil);
             word(&mut out, emu.max_vertices);
@@ -889,11 +902,12 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     }
     let mesh_emulation = match r.word()? {
         0 => None,
-        1 => Some(MeshEmulation {
+        tag @ (1 | 2) => Some(MeshEmulation {
             vs_dxil: r.list()?,
             max_vertices: r.word()?,
             max_primitives: r.word()?,
             group_stride_bytes: r.word()?,
+            indexed: tag == 2,
         }),
         _ => return None,
     };
@@ -1012,7 +1026,13 @@ mod tests {
             max_vertices: 64,
             max_primitives: 84,
             group_stride_bytes: 4096,
+            indexed: false,
         });
+        let emu_bytes = encode(&emu_shader, "made by");
+        assert_eq!(decode(&emu_bytes), Some((emu_shader.clone(), b"made by".to_vec())));
+        if let Some(e) = emu_shader.mesh_emulation.as_mut() {
+            e.indexed = true;
+        }
         let emu_bytes = encode(&emu_shader, "made by");
         assert_eq!(decode(&emu_bytes), Some((emu_shader, b"made by".to_vec())));
     }

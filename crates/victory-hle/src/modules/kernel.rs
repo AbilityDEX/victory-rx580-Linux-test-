@@ -474,9 +474,21 @@ fn title_priority_max() -> i32 {
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    const HIGHEST: i32 = 2;
+    let asked = priority;
     let priority = if as_set { priority } else { title_priority(priority) };
     let priority = cap_title_priority(priority, title_priority_max());
     let priority = title_highest().map_or(priority, |most| highest_at(priority, most));
+    // A "highest" thread is kept for the live `@title_highest` (12-04 hitches).
+    #[cfg(windows)]
+    let priority = if asked == HIGHEST {
+        victory_gpu::title_highest_thread(thread as usize, priority);
+        victory_gpu::title_highest_now(priority)
+    } else {
+        priority
+    };
+    #[cfg(not(windows))]
+    let _ = (asked, HIGHEST);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -680,6 +692,7 @@ mod host {
     pub(super) fn report_unhandled(info: *const c_void) {
         // SAFETY: the system's exception pointers, passed to the filter.
         unsafe { victory_loader::report_unhandled(info.cast()) };
+        victory_gpu::title_crashed();
     }
 
     pub(super) fn note_title_output(line: &str) {

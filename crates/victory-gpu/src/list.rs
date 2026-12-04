@@ -925,6 +925,65 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// `VICTORY_UAV_FOLD=1` (off by default; ported from Darner's
+/// `DARNER_UAV_FOLD`): the unordered access barriers of one title barrier
+/// call are left out when no GPU work at all was recorded in the list since
+/// its last full wait (`HostList::work_dirty`, stricter than Darner's
+/// writes-only check), and folded into one full wait when the call needs one
+/// anyway (a buffer named, or the title's own full wait). Transitions and
+/// aliasing barriers are always kept.
+#[cfg(windows)]
+fn uav_fold() -> bool {
+    // Live: `@uav_fold=0|1` in the skip file beats the variable.
+    crate::live_off!(crate::switch::LiveFlag::UavFold, "VICTORY_UAV_FOLD")
+}
+
+/// [`uav_fold`] counters: title barrier calls with a UAV barrier or a buffer,
+/// UAV barriers asked for, full waits recorded, UAV barriers on resources kept.
+#[cfg(windows)]
+static UAV_FOLD_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Applies [`uav_fold`] to a call's host barriers `host`; `on_buffers` when
+/// the call names a buffer (which needs a full wait, as without the fold).
+#[cfg(windows)]
+fn fold_uavs(list: &crate::host::HostList, host: &mut Vec<Barrier>, on_buffers: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let asked = host.iter().filter(|b| b.kind == 2).count() as u64;
+    if asked == 0 && !on_buffers {
+        return;
+    }
+    let busy = list.work_dirty();
+    let global = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+    let full = busy && (on_buffers || global);
+    if !busy || full {
+        host.retain(|b| b.kind != 2);
+    }
+    let kept = host.iter().filter(|b| b.kind == 2).count() as u64;
+    if full {
+        host.push(UAV_BARRIER);
+        list.clear_gpu_dirty();
+        #[cfg(feature = "diagnostics")]
+        if on_buffers {
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+    }
+    let calls = UAV_FOLD_STATS[0].fetch_add(1, Relaxed) + 1;
+    UAV_FOLD_STATS[1].fetch_add(asked + u64::from(on_buffers), Relaxed);
+    UAV_FOLD_STATS[2].fetch_add(u64::from(full), Relaxed);
+    UAV_FOLD_STATS[3].fetch_add(kept, Relaxed);
+    if calls % 50_000 == 0 {
+        let [_, asked, full, kept] = UAV_FOLD_STATS.each_ref().map(|c| c.load(Relaxed));
+        tracing::info!(
+            calls,
+            asked,
+            full_waits = full,
+            kept_on_resources = kept,
+            left_out = asked.saturating_sub(full + kept),
+            "uav fold"
+        );
+    }
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -945,9 +1004,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let on_buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        });
+        if uav_fold() {
+            fold_uavs(list, &mut host, on_buffers);
+        } else if on_buffers {
             host.push(UAV_BARRIER);
             list.clear_gpu_dirty();
             #[cfg(feature = "diagnostics")]

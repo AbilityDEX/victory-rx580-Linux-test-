@@ -142,7 +142,13 @@ class Menu : Form
     }
     static readonly string Local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
     static readonly string State = Path.Combine(Local, "victory-rx580");
-    static readonly string Boot = Arg("groups", Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "skip")));
+    // Without --groups (started by hand, not by the launcher): the package's <root>\rx580\skip (menu in
+    // <root>\modmenu), else the dev tree's (rx580\modmenu\bin\Release\net8.0-windows -> rx580\skip).
+    // 12-04: a player's menu looked in C:\Games\skip and said "missing: skip_killfx.txt".
+    static readonly string Boot = Arg("groups", new[] { Path.Combine("..", "rx580"), "..", Path.Combine("..", "..", "..", "..") }
+        .Select(up => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, up, "skip")))
+        .FirstOrDefault(d => File.Exists(Path.Combine(d, "skip_killfx.txt")))
+        ?? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "rx580", "skip")));
     static readonly string SkipFile = Arg("skip", Path.Combine(State, "skip.txt"));
     static readonly string GameProcess = Arg("process", "victory");
     static readonly string LogArg = Arg("log", null);
@@ -168,6 +174,7 @@ class Menu : Form
     bool open = true, codeOk, counting;
     const string ProbeGatherOff = "probegather_off_028";
     const string ProbeGatherOn = "probegather_on_029";
+    const string ScreenProbesOn = "spfilter_spinject_on_030";
     readonly HashSet<string> done = new();
     bool migrated;
     string lang = "en";
@@ -217,12 +224,16 @@ class Menu : Form
         const string g = "PASSES", x9 = "RISKY", m = "DISTANCE", i = "LIGHT", o = "TOOLS";
         G(g, "bvhskin", "RT character skinning", "Ray-traced light on characters. Off: no visible change, a bit faster", true);
         G(g, "fog", "Clouds and fog (all)", "All clouds and fog. Off: clear sky, big fps gain");
+        // 12-04: 80 draws a frame for the shadows of power lines alone (1.65 ms timed); off by default.
+        G(g, "cableshadow", "Cable shadows", "Shadows of power lines. Off: a bit faster, cables stay", true);
         G(x9, "fogvol", "Ground fog", "Low fog near the ground. Off: faster, may leave smears");
         G(x9, "cloudbake", "Cloud data + sky light", "Moving clouds and sky light. Off: clouds stop moving");
         G(g, "sptrace", "Screen probes: ray trace", "Bounce light from what is on screen. Off: picture looks the same", true);
         G(g, "sprays", "Screen probes: ray setup", "Bounce light from what is on screen. Off: picture looks the same", true);
-        G(g, "spfilter", "Screen probes: filter", "Bounce light from what is on screen. Off: picture looks the same", true);
-        G(g, "spinject", "Screen probes: inject", "Bounce light from what is on screen. Off: picture looks the same", true);
+        // 12-04: filter + inject on by default (together under 1 ms a frame): off, cars lost their outside
+        // (sebyoso2) and the player glowed at night (11-29).
+        G(g, "spfilter", "Screen probes: filter", "Bounce light from what is on screen. Off: player glows at night");
+        G(g, "spinject", "Screen probes: inject", "Bounce light from what is on screen. Off: car bodies can vanish");
         G(g, "probegather", "World probes: gather", "Bounce light from the world. On: more natural light indoors and in shade");
         G(g, "probes", "World probes (all)", "All bounce light. Off: shadows go flat, player glows at night");
         G(x9, "refl", "Reflections", "Mirror and glass reflections. Off: no fps gain, may smear");
@@ -297,7 +308,7 @@ class Menu : Form
         try
         {
             if (File.Exists(Auto)) LoadFile(Auto);
-            else done.Add(ProbeGatherOff); // new state: the launcher's first skip set already has it off
+            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); } // new state: the defaults hold these already
             if (migrated) Apply(); // rewrite skip.txt + modmenu.json once with the one-time change
         }
         catch (Exception e) { Say(e.Message); }
@@ -603,6 +614,22 @@ class Menu : Form
         {
             pgOn.Off = false;
             migrated = true;
+        }
+        // v0.2.9.2 (12-04): screen probe filter + inject on once (under 1 ms a frame together; off, car bodies
+        // vanished and the player glowed at night). The two costly screen probe groups stay as they were.
+        if (done.Add(ScreenProbesOn))
+        {
+            foreach (var sp in all.Where(x => x.IsGroup && x.Key is "spfilter" or "spinject"))
+            {
+                sp.Off = false;
+                migrated = true;
+            }
+            // The new cable shadow group starts off for everyone (a saved state has no word on it).
+            if (all.FirstOrDefault(x => x.IsGroup && x.Key == "cableshadow") is { } cs)
+            {
+                cs.Off = true;
+                migrated = true;
+            }
         }
     }
 

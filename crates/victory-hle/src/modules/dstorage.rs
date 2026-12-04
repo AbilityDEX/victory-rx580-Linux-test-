@@ -789,6 +789,8 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // This worker's priority as `@stream_low` says (12-04 hitches).
+    let mut priority = None;
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -796,6 +798,10 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        #[cfg(windows)]
+        victory_gpu::stream_priority(&mut priority);
+        #[cfg(not(windows))]
+        let _ = &mut priority;
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");

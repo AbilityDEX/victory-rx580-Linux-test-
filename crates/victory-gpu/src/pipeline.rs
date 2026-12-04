@@ -479,6 +479,8 @@ pub(crate) fn bound(this: This) {
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        #[cfg(windows)]
+        crate::hang_guard::first_bound(shader.stage, &shader.hash);
     }
 }
 
@@ -575,7 +577,10 @@ static SKIPS_READ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 fn skips_read() -> u32 {
     static BEGUN: std::sync::Once = std::sync::Once::new();
     BEGUN.call_once(|| {
-        let fixed = parse_skip_hashes(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default());
+        let mut fixed = parse_skip_hashes(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default());
+        for (hash, every) in crate::hang_guard::banned() {
+            fixed.entry(hash).or_insert(every);
+        }
         let file = std::env::var_os("VICTORY_SKIP_FILE").filter(|v| !v.is_empty());
         if fixed.is_empty() && file.is_none() {
             return;
@@ -588,6 +593,8 @@ fn skips_read() -> u32 {
             crate::read_live_audio(text);
             crate::igpu_fg::read_live(text);
             crate::frame::cap::read_live(text);
+            #[cfg(windows)]
+            crate::host::read_live_mesh_batch(text);
             crate::compose::read_live(text);
             make::read_live_wait(text);
             crate::switch::read_live(text);

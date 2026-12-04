@@ -315,6 +315,15 @@ struct MeshEmuState {
     flags: V,
     in_bounds: V,
     group_base: V,
+    /// `VICTORY_EMU_INDEXED=1` and no per-primitive outputs: the group also
+    /// writes three 32-bit vertex indices a primitive (`idx_group`, after
+    /// every group's data: `capacity * group_stride_bytes` into the slot), and
+    /// the pass-through vertex shader runs once a vertex of an indexed draw.
+    indexed: bool,
+    /// The byte address of this group's indices (indexed only).
+    idx_group: V,
+    /// This group's first vertex in the draw: `group * max_vertices`.
+    vert_first: V,
 }
 
 struct Lower<'a> {
@@ -2369,6 +2378,28 @@ pub fn pascal_bary_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PASCAL_BARY").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_EMU_VS_CULL=1` (off by default): the emulated-mesh pass-through
+/// vertex shader loads nothing for corners of culled primitives
+/// ([`Lower::build_passthrough_vs`]). Only mesh shader translations change
+/// (their cache key, `crate::emit::emu_vs_cull_affected`).
+pub fn emu_vs_cull_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EMU_VS_CULL").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_EMU_INDEXED=1` (off by default): emulated mesh groups without
+/// per-primitive outputs also write an index list, and their draws are
+/// indexed (one vertex shader run a vertex, not one a corner of every
+/// primitive slot). Turns the host's emulated mesh draw arguments into one
+/// instance of `groups * vertices` ("flat"), which the corner pass-through
+/// shader of the other pipelines reads too. Not with `VICTORY_PASCAL_BARY=1`.
+pub fn emu_indexed_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_EMU_INDEXED").is_some_and(|v| v == "1") && !pascal_bary_on()
+    })
+}
+
 /// Whether this translation emulates barycentrics via `VICTORYBARY` / `VICTORYV*`
 /// (only when hardware lacks `SV_Barycentrics` and `VICTORY_PASCAL_BARY=1`).
 fn emulate_pascal_bary() -> bool {
@@ -3356,6 +3387,9 @@ impl<'a> Lower<'a> {
                     flags,
                     in_bounds: s.m.bool(false),
                     group_base: z,
+                    indexed: emu_indexed_on() && prim_dwords == 0 && ms.max_vertices <= 512,
+                    idx_group: z,
+                    vert_first: z,
                 });
                 s.outputs.clear();
             } else {
@@ -7223,12 +7257,31 @@ impl<'a> Lower<'a> {
         let in_bounds = self.s.m.cmp(join_blk, pred::IULT, out_group, capacity);
         let stride = self.s.m.i32(group_stride_bytes);
         let group_base = self.s.m.bin(join_blk, Bin::Mul, out_group, stride);
+        let indexed = self.mesh_emu.as_ref().is_some_and(|e| e.indexed);
+        // Indexed: the groups' index lists follow every group's data
+        // (`capacity` groups), `max_primitives` triples of 32-bit indices a
+        // group, each the group's first vertex plus the corner's.
+        let (idx_group, vert_first) = if indexed {
+            let max_v = self.s.m.i32(mesh.max_vertices);
+            let vert_first = self.s.m.bin(join_blk, Bin::Mul, out_group, max_v);
+            let region = self.s.m.bin(join_blk, Bin::Mul, capacity, stride);
+            let per_group = self.s.m.i32(mesh.max_primitives * 12);
+            let g_off = self.s.m.bin(join_blk, Bin::Mul, out_group, per_group);
+            let idx_group = self.s.m.bin(join_blk, Bin::Add, region, g_off);
+            (idx_group, vert_first)
+        } else {
+            (z, z)
+        };
         if let Some(emu) = self.mesh_emu.as_mut() {
             emu.in_bounds = in_bounds;
             emu.group_base = group_base;
+            emu.idx_group = idx_group;
+            emu.vert_first = vert_first;
         }
 
         let max_p = self.s.m.i32(mesh.max_primitives);
+        let k12 = self.s.m.i32(12);
+        let mask3 = self.s.m.i8(7);
         let cull = self.s.m.i32(0x8000_0000);
         let k2 = self.s.m.i32(2);
         let mask1 = self.s.m.i8(1);
@@ -7259,6 +7312,20 @@ impl<'a> Lower<'a> {
                 140,
                 &[out_uav, addr, iu, cull, iu, iu, iu, mask1, four],
             );
+            if indexed {
+                // No area until the lane exports it (`emit_indices`, the
+                // same lane: program order).
+                let i_off = self.s.m.bin(bc, Bin::Mul, p, k12);
+                let i_addr = self.s.m.bin(bc, Bin::Add, idx_group, i_off);
+                self.s.op(
+                    bc,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    self.s.t.void,
+                    140,
+                    &[out_uav, i_addr, iu, vert_first, vert_first, vert_first, iu, mask3, four],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
@@ -15358,6 +15425,47 @@ impl<'a> Lower<'a> {
                 140,
                 &[out_uav, addr, iu, stored, iu, iu, iu, mask, al],
             );
+            if let Some((idx_group, vert_first)) = self
+                .mesh_emu
+                .as_ref()
+                .filter(|e| e.indexed)
+                .map(|e| (e.idx_group, e.vert_first))
+                && let Some(m) = self.mesh_info
+            {
+                // The corners as the pass-through shader reads them (an index
+                // past the declared vertices is the last), as indices of the
+                // draw; a culled primitive has no area.
+                let z = self.s.m.i32(0);
+                let culled = self.s.m.cmp(c, pred::SLT, stored, z);
+                let mask9 = self.s.m.i32(0x1FF);
+                let last = self.s.m.i32(m.max_vertices.saturating_sub(1));
+                let mut corners = [vert_first; 3];
+                for (k, corner) in corners.iter_mut().enumerate() {
+                    let raw = if k == 0 {
+                        stored
+                    } else {
+                        let sh = self.s.m.i32(10 * k as u32);
+                        self.s.m.bin(c, Bin::LShr, stored, sh)
+                    };
+                    let raw = self.s.m.bin(c, Bin::And, raw, mask9);
+                    let over = self.s.m.cmp(c, pred::IUGT, raw, last);
+                    let v = self.s.m.select(c, over, last, raw);
+                    let index = self.s.m.bin(c, Bin::Add, vert_first, v);
+                    *corner = self.s.m.select(c, culled, vert_first, index);
+                }
+                let k12 = self.s.m.i32(12);
+                let i_off = self.s.m.bin(c, Bin::Mul, flat, k12);
+                let i_addr = self.s.m.bin(c, Bin::Add, idx_group, i_off);
+                let mask3 = self.s.m.i8(7);
+                self.s.op(
+                    c,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[out_uav, i_addr, iu, corners[0], corners[1], corners[2], iu, mask3, al],
+                );
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }
@@ -15538,6 +15646,73 @@ impl<'a> Lower<'a> {
             &[one, z, c0, iu],
         );
 
+        // Indexed (`VICTORY_EMU_INDEXED=1`, no per-primitive outputs): the
+        // vertex index is the group's first vertex plus the vertex, and the
+        // shader runs once a vertex the input assembler finds.
+        if emu.indexed {
+            let max_v = s.m.i32(mesh.max_vertices);
+            let g = s.m.bin(b, Bin::UDiv, vid, max_v);
+            let v = s.m.bin(b, Bin::URem, vid, max_v);
+            let stride = s.m.i32(emu.group_stride_bytes);
+            let group_base = s.m.bin(b, Bin::Mul, g, stride);
+            let v_stride_b = s.m.i32(emu.vertex_dwords * 4);
+            let v_off = s.m.bin(b, Bin::Mul, v, v_stride_b);
+            let verts_off_v = s.m.i32(emu.verts_offset);
+            let v_base_0 = s.m.bin(b, Bin::Add, group_base, verts_off_v);
+            let v_base = s.m.bin(b, Bin::Add, v_base_0, v_off);
+            let align4 = s.m.i32(4);
+            let mask1 = s.m.i8(1);
+            for out in vs_outs.iter().filter(|o| !o.is_prim) {
+                for c in 0..out.cols {
+                    let slot = out.orig_row * 4 + u32::from(out.col + c);
+                    let byte = s.m.i32(slot * 4);
+                    let addr = s.m.bin(b, Bin::Add, v_base, byte);
+                    let r = s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        s.t.res_ret,
+                        139,
+                        &[srv, addr, iu, mask1, align4],
+                    );
+                    let val_f = s.m.extract(b, r, 0);
+                    let (suffix, val) = if out.is_pos || out.comp == 9 {
+                        (".f32", val_f)
+                    } else {
+                        (".i32", s.m.cast(b, Cast::Bitcast, val_f, s.t.i32))
+                    };
+                    let args = [s.m.i32(out.id as u32), z, s.m.i8(c), val];
+                    s.op(
+                        b,
+                        &format!("storeOutput{suffix}"),
+                        Attr::NoUnwind,
+                        s.t.void,
+                        5,
+                        &args,
+                    );
+                }
+            }
+            s.m.terminate(b, Term::Ret);
+            return super::MeshEmulation {
+                vs_dxil: s.finish(),
+                max_vertices: mesh.max_vertices,
+                max_primitives: mesh.max_primitives,
+                group_stride_bytes: emu.group_stride_bytes,
+                indexed: true,
+            };
+        }
+        // Flat draw arguments (`VICTORY_EMU_INDEXED=1`): one instance of
+        // `groups * 3 * max_primitives` vertices; the instanced form (one
+        // instance a group) still reads the same.
+        let (vid, gid) = if emu_indexed_on() {
+            let verts = s.m.i32(mesh.max_primitives * 3);
+            let more = s.m.bin(b, Bin::UDiv, vid, verts);
+            let local = s.m.bin(b, Bin::URem, vid, verts);
+            (local, s.m.bin(b, Bin::Add, gid, more))
+        } else {
+            (vid, gid)
+        };
+
         let k3 = s.m.i32(3);
         let prim_idx = s.m.bin(b, Bin::UDiv, vid, k3);
         let corner = s.m.bin(b, Bin::URem, vid, k3);
@@ -15560,6 +15735,44 @@ impl<'a> Lower<'a> {
         let packed_f = s.m.extract(b, packed_r, 0);
         let packed = s.m.cast(b, Cast::Bitcast, packed_f, s.t.i32);
         let culled = s.m.cmp(b, pred::SLT, packed, z);
+
+        // `VICTORY_EMU_VS_CULL=1`: a corner of a culled primitive (every
+        // slot past the group's primitive count, and every slot of a group
+        // that emitted none) writes a NaN position and zeros and loads
+        // nothing; without it each such corner still loaded every output.
+        // All three corners of a primitive take the same side.
+        let (b, exit) = if emu_vs_cull_on() {
+            let load = s.m.new_block();
+            let cull = s.m.new_block();
+            let exit = s.m.new_block();
+            s.m.terminate(b, Term::CondBr(culled, cull, load));
+            let nan_f = s.m.f32(0x7FC0_0000);
+            let zero_f = s.m.f32(0);
+            for out in &vs_outs {
+                for c in 0..out.cols {
+                    let (suffix, val) = if out.is_pos {
+                        (".f32", nan_f)
+                    } else if out.comp == 9 {
+                        (".f32", zero_f)
+                    } else {
+                        (".i32", z)
+                    };
+                    let args = [s.m.i32(out.id as u32), z, s.m.i8(c), val];
+                    s.op(
+                        cull,
+                        &format!("storeOutput{suffix}"),
+                        Attr::NoUnwind,
+                        s.t.void,
+                        5,
+                        &args,
+                    );
+                }
+            }
+            s.m.terminate(cull, Term::Br(exit));
+            (load, Some(exit))
+        } else {
+            (b, None)
+        };
 
         let k10 = s.m.i32(10);
         let shift = s.m.bin(b, Bin::Mul, corner, k10);
@@ -15619,12 +15832,19 @@ impl<'a> Lower<'a> {
                 );
             }
         }
-        s.m.terminate(b, Term::Ret);
+        match exit {
+            Some(exit) => {
+                s.m.terminate(b, Term::Br(exit));
+                s.m.terminate(exit, Term::Ret);
+            }
+            None => s.m.terminate(b, Term::Ret),
+        }
         super::MeshEmulation {
             vs_dxil: s.finish(),
             max_vertices: mesh.max_vertices,
             max_primitives: mesh.max_primitives,
             group_stride_bytes: emu.group_stride_bytes,
+            indexed: false,
         }
     }
 

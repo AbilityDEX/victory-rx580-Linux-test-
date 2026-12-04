@@ -27,6 +27,21 @@ use crate::object::This;
 use crate::pipeline::host::{EmulatedMeshPipeline, HostPipeline, Stage};
 
 /// Shader interface metadata shared by every pipeline variant and draw.
+/// The widest table (in slots) copied when recorded for its unordered
+/// access views ([`snapshot_uav_tables`]).
+const UAV_SNAPSHOT_MOST: u32 = 256;
+
+/// Tables copied when recorded for their unordered access views, since the
+/// start.
+static UAV_SNAPSHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_SNAPSHOT_UAV_TABLES` (on; 0: off): tables with unordered access
+/// views are copied when a list records them (see `State::tables`).
+fn snapshot_uav_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_none_or(|v| v != "0"))
+}
+
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
     // Direct entries can interleave slots. Preserve their declaration order
@@ -426,6 +441,10 @@ fn mesh_multi_ei_on() -> bool {
 static CBV_DEDUP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static MESH_MULTI_EI_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static TABLE_DEDUP_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Emulated mesh draw calls: `[indexed, corner, same pipeline as the previous one]`.
+static EMU_DRAW_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The pipeline of the last emulated mesh draw call (for the same-pipeline count).
+static EMU_LAST_PIPELINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether content-addressed per-list descriptor table deduplication
 /// (`@table_content_dedup=1` / `VICTORY_TABLE_CONTENT_DEDUP=1`) is enabled.
@@ -481,6 +500,40 @@ pub(crate) fn task18_line(frames: f64) {
             md as f64 / (mgfx.max(1) as f64),
             mpso as f64 / frames,
             md as f64 / (mpso.max(1) as f64),
+        );
+    }
+    let ei = EMU_DRAW_STATS[0].swap(0, Ordering::Relaxed);
+    let ec = EMU_DRAW_STATS[1].swap(0, Ordering::Relaxed);
+    let es = EMU_DRAW_STATS[2].swap(0, Ordering::Relaxed);
+    if ei + ec > 0 {
+        tracing::info!(
+            "emu mesh draws per frame: {:.0} indexed, {:.0} corner, {:.0} same pipeline as the previous",
+            ei as f64 / frames,
+            ec as f64 / frames,
+            es as f64 / frames,
+        );
+    }
+    let ff = EMU_FLUSH_STATS[0].swap(0, Ordering::Relaxed);
+    let fd = EMU_FLUSH_STATS[1].swap(0, Ordering::Relaxed);
+    let fk = EMU_FLUSH_STATS[2].swap(0, Ordering::Relaxed);
+    if ff > 0 {
+        let why = emu_flush_why().map(|map| {
+            let mut all: Vec<_> = std::mem::take(&mut *map.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_iter()
+                .collect();
+            all.sort_by(|a, b| b.1.cmp(&a.1));
+            all.iter()
+                .take(8)
+                .map(|((file, line), n)| format!("{file}:{line} {:.0}", *n as f64 / frames))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        tracing::info!(
+            "emu mesh batches per frame: {:.0} flushes, {:.2} draws a batch, {:.0} flushes saved by @emu_keep_batch{}",
+            ff as f64 / frames,
+            fd as f64 / ff as f64,
+            fk as f64 / frames,
+            why.map(|w| format!("; asked by {w}")).unwrap_or_default(),
         );
     }
 }
@@ -595,6 +648,8 @@ struct PendingEmuDraw {
     /// Exclusive byte end of `bounded`'s batch region (bounds-check for stride-64 EI).
     bounded_limit: u64,
     draw_offset: u64,
+    /// The index list of an indexed emulation (`VICTORY_EMU_INDEXED`).
+    index: Option<D3D12_INDEX_BUFFER_VIEW>,
     binds: Vec<GfxBind>,
     /// `(start, len)` into `State::emu_flat_binds` when captured via `@emu_arena=1`
     /// or `@mesh_multi_ei=1`.
@@ -1515,6 +1570,53 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+/// The key [`State::set_targets`] keeps in `host_targets` for these
+/// targets, made without changing anything (the same steps).
+fn target_key(handles: &[u64], depth: u64) -> (Vec<TargetKey>, Option<TargetKey>) {
+    let mut keys = Vec::with_capacity(handles.len());
+    for &h in handles {
+        let Some(record) = crate::descriptor::rtv_record(h) else {
+            continue;
+        };
+        match crate::resource::host_resource(record.resource) {
+            Some(texture) => keys.push((texture.as_raw() as usize, record.key())),
+            None => {
+                if record
+                    .desc()
+                    .is_some_and(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0)
+                {
+                    keys.push((0, record.key()));
+                }
+            }
+        }
+    }
+    let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+        let texture = crate::resource::host_resource(record.resource)?;
+        Some((texture.as_raw() as usize, record.key()))
+    });
+    (keys, dsv)
+}
+
+/// `@emu_keep_batch=1` / `VICTORY_EMU_KEEP_BATCH=1` (off by default): setting
+/// the same render targets again does not flush the queued emulated mesh
+/// draws (see [`State::set_targets`]).
+fn emu_keep_batch_on() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::EmuKeepBatch, "VICTORY_EMU_KEEP_BATCH")
+}
+
+/// Emulated mesh batches: `[flushes with draws, draws flushed, flushes saved
+/// by @emu_keep_batch]`.
+static EMU_FLUSH_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `VICTORY_EMU_FLUSH_WHY=1`: flushes with draws by the line that asked.
+fn emu_flush_why() -> Option<&'static std::sync::Mutex<std::collections::HashMap<(&'static str, u32), u64>>> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(&'static str, u32), u64>>> =
+        std::sync::OnceLock::new();
+    ON.get_or_init(|| std::env::var_os("VICTORY_EMU_FLUSH_WHY").is_some_and(|v| v == "1"))
+        .then(|| MAP.get_or_init(Default::default))
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -1861,9 +1963,17 @@ impl State {
     /// `NON_PIXEL_SHADER_RESOURCE` in a single batched barrier, sets target
     /// states / topology / mesh scissor once, and replays all graphics draws
     /// back-to-back.
+    #[track_caller]
     pub(crate) fn flush_emu_batch(&mut self, list: &HostList) {
         if self.emu_batch.is_empty() {
             return;
+        }
+        EMU_FLUSH_STATS[0].fetch_add(1, Ordering::Relaxed);
+        EMU_FLUSH_STATS[1].fetch_add(self.emu_batch.len() as u64, Ordering::Relaxed);
+        if let Some(map) = emu_flush_why() {
+            let at = std::panic::Location::caller();
+            let file = at.file().rsplit(['/', '\\']).next().unwrap_or(at.file());
+            *map.lock().unwrap_or_else(|e| e.into_inner()).entry((file, at.line())).or_default() += 1;
         }
         let _pp = crate::prep_parts::Scope::rec(crate::prep_parts::Part::RecMeshFallback);
         let _pp_sub = crate::prep_parts::Scope::plain(crate::prep_parts::Part::SubEmuFlush);
@@ -2194,6 +2304,9 @@ impl State {
                 // SAFETY: contiguous stride-64 packed draw records verified within `bounded_limit`.
                 unsafe { l.ExecuteIndirect(sig, run_len, &d.bounded, d.draw_offset, None, 0) };
             } else {
+                if let Some(view) = d.index {
+                    self.emu_index_buffer(list, &view);
+                }
                 crate::draw_map::query_begin_at(l, d.query);
                 // SAFETY: as above.
                 unsafe { l.ExecuteIndirect(&d.draw_sig, 1, &d.bounded, d.draw_offset, None, 0) };
@@ -2222,6 +2335,15 @@ impl State {
         self.emu_cs_flat_consts.clear();
         if reuse {
             self.emu_batch_scratch = batch;
+        }
+    }
+
+    /// Binds an indexed emulated mesh draw's index list (`VICTORY_EMU_INDEXED`),
+    /// through the cache the title's own index buffers go through.
+    fn emu_index_buffer(&mut self, list: &HostList, view: &D3D12_INDEX_BUFFER_VIEW) {
+        if !self.state_cache.hit_or_set_ib(view) {
+            // SAFETY: an open list; the view is inside a live mesh emulation slot.
+            unsafe { list.list.IASetIndexBuffer(Some(view)) };
         }
     }
 
@@ -2321,7 +2443,19 @@ impl State {
     /// (25,662 times in a frame of another fork). `VICTORY_BIND_CACHE=0`
     /// sets them every time.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
-        self.flush_emu_batch(list);
+        // `@emu_keep_batch=1`: the same targets again (the title sets them
+        // again and again) keep the queued emulated mesh draws queued; only
+        // a change of targets flushes them.
+        let same = !self.emu_batch.is_empty()
+            && emu_keep_batch_on()
+            && self.targets_set
+            && self.host_targets.is_some()
+            && self.host_targets.as_ref() == Some(&target_key(handles, depth));
+        if same {
+            EMU_FLUSH_STATS[2].fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.flush_emu_batch(list);
+        }
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -4974,12 +5108,7 @@ impl State {
         let Some(bufs) = crate::host::host().and_then(|h| h.mesh_emu_buffers()) else {
             return false;
         };
-        let capacity = u64::from(emu.group_stride_bytes)
-            .checked_div(1)
-            .filter(|&s| s > 0)
-            .and_then(|s| u32::try_from(bufs.out_size / s).ok())
-            .unwrap_or(0)
-            .min(65535);
+        let capacity = emu.capacity(bufs.out_size);
         if capacity == 0 {
             once!(emu.group_stride_bytes, "emulated mesh group stride exceeds scratch capacity");
             return false;
@@ -5041,7 +5170,7 @@ impl State {
                 l.ResourceBarrier(&[transition(
                     &bufs.out_buf,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    crate::host::emu_read_state(),
                 )]);
             }
             let tested = if self.depth_state == DEPTH_READ {
@@ -5073,7 +5202,7 @@ impl State {
                     unsafe {
                         l.ResourceBarrier(&[transition(
                             &bufs.out_buf,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            crate::host::emu_read_state(),
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         )]);
                     }
@@ -5093,16 +5222,26 @@ impl State {
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                 }
             }
+            let index = emu.index_view(bufs.out_gpu, capacity);
+            if let Some(view) = &index {
+                self.emu_index_buffer(list, view);
+            }
             let q = crate::draw_map::query_begin(l);
             // SAFETY: an open list with pass-through VS SRV, RT/DS states, and TRIANGLELIST topology set.
-            unsafe { l.DrawInstanced(emu.max_primitives * 3, chunk, 0, 0) };
+            unsafe {
+                if index.is_some() {
+                    l.DrawIndexedInstanced(emu.max_primitives * 3 * chunk, 1, 0, 0, 0);
+                } else {
+                    l.DrawInstanced(emu.max_primitives * 3, chunk, 0, 0);
+                }
+            }
             crate::draw_map::query_end(l, q);
             self.mesh_scissor(list, false);
             // SAFETY: restore scratch buffer to UNORDERED_ACCESS.
             unsafe {
                 l.ResourceBarrier(&[transition(
                     &bufs.out_buf,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    crate::host::emu_read_state(),
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
             }
@@ -5240,7 +5379,28 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
+            // A table with unordered access views, copied now rather than
+            // read from the title's slots when the card runs the list
+            // (`VICTORY_SNAPSHOT_UAV_TABLES`, on; 0: off. Ported from
+            // ReVIctory cac3d3c, from VIda, GPL-3): lists run frames after
+            // they are recorded, and the title writes its slots anew for its
+            // next frame meanwhile; a culling pass then wrote its results
+            // into the next frame's buffer, or into a null view, and what it
+            // culled for was drawn from an empty list (trees, terrain pieces
+            // and shadows gone for a frame). Not for tables picked by index
+            // (they can be wide).
+            let uav_snapshot = group.has_uav
+                && group.indexed.is_empty()
+                && group.max_dword / 8 < UAV_SNAPSHOT_MOST
+                && snapshot_uav_tables();
+            if uav_snapshot {
+                let n = UAV_SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n == 1 || n == 1 << 20 {
+                    tracing::info!(times = n, "tables with unordered access views copied when recorded (VICTORY_SNAPSHOT_UAV_TABLES)");
+                }
+            }
             let needs_snapshot = group.has_cbv
+                || uav_snapshot
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -6119,12 +6279,7 @@ impl State {
                 why("no mesh emulation buffers");
                 return false;
             };
-            let capacity = u64::from(emu.group_stride_bytes)
-                .checked_div(1)
-                .filter(|&s| s > 0)
-                .and_then(|s| u32::try_from(bufs.out_size / s).ok())
-                .unwrap_or(0)
-                .min(65535);
+            let capacity = emu.capacity(bufs.out_size);
             if capacity == 0 {
                 why("emulated mesh group stride exceeds scratch capacity");
                 return false;
@@ -6140,7 +6295,19 @@ impl State {
             } else {
                 stride
             };
-            match (host_signature(DISPATCH, disp_stride), host_signature(DRAW, 16)) {
+            // An indexed emulation (`VICTORY_EMU_INDEXED`) draws its groups'
+            // index lists: the flat arguments read as indexed ones.
+            let indexed = p.mesh_emu.as_ref().is_some_and(|e| e.indexed);
+            EMU_DRAW_STATS[usize::from(!indexed)].fetch_add(1, Ordering::Relaxed);
+            if EMU_LAST_PIPELINE.swap(self.pipeline, Ordering::Relaxed) == self.pipeline {
+                EMU_DRAW_STATS[2].fetch_add(1, Ordering::Relaxed);
+            }
+            let draw = if indexed {
+                host_signature(INDEXED, 20)
+            } else {
+                host_signature(DRAW, 16)
+            };
+            match (host_signature(DISPATCH, disp_stride), draw) {
                 (Some(d), Some(g)) => Some((d, g)),
                 _ => {
                     why("no host signature");
@@ -6377,6 +6544,7 @@ impl State {
                     bounded,
                     bounded_limit,
                     draw_offset: at + crate::indirect::batch::MESH_PACKED_DRAW_OFFSET,
+                    index: None,
                     binds: gfx_binds,
                     flat_binds,
                     depth_read,
@@ -6719,6 +6887,7 @@ impl State {
                         bounded,
                         bounded_limit: 0,
                         draw_offset: at + draw_sub,
+                        index: emu.index_view(slot_gpu, capacity),
                         binds: gfx_binds,
                         flat_binds,
                         depth_read,
@@ -6793,7 +6962,7 @@ impl State {
                     l.ResourceBarrier(&[transition(
                         &bufs.out_buf,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        crate::host::emu_read_state(),
                     )]);
                     if self.host_roots[0] != gfx_root_raw {
                         l.SetGraphicsRootSignature(&p.root);
@@ -6816,7 +6985,7 @@ impl State {
                         unsafe {
                             l.ResourceBarrier(&[transition(
                                 &bufs.out_buf,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                crate::host::emu_read_state(),
                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             )]);
                         }
@@ -6841,6 +7010,9 @@ impl State {
                         l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                     }
                 }
+                if let Some(view) = emu.index_view(bufs.out_gpu, capacity) {
+                    self.emu_index_buffer(list, &view);
+                }
                 let q = crate::draw_map::query_begin(l);
                 // SAFETY: open list with pass-through VS SRV, pre-clamped DrawArguments at `at + draw_sub`.
                 unsafe { l.ExecuteIndirect(&draw_sig, 1, &bounded, at + draw_sub, None, 0) };
@@ -6850,7 +7022,7 @@ impl State {
                 unsafe {
                     l.ResourceBarrier(&[transition(
                         &bufs.out_buf,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        crate::host::emu_read_state(),
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )]);
                 }
@@ -6880,12 +7052,7 @@ impl State {
                 return false;
             };
             list.emu_slot_to_uav(0, bufs);
-            let capacity = u64::from(emu.group_stride_bytes)
-                .checked_div(1)
-                .filter(|&s| s > 0)
-                .and_then(|s| u32::try_from(bufs.out_size / s).ok())
-                .unwrap_or(0)
-                .min(65535);
+            let capacity = emu.capacity(bufs.out_size);
             if capacity == 0 {
                 why("emulated mesh group stride exceeds scratch capacity");
                 return false;
@@ -6965,7 +7132,7 @@ impl State {
                     transition(
                         &bufs.out_buf,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        crate::host::emu_read_state(),
                     ),
                     transition(
                         &bufs.meta_buf,
@@ -6993,7 +7160,7 @@ impl State {
                         l.ResourceBarrier(&[
                             transition(
                                 &bufs.out_buf,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                crate::host::emu_read_state(),
                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                             ),
                             transition(
@@ -7024,9 +7191,18 @@ impl State {
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
                 }
             }
+            // Indexed (`VICTORY_EMU_INDEXED`): the one-instance arguments the
+            // meta pass left at +16.
+            let draw_at = match emu.index_view(bufs.out_gpu, capacity) {
+                Some(view) => {
+                    self.emu_index_buffer(list, &view);
+                    16
+                }
+                None => 0,
+            };
             let q = crate::draw_map::query_begin(l);
             // SAFETY: open list, pass-through VS SRV + indirect draw args + TRIANGLELIST topology set.
-            unsafe { l.ExecuteIndirect(&draw_sig, 1, &bufs.meta_buf, 0, None, 0) };
+            unsafe { l.ExecuteIndirect(&draw_sig, 1, &bufs.meta_buf, draw_at, None, 0) };
             crate::draw_map::query_end(l, q);
             self.mesh_scissor(list, false);
             // SAFETY: restore scratch buffers to UNORDERED_ACCESS.
@@ -7034,7 +7210,7 @@ impl State {
                 l.ResourceBarrier(&[
                     transition(
                         &bufs.out_buf,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        crate::host::emu_read_state(),
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     ),
                     transition(

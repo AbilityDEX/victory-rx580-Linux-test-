@@ -100,6 +100,79 @@ pub(crate) fn live_updated() {
     if LAST_LIVE_PLACE.swap(bits, Relaxed) != bits {
         place_again();
     }
+    title_highest_again();
+}
+
+/// The title's threads that asked for "highest" priority: a handle of ours
+/// to each and the priority it was given then (12-04 hitches: they run
+/// below normal by `VICTORY_TITLE_HIGHEST=-1`, and a frame waited up to
+/// 200 ms for one of them to get a processor back from threads of ours).
+static TITLE_HIGHEST_THREADS: std::sync::Mutex<Vec<(usize, i32)>> = std::sync::Mutex::new(Vec::new());
+/// The live `@title_highest` last applied, plus 10 (`0`: none).
+static TITLE_HIGHEST_APPLIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The priority a title thread that asks for "highest" runs at now, given the
+/// one it would have at start (`given`): the live `@title_highest` if set.
+pub fn title_highest_now(given: i32) -> i32 {
+    crate::switch::live_title_highest().unwrap_or(given)
+}
+
+/// Keeps title thread `thread` (a handle the caller passed to
+/// `SetThreadPriority`, a pseudo handle for the calling thread allowed),
+/// which asked for "highest" and was given `given`, for `@title_highest`.
+pub fn title_highest_thread(thread: usize, given: i32) {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut own = std::ptr::null_mut();
+    // SAFETY: a thread handle of this process (or the current thread's pseudo
+    // handle, which becomes a real handle to the calling thread).
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), thread as _, GetCurrentProcess(), &mut own, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok != 0 {
+        TITLE_HIGHEST_THREADS.lock().unwrap_or_else(|e| e.into_inner()).push((own as usize, given));
+    }
+}
+
+/// Applies a changed `@title_highest` to the title's "highest" threads (or
+/// gives each its start priority back when it was taken out).
+fn title_highest_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    let live = crate::switch::live_title_highest();
+    let code = live.map_or(0, |n| (n + 10) as usize);
+    if TITLE_HIGHEST_APPLIED.swap(code, Relaxed) == code {
+        return;
+    }
+    let threads = TITLE_HIGHEST_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(handle, given) in threads.iter() {
+        // SAFETY: a thread handle of ours (a thread that ended keeps its
+        // handle valid; the call then changes nothing that runs).
+        unsafe { SetThreadPriority(handle as _, live.unwrap_or(given)) };
+    }
+    tracing::info!(threads = threads.len(), priority = ?live, "live @title_highest applied to the title's highest threads (none: their start priority)");
+}
+
+/// Whether our streaming (DirectStorage) workers run below normal, level with
+/// the title's job threads (`VICTORY_STREAM_LOW=1` or live `@stream_low=1`).
+fn stream_low() -> bool {
+    crate::live_off!(crate::switch::LiveFlag::StreamLow, "VICTORY_STREAM_LOW")
+}
+
+/// For a streaming worker, before each request: its priority as
+/// [`stream_low`] says (set when that changes; `applied` is the worker's own).
+pub fn stream_priority(applied: &mut Option<bool>) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let low = stream_low();
+    if *applied == Some(low) {
+        return;
+    }
+    let priority = if low { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    // SAFETY: the current thread's own priority.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    *applied = Some(low);
 }
 
 /// The bytes of the last-level cache each processor set of group 0 shares,

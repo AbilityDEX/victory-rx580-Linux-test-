@@ -45,7 +45,9 @@ pub(crate) fn batch8_on() -> bool {
 /// allocation into a shared scratch buffer (`VICTORY_MESH_PACKED=1` or live
 /// `@mesh_packed=1`, default OFF). Ported from deVIant.
 pub(crate) fn mesh_packed_on() -> bool {
-    crate::live_off!(crate::switch::LiveFlag::MeshPacked, "VICTORY_MESH_PACKED")
+    // Its slots have no room for the index lists of `VICTORY_EMU_INDEXED`.
+    !victory_shader::emit::emu_indexed_on()
+        && crate::live_off!(crate::switch::LiveFlag::MeshPacked, "VICTORY_MESH_PACKED")
 }
 
 pub(crate) const SOURCE: &str = r#"
@@ -211,9 +213,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     if (kind == 11) {
         dst_args.Store(job.z + 12, 0u);
-        dst_args.Store4(job.z + 16, uint4(192u, record[0], 0u, 0u));
-        dst_args.Store4(job.z + 32, uint4(384u, record[0], 0u, 0u));
-        dst_args.Store4(job.z + 48, uint4(job.w & 0xffffu, record[0], 0u, 0u));
+        dst_args.Store4(job.z + 16, EMU_DRAW(192u, record[0]));
+        dst_args.Store4(job.z + 32, EMU_DRAW(384u, record[0]));
+        dst_args.Store4(job.z + 48, EMU_DRAW(job.w & 0xffffu, record[0]));
     }
 }
 "#;
@@ -442,9 +444,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         if (kind == 11) {
             dst_args.Store(job.z + 12, 0u);
-            dst_args.Store4(job.z + 16, uint4(192u, record[0], 0u, 0u));
-            dst_args.Store4(job.z + 32, uint4(384u, record[0], 0u, 0u));
-            dst_args.Store4(job.z + 48, uint4(job.w & 0xffffu, record[0], 0u, 0u));
+            dst_args.Store4(job.z + 16, EMU_DRAW(192u, record[0]));
+            dst_args.Store4(job.z + 32, EMU_DRAW(384u, record[0]));
+            dst_args.Store4(job.z + 48, EMU_DRAW(job.w & 0xffffu, record[0]));
         }
     }
 }

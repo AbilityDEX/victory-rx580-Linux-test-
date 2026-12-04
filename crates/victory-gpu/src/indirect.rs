@@ -243,9 +243,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         dst_args.Store3(dst_at, groups);
         dst_args.Store(dst_at + 12, 0u);
-        dst_args.Store4(dst_at + 16, uint4(192u, groups.x, 0u, 0u));
-        dst_args.Store4(dst_at + 32, uint4(384u, groups.x, 0u, 0u));
-        dst_args.Store4(dst_at + 48, uint4(emu_verts, groups.x, 0u, 0u));
+        dst_args.Store4(dst_at + 16, EMU_DRAW(192u, groups.x));
+        dst_args.Store4(dst_at + 32, EMU_DRAW(384u, groups.x));
+        dst_args.Store4(dst_at + 48, EMU_DRAW(emu_verts, groups.x));
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
@@ -268,7 +268,12 @@ void main() {
     if (mode == 0) {
         meta.Store4(0, uint4(arg, 0, 0, 0));
     } else {
-        meta.Store(4, min(meta.Load(4), arg));
+        uint g = min(meta.Load(4), arg);
+        meta.Store(4, g);
+        // (`VICTORY_EMU_INDEXED`) The draw as one instance at +16, for
+        // indexed pipelines: `groups * vertices`, then a word of nothing.
+        meta.Store4(16, uint4(g * meta.Load(0), 1u, 0u, 0u));
+        meta.Store(32, 0u);
     }
 }
 "#;
@@ -368,7 +373,16 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 
 /// Compiles `source` under `name`, with `WIDEST` and `REST` defined.
 fn make_shader_for(device: &ID3D12Device, source: &str, name: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    // `EMU_DRAW(vertices, groups)`: an emulated mesh record's draw arguments,
+    // one instance a group, or with `VICTORY_EMU_INDEXED=1` one instance of
+    // them all (an indexed pipeline's index count; the others' pass-through
+    // shader finds the group from the vertex).
+    let emu_draw = if victory_shader::emit::emu_indexed_on() {
+        "#define EMU_DRAW(v, g) uint4((v) * (g), 1u, 0u, 0u)"
+    } else {
+        "#define EMU_DRAW(v, g) uint4((v), (g), 0u, 0u)"
+    };
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{emu_draw}\n{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let entry = std::ffi::CString::new(name).unwrap_or_default();
@@ -525,7 +539,8 @@ pub(crate) fn bound_emu_mesh(
 ) -> Option<ID3D12Resource> {
     let _ = validate_layout((EMU_MESH_KIND, src_stride, records), src.1, None)?;
     let dst_bytes = u64::from(EMU_MESH_SLOT_BYTES).checked_mul(u64::from(records))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(dst_bytes)?);
+    // (+64: an indexed draw of the last slot reads 4 bytes past it.)
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(dst_bytes + 64)?);
     let before = list.indirect_state(&dst);
     let recorded = record_clamp_emu(
         c,

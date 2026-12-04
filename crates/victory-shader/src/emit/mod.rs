@@ -120,7 +120,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    barycentrics_supported, emulate_mesh, hdr_clamp, host_min_wave, host_settings,
+    barycentrics_supported, emu_indexed_on, emu_vs_cull_on, emulate_mesh, hdr_clamp, host_min_wave, host_settings,
     mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, pascal_bary_on,
     set_barycentrics_supported, set_emulate_mesh, set_host_max_wave, set_host_min_wave,
     set_host_rdna, set_thread_max_wave, table_slot_words,
@@ -263,6 +263,49 @@ pub fn early_depth_affected(container: &[u8]) -> bool {
         }
         _ => false,
     })
+}
+
+/// Fast check for `victory-gpu::shader_cache`: `true` iff
+/// [`lower::emu_vs_cull_on`] is set, mesh shaders are emulated, and
+/// `container` holds a mesh shader (whose paired pass-through vertex shader
+/// is part of its translation). Other shaders keep their keys.
+pub fn emu_vs_cull_affected(container: &[u8]) -> bool {
+    mesh_emu_tag().is_some() && is_mesh_container(container)
+}
+
+/// The emulated mesh switches that change mesh shader translations
+/// (`VICTORY_EMU_VS_CULL`, `VICTORY_EMU_INDEXED`), as bytes for their cache
+/// key; `None` when none is on or mesh shaders are not emulated.
+pub fn mesh_emu_tag() -> Option<&'static [u8]> {
+    static TAG: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    if !emulate_mesh() {
+        return None;
+    }
+    TAG.get_or_init(|| {
+        let mut t = Vec::new();
+        if emu_vs_cull_on() {
+            t.extend_from_slice(b"VICTORY_EMU_VS_CULL=1;");
+        }
+        if emu_indexed_on() {
+            t.extend_from_slice(b"VICTORY_EMU_INDEXED=1;");
+        }
+        (!t.is_empty()).then_some(t)
+    })
+    .as_deref()
+}
+
+/// Whether `container` holds a mesh shader.
+fn is_mesh_container(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or_else(|| c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    let Ok(programs) = crate::native_programs(dxil.data) else {
+        return false;
+    };
+    programs.into_iter().any(|p| matches!(p.io, crate::native::StageIo::Ms(_)))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -414,6 +457,11 @@ pub struct MeshEmulation {
     pub max_vertices: u32,
     pub max_primitives: u32,
     pub group_stride_bytes: u32,
+    /// `VICTORY_EMU_INDEXED=1` and no per-primitive outputs: each group also
+    /// writes `max_primitives` triples of 32-bit indices after every group's
+    /// data in the slot (`capacity * group_stride_bytes`), and `vs_dxil` is
+    /// drawn indexed (its vertex index: `group * max_vertices + vertex`).
+    pub indexed: bool,
 }
 
 /// A translated shader and what the host binds for it.
@@ -4510,6 +4558,7 @@ mod barycentric_tests {
             max_vertices: 64,
             max_primitives: 64,
             group_stride_bytes: 4 * 64 + 4 * 64 * 8,
+            indexed: false,
         };
         let mut custom_vs = super::mesh_emu_vs_for_ps(&ms_bytes, &emu, &ps.dxil)
             .expect("mesh_emu_vs_for_ps")
