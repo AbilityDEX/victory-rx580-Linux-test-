@@ -76,18 +76,21 @@ sealed class LogTail
     static readonly Regex Fps = new(@"(\d+) draws/frame, dropped (\d+) without a host pipeline \((\d+) being made\)", RegexOptions.Compiled);
     static readonly Regex Known = new(@"known from earlier runs pipelines=(\d+) shaders=(\d+)", RegexOptions.Compiled);
     static readonly Regex MadeLoaded = new(@" made=(\d+) loaded=(\d+)", RegexOptions.Compiled);
+    static readonly Regex FgMult = new(@"multiplier=(\d+)", RegexOptions.Compiled);
 
     public string Path;
     long pos;
     string carry = "";
     public int Translated, Created, BeingMade, Dropped, Draws, KnownPipes, KnownShaders, Made, Loaded;
+    /// The multiplier frame gen started with ("... Frame Generation active ... multiplier=N"); 0 = not seen.
+    public int FgStarted;
     public bool FpsSeen;
 
     public void Poll()
     {
         if (Path == null || !File.Exists(Path)) return;
         using var fs = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        if (fs.Length < pos) { pos = 0; carry = ""; Translated = Created = BeingMade = Dropped = Draws = Made = Loaded = 0; FpsSeen = false; }
+        if (fs.Length < pos) { pos = 0; carry = ""; Translated = Created = BeingMade = Dropped = Draws = Made = Loaded = FgStarted = 0; FpsSeen = false; }
         long left = Math.Min(fs.Length - pos, 64L << 20);
         if (left <= 0) return;
         fs.Seek(pos, SeekOrigin.Begin);
@@ -117,6 +120,12 @@ sealed class LogTail
                 BeingMade = int.Parse(m.Groups[3].Value);
                 FpsSeen = true;
             }
+            return;
+        }
+        if (s.Contains("Frame Generation active"))
+        {
+            var m = FgMult.Match(s);
+            FgStarted = m.Success ? int.Parse(m.Groups[1].Value) : 2;
             return;
         }
         if (s.Contains("known from earlier runs"))
@@ -180,6 +189,7 @@ class Menu : Form
     const string ProbeGatherOn = "probegather_on_029";
     const string ScreenProbesOn = "spfilter_spinject_on_030";
     const string OcclusionMapOn = "hzb_on_031";
+    const string FgFollowLauncher = "fg_follow_launcher_031";
     readonly HashSet<string> done = new();
     bool migrated;
     string lang = "en";
@@ -319,7 +329,7 @@ class Menu : Form
             () => tail.KnownPipes > 0 ? $"{tail.KnownPipes.ToString("N0", Inv)} / {tail.KnownShaders.ToString("N0", Inv)}" : "-");
         I(sh, "Shader cache on disk", "filled by Prepare; deleting it makes the first start very slow",
             () => cacheFiles < 0 ? "-" : $"{cacheFiles.ToString("N0", Inv)} · {(cacheBytes / 1048576.0).ToString("0", Inv)} MB", () => cacheFiles < 0 ? 0 : cacheFiles < 10000 ? 2 : 1);
-        L(o, "fg", "Frame generation (iGPU)", "Extra frames made on the processor's graphics. 1 = off. Works only if frame gen is on in the launcher", 1f, 2f, 3f);
+        L(o, "fg", "Frame generation", "Extra in-between frames (on the iGPU or the graphics card, as set in the launcher). 1 = off. Works only if frame gen is on in the launcher", 1f, 2f, 3f);
         Def("1");
         // v0.3.1 (12-05): under this real fps frame gen shows real frames only (in-between frames break up at 9-10 fps).
         L(o, "fg_min_fps", "Frame gen lowest fps", "Under this real fps, frame gen pauses (in-between frames look broken when fps is very low). 0 = never pause", 0f, 8f, 10f, 12f, 15f);
@@ -346,7 +356,7 @@ class Menu : Form
         try
         {
             if (File.Exists(Auto)) LoadFile(Auto);
-            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); } // new state: the defaults hold these already
+            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); done.Add(FgFollowLauncher); } // new state: the defaults hold these already
             if (migrated) Apply(); // rewrite skip.txt + modmenu.json once with the one-time change
         }
         catch (Exception e) { Say(e.Message); }
@@ -468,7 +478,8 @@ class Menu : Form
                 break;
             case 4:
             case 6:
-                if (x.Steps != null)
+                if (FgLocked(x)) Say(T("Frame gen is off: turn it on in the launcher"));
+                else if (x.Steps != null)
                 {
                     x.At = Math.Clamp((x.At < 0 ? Near(x) : x.At) + (k == 6 ? 1 : -1), 0, x.Steps.Length - 1);
                     Apply();
@@ -478,6 +489,9 @@ class Menu : Form
         }
         Invalidate();
     }
+
+    /// v0.3.1: the game runs and frame gen did not start (off in the launcher): the in-game switch can do nothing.
+    bool FgLocked(Item x) => x.Live is "fg" or "fg_min_fps" && tail.FpsSeen && tail.FgStarted == 0;
 
     int Near(Item x)
     {
@@ -778,6 +792,13 @@ class Menu : Form
             hzb.Off = false;
             migrated = true;
         }
+        // v0.3.1 (12-05): a saved "Frame generation" = 1 (off) kept frame gen off even when the launcher turned it
+        // on ("frame gen does nothing"). Forget a saved 1 once, so the launcher's choice counts again.
+        if (done.Add(FgFollowLauncher) && all.FirstOrDefault(x => x.Live == "fg") is { At: >= 0 } fg && fg.Steps[fg.At] == 1f)
+        {
+            fg.At = -1;
+            migrated = true;
+        }
     }
 
     void LoadSlot(int n)
@@ -1022,7 +1043,8 @@ class Menu : Form
                 Fill(g, SelBg, new RectangleF(12, y, Wd - 24, rh - 2), 8);
                 Fill(g, Accent, new RectangleF(rtl ? Wd - 15 : 12, y + 6, 3, rh - 14), 1.5f);
             }
-            using (var nb = new SolidBrush(on ? TextC : Color.FromArgb(200, TextC)))
+            bool locked = FgLocked(it);
+            using (var nb = new SolidBrush(locked ? Dim : on ? TextC : Color.FromArgb(200, TextC)))
             {
                 if (rtl) g.DrawString(ItemName(it), fRow, nb, new RectangleF(130, y + 5, Wd - 154, rh - 4), sfRtl);
                 else g.DrawString(ItemName(it), fRow, nb, 24, y + 5);
@@ -1038,6 +1060,8 @@ class Menu : Form
                 float pillAnchor = rtl ? anchor + (on ? 12 : 0) : anchor - (on ? 12 : 0);
                 Pill(g, v, fVal, it.Off ? Bad : it.Rate > 1 ? Warn : Good, pillAnchor, y, rh - 2, on, rtl, sfRtlCenter);
             }
+            else if (locked)
+                Pill(g, T("OFF"), fVal, Neutral, anchor, y, rh - 2, false, rtl, sfRtlCenter);
             else
             {
                 string v = it.Mul != null && it.At >= 0 ? (it.Steps[it.At] == 0 ? T("OFF") : "x" + it.Steps[it.At].ToString("0.##", Inv))
@@ -1054,7 +1078,10 @@ class Menu : Form
         {
             var cur = rows[row];
             using var nb = new SolidBrush(Color.FromArgb(205, 210, 220));
-            g.DrawString(T(cur.Note), fSmall, nb, new RectangleF(note.X + 12, note.Y + 7, note.Width - 24, 50), sf);
+            string noteText = FgLocked(cur)
+                ? T("Frame gen was started off. Turn it on in the launcher (Frame generation), then start the game again.")
+                : T(cur.Note);
+            g.DrawString(noteText, fSmall, nb, new RectangleF(note.X + 12, note.Y + 7, note.Width - 24, 50), sf);
             // 12-04 (user): the default under every note, so a changed value can be put back.
             string def = cur.IsGroup ? T(cur.DefOff ? "OFF" : "ON") : cur.Def;
             if (def != null)
