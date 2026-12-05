@@ -992,10 +992,23 @@ float mismatch_mid(float2 uv, float2 m) {
     mp *= 0.2;
     mc *= 0.2;
     const float3 L = float3(0.299, 0.587, 0.114);
-    float g = clamp((dot(mc, L) + 0.01) / (dot(mp, L) + 0.01), 0.6, 1.6667);
+    float g = clamp((dot(mc, L) + 0.01) / (dot(mp, L) + 0.01), 0.9, 1.11);
     float3 e = 0;
     [unroll] for (int j = 0; j < 5; j++) e += abs((P[j] - mp) * g - (C[j] - mc));
     return dot(e, L) * 0.2 + 0.1 * dot(abs(mp * g - mc), L);
+}
+float patch_err_mid(float2 uv, float2 m) {
+    float2 o = 0.5 * float2(inv_fw, inv_fh);
+    float2 k[5] = { float2(0, 0), float2(o.x, o.y), float2(-o.x, o.y), float2(o.x, -o.y), float2(-o.x, -o.y) };
+    float2 a = uv - m * 0.5;
+    float2 b = uv + m * 0.5;
+    float3 e = 0;
+    [unroll] for (int i = 0; i < 5; i++) {
+        float3 cp = prev_tex.SampleLevel(lin, saturate(a + k[i]), 0).rgb;
+        float3 cc = curr_tex.SampleLevel(lin, saturate(b + k[i]), 0).rgb;
+        e += abs(cp - cc);
+    }
+    return dot(e, float3(0.299, 0.587, 0.114)) * 0.2;
 }
 [RootSignature(RS)]
 float4 trust_map_ps(V v) : SV_Target {
@@ -1028,7 +1041,7 @@ float4 trust_map_ps(V v) : SV_Target {
         float3 p0 = prev_tex.SampleLevel(lin, v.uv, 0).rgb;
         float3 c0 = curr_tex.SampleLevel(lin, v.uv, 0).rgb;
         float still = dot(abs(p0 - c0), float3(0.299, 0.587, 0.114));
-        float st_trust = 1.0 - 0.35 * smoothstep(0.08, 0.25, still);
+        float st_trust = 1.0 - 0.65 * smoothstep(0.08, 0.25, still);
         return float4(st_trust, st_trust, st_trust, 1.0);
     }
 
@@ -1076,10 +1089,46 @@ float4 trust_blur_ps(V v) : SV_Target {
     float smooth_tr = saturate(lerp(loc_min, gauss, 0.72));
     return float4(smooth_tr, smooth_tr, smooth_tr, 1.0);
 }
+[RootSignature(RS)]
+float4 fine_trust_ps(V v) : SV_Target {
+    if (v.uv.x < hud_x1 && v.uv.y < hud_y1) {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+    float2 mv = clamp(flow_tex.SampleLevel(lin, v.uv, 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float2 mv_bwd = clamp(bwd_flow_tex.SampleLevel(lin, v.uv, 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float2 px_scale = float2(full_w, full_h);
+
+    float fb_px = length((mv + mv_bwd) * px_scale);
+    float fb_trust = 1.0 - smoothstep(2.5, 7.5, fb_px);
+
+    float e_warp = patch_err_mid(v.uv, mv);
+    float err_trust = 1.0 - smoothstep(0.032, 0.092, e_warp);
+
+    // Local motion discontinuity at 1/4 res (+-4 / +-8 full-res px): catches fast thin limbs, hands, wheels.
+    float2 mv_r = flow_tex.SampleLevel(lin, saturate(v.uv + float2( inv_fw, 0)), 0).xy;
+    float2 mv_l = flow_tex.SampleLevel(lin, saturate(v.uv + float2(-inv_fw, 0)), 0).xy;
+    float2 mv_d = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0,  inv_fh)), 0).xy;
+    float2 mv_u = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0, -inv_fh)), 0).xy;
+    float2 mv_r2 = flow_tex.SampleLevel(lin, saturate(v.uv + float2( 2.0 * inv_fw, 0)), 0).xy;
+    float2 mv_l2 = flow_tex.SampleLevel(lin, saturate(v.uv + float2(-2.0 * inv_fw, 0)), 0).xy;
+    float2 mv_d2 = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0,  2.0 * inv_fh)), 0).xy;
+    float2 mv_u2 = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0, -2.0 * inv_fh)), 0).xy;
+
+    float d1 = max(max(length((mv - mv_r) * px_scale), length((mv - mv_l) * px_scale)),
+                   max(length((mv - mv_d) * px_scale), length((mv - mv_u) * px_scale)));
+    float d2 = max(max(length((mv - mv_r2) * px_scale), length((mv - mv_l2) * px_scale)),
+                   max(length((mv - mv_d2) * px_scale), length((mv - mv_u2) * px_scale)));
+    float disc_px = max(d1, d2);
+    float disc_shear = 1.0 - smoothstep(10.0, 24.0, disc_px);
+    float disc_err = 1.0 - smoothstep(4.0, 10.0, disc_px) * smoothstep(0.020, 0.050, e_warp);
+
+    float tr = saturate(min(fb_trust, err_trust) * min(disc_shear, disc_err));
+    return float4(tr, tr, tr, 1.0);
+}
 "#;
 
 const WARP_SAME_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=5), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=12, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=6), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 cbuffer Params : register(b0) {
     float t;
     float hud_x1;
@@ -1099,6 +1148,7 @@ Texture2D<float4> curr_tex : register(t1);
 Texture2D<float2> flow_tex : register(t2);
 Texture2D<float2> bwd_flow_tex : register(t3);
 Texture2D<float> trust_tex : register(t4);
+Texture2D<float> fine_trust_tex : register(t5);
 SamplerState lin : register(s0);
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -1196,11 +1246,24 @@ float4 warp_same_ps(V v) : SV_Target {
     float3 p_0 = prev_tex.SampleLevel(lin, v.uv, 0).rgb;
     float3 c_0 = curr_tex.SampleLevel(lin, v.uv, 0).rgb;
     float still = dot(abs(p_0 - c_0), float3(0.299, 0.587, 0.114));
-    float3 near_real = lerp(lerp(p_0, c_0, t), t < 0.5 ? p_0 : c_0, smoothstep(0.06, 0.16, still));
+    float3 soft_blend = lerp(p_0, c_0, t);
+    float3 near_real = lerp(soft_blend, t < 0.5 ? p_0 : c_0, smoothstep(0.06, 0.16, still));
 
-    // Smooth bilinearly upsampled 1/8-res trust map avoids pixel/block-sized islands.
-    float trust = saturate(trust_tex.SampleLevel(lin, v.uv, 0).r);
-    float3 out_col = lerp(near_real, warped, trust);
+    // Smooth 1/8-res coarse trust for large regions + tight 1/4-res conservative fine check
+    // (~3 px cross feather, no wide blur) so thin fast limbs/wheels never vanish into pavement.
+    float coarse_trust = saturate(trust_tex.SampleLevel(lin, v.uv, 0).r);
+    float2 f_off = 0.75 * float2(inv_fw, inv_fh);
+    float fc = fine_trust_tex.SampleLevel(lin, v.uv, 0).r;
+    float f_min = min(fc, min(
+        min(fine_trust_tex.SampleLevel(lin, saturate(v.uv + float2( f_off.x, 0)), 0).r,
+            fine_trust_tex.SampleLevel(lin, saturate(v.uv + float2(-f_off.x, 0)), 0).r),
+        min(fine_trust_tex.SampleLevel(lin, saturate(v.uv + float2(0,  f_off.y)), 0).r,
+            fine_trust_tex.SampleLevel(lin, saturate(v.uv + float2(0, -f_off.y)), 0).r)));
+    float fine_trust = saturate(lerp(f_min, fc, 0.25));
+    float trust = min(coarse_trust, fine_trust);
+    float small_local = saturate((coarse_trust - fine_trust) * 2.5);
+    float3 fallback_col = lerp(near_real, soft_blend, small_local);
+    float3 out_col = lerp(fallback_col, warped, trust);
     if (debug_mode > 0.5 && trust < 0.5) {
         out_col = lerp(out_col, float3(1.0, 0.1, 0.1), 0.55);
     }
@@ -2004,6 +2067,7 @@ struct HierPipelines {
     trust_root: Option<ID3D12RootSignature>,
     trust_map_pso: Option<ID3D12PipelineState>,
     trust_blur_pso: Option<ID3D12PipelineState>,
+    fine_trust_pso: Option<ID3D12PipelineState>,
 }
 
 struct FgPipelines {
@@ -2173,6 +2237,7 @@ impl HierPipelines {
             trust_root: None,
             trust_map_pso: None,
             trust_blur_pso: None,
+            fine_trust_pso: None,
         })
     }
 
@@ -2198,11 +2263,21 @@ impl HierPipelines {
             s!("trust_blur_ps"),
             DXGI_FORMAT_R8_UNORM,
         )?;
+        let fine_pso = create_pso_with_vs(
+            device,
+            &t_root,
+            &t_vs,
+            TRUST_SAME_HLSL,
+            s!("same_trust"),
+            s!("fine_trust_ps"),
+            DXGI_FORMAT_R8_UNORM,
+        )?;
         self.same_warp_root = Some(root);
         self.same_warp_pso = Some(pso);
         self.trust_root = Some(t_root);
         self.trust_map_pso = Some(map_pso);
         self.trust_blur_pso = Some(blur_pso);
+        self.fine_trust_pso = Some(fine_pso);
         Ok(())
     }
 }
@@ -2265,8 +2340,10 @@ struct SameCardExtras {
     pyr_dims_coarse: (u32, u32),
     trust_raw_tex: ID3D12Resource,
     trust_tex: ID3D12Resource,
+    fine_trust_tex: ID3D12Resource,
     rtv_trust_raw: usize,
     rtv_trust: usize,
+    rtv_fine_trust: usize,
     trust_rb: ID3D12Resource,
     trust_ptr: *const u8,
     trust_pitch: u32,
@@ -2510,7 +2587,8 @@ fn build_fg_resources_with_backs(
         let rtv_bwd_flow = rtv_hflow_base + HFLOW_LEVELS;
         let rtv_trust_raw = rtv_bwd_flow + 1;
         let rtv_trust = rtv_bwd_flow + 2;
-        let total_rtvs = (rtv_bwd_flow + if with_upload { 0 } else { 3 }) as u32;
+        let rtv_fine_trust = rtv_bwd_flow + 3;
+        let total_rtvs = (rtv_bwd_flow + if with_upload { 0 } else { 4 }) as u32;
         // SRV layout:
         //  0..3:   parity 0 [tex_a, tex_b, flow_tex]
         //  3..6:   parity 1 [tex_b, tex_a, flow_tex]
@@ -2519,10 +2597,10 @@ fn build_fg_resources_with_backs(
         // 18..68:  hierarchical flow 5-SRV tables (2 parities * 5 stages * 5 SRVs)
         // 68..73:  smooth 5-SRV table [hflow[4], dummy...]
         // Same-card extras (when !with_upload):
-        // 73..78:  same-card parity 0 [tex_a, tex_b, flow_tex, bwd_flow_tex, trust_tex]
-        // 78..83:  same-card parity 1 [tex_b, tex_a, flow_tex, bwd_flow_tex, trust_tex]
-        // 83..87:  trust_blur 4-SRV table [trust_raw_tex, dummy...]
-        let total_srvs: u32 = if with_upload { 73 } else { 87 };
+        // 73..79:  same-card parity 0 [tex_a, tex_b, flow_tex, bwd_flow_tex, trust_tex, fine_trust_tex]
+        // 79..85:  same-card parity 1 [tex_b, tex_a, flow_tex, bwd_flow_tex, trust_tex, fine_trust_tex]
+        // 85..89:  trust_blur 4-SRV table [trust_raw_tex, dummy...]
+        let total_srvs: u32 = if with_upload { 73 } else { 89 };
 
         let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -2625,23 +2703,33 @@ fn build_fg_resources_with_backs(
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             )?;
+            let fine_trust_tex = make_tex(
+                flow_w,
+                flow_h,
+                DXGI_FORMAT_R8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )?;
             make_rtv(rtv_bwd_flow, &bwd_flow_tex);
             make_rtv(rtv_trust_raw, &trust_raw_tex);
             make_rtv(rtv_trust, &trust_tex);
+            make_rtv(rtv_fine_trust, &fine_trust_tex);
 
             make_srv(73, &tex_a, format);
             make_srv(74, &tex_b, format);
             make_srv(75, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
             make_srv(76, &bwd_flow_tex, DXGI_FORMAT_R16G16_FLOAT);
             make_srv(77, &trust_tex, DXGI_FORMAT_R8_UNORM);
-            make_srv(78, &tex_b, format);
-            make_srv(79, &tex_a, format);
-            make_srv(80, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
-            make_srv(81, &bwd_flow_tex, DXGI_FORMAT_R16G16_FLOAT);
-            make_srv(82, &trust_tex, DXGI_FORMAT_R8_UNORM);
-            make_srv(83, &trust_raw_tex, DXGI_FORMAT_R8_UNORM);
+            make_srv(78, &fine_trust_tex, DXGI_FORMAT_R8_UNORM);
+            make_srv(79, &tex_b, format);
+            make_srv(80, &tex_a, format);
+            make_srv(81, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+            make_srv(82, &bwd_flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+            make_srv(83, &trust_tex, DXGI_FORMAT_R8_UNORM);
+            make_srv(84, &fine_trust_tex, DXGI_FORMAT_R8_UNORM);
+            make_srv(85, &trust_raw_tex, DXGI_FORMAT_R8_UNORM);
             for k in 1..4 {
-                make_srv(83 + k, &trust_tex, DXGI_FORMAT_R8_UNORM);
+                make_srv(85 + k, &trust_tex, DXGI_FORMAT_R8_UNORM);
             }
 
             let pyr_dims_coarse = motion_dims;
@@ -2703,8 +2791,10 @@ fn build_fg_resources_with_backs(
                 pyr_dims_coarse,
                 trust_raw_tex,
                 trust_tex,
+                fine_trust_tex,
                 rtv_trust_raw,
                 rtv_trust,
+                rtv_fine_trust,
                 trust_rb,
                 trust_ptr: trust_map.cast::<u8>().cast_const(),
                 trust_pitch,
@@ -3186,9 +3276,12 @@ unsafe fn record_same_trust_passes(
     let (Some(hier), Some(same)) = (&pipes.hier, &res.same) else {
         return;
     };
-    let (Some(trust_root), Some(map_pso), Some(blur_pso)) =
-        (&hier.trust_root, &hier.trust_map_pso, &hier.trust_blur_pso)
-    else {
+    let (Some(trust_root), Some(map_pso), Some(blur_pso), Some(fine_pso)) = (
+        &hier.trust_root,
+        &hier.trust_map_pso,
+        &hier.trust_blur_pso,
+        &hier.fine_trust_pso,
+    ) else {
         return;
     };
     // SAFETY: valid shader-visible SRV and RTV descriptor heaps on primary device.
@@ -3247,7 +3340,7 @@ unsafe fn record_same_trust_passes(
         let rtv_raw = rtv_at(same.rtv_trust_raw);
         list.OMSetRenderTargets(1, Some(&rtv_raw), false, None);
         list.SetPipelineState(map_pso);
-        list.SetGraphicsRootDescriptorTable(1, srv_at(73 + parity * 5));
+        list.SetGraphicsRootDescriptorTable(1, srv_at(73 + parity * 6));
         list.DrawInstanced(3, 1, 0, 0);
         list.ResourceBarrier(&[transition(
             &same.trust_raw_tex,
@@ -3263,7 +3356,7 @@ unsafe fn record_same_trust_passes(
         let rtv_blur = rtv_at(same.rtv_trust);
         list.OMSetRenderTargets(1, Some(&rtv_blur), false, None);
         list.SetPipelineState(blur_pso);
-        list.SetGraphicsRootDescriptorTable(1, srv_at(83));
+        list.SetGraphicsRootDescriptorTable(1, srv_at(85));
         list.DrawInstanced(3, 1, 0, 0);
         list.ResourceBarrier(&[transition(
             &same.trust_tex,
@@ -3295,6 +3388,24 @@ unsafe fn record_same_trust_passes(
         list.ResourceBarrier(&[transition(
             &same.trust_tex,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
+
+        // 1/4-res conservative fine trust check (no big blur): protects thin fast limbs & wheels.
+        list.ResourceBarrier(&[transition(
+            &same.fine_trust_tex,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        )]);
+        let rtv_fine = rtv_at(same.rtv_fine_trust);
+        list.OMSetRenderTargets(1, Some(&rtv_fine), false, None);
+        list.SetPipelineState(fine_pso);
+        list.SetGraphicsRootDescriptorTable(1, srv_at(73 + parity * 6));
+        set_viewport_scissor(list, res.flow_w, res.flow_h);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.ResourceBarrier(&[transition(
+            &same.fine_trust_tex,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         )]);
     }
@@ -3362,7 +3473,7 @@ unsafe fn record_same_warp_draw(
         list.SetGraphicsRoot32BitConstants(0, 12, c.as_ptr().cast(), 0);
         let srv_start = res.srv_heap.GetGPUDescriptorHandleForHeapStart();
         let srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: srv_start.ptr + ((73 + parity * 5) * srv_step) as u64,
+            ptr: srv_start.ptr + ((73 + parity * 6) * srv_step) as u64,
         };
         list.SetGraphicsRootDescriptorTable(1, srv_gpu);
         list.IASetPrimitiveTopology(
@@ -4848,6 +4959,7 @@ mod tests {
             ("same_trust_vs", TRUST_SAME_HLSL, s!("same_trust"), s!("vs"), s!("vs_5_1")),
             ("trust_map_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("trust_map_ps"), s!("ps_5_1")),
             ("trust_blur_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("trust_blur_ps"), s!("ps_5_1")),
+            ("fine_trust_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("fine_trust_ps"), s!("ps_5_1")),
             ("same_warp_vs", WARP_SAME_HLSL, s!("same_warp"), s!("vs"), s!("vs_5_1")),
             ("same_warp_ps", WARP_SAME_HLSL, s!("same_warp"), s!("warp_same_ps"), s!("ps_5_1")),
         ];
@@ -5734,6 +5846,118 @@ mod tests {
             assert!(flow_gpu_ms > 0.0 && flow_gpu_ms < 50.0, "unexpected flow_gpu_ms: {flow_gpu_ms}");
             assert!(interp_gpu_ms > 0.0 && interp_gpu_ms < 50.0, "unexpected interp_gpu_ms: {interp_gpu_ms}");
             assert!(psnr > 30.0, "unexpected low PSNR on same-card warp: {psnr:.2} dB");
+
+            // Thin fast-swinging leg over grey concrete test (FG3 regression check).
+            let make_leg_frame = |leg_x0: u32| -> Vec<u8> {
+                let mut buf = vec![170u8; pitch as usize * h as usize];
+                for y in 0..h {
+                    let row = y as usize * pitch as usize;
+                    for x in 0..w {
+                        let off = row + x as usize * 4;
+                        let in_leg = (x >= leg_x0 && x < leg_x0 + 10) && (420..560).contains(&y);
+                        if in_leg {
+                            buf[off] = 32;
+                            buf[off + 1] = 28;
+                            buf[off + 2] = 26;
+                        }
+                        buf[off + 3] = 255;
+                    }
+                }
+                buf
+            };
+            let leg0 = make_leg_frame(615);
+            let leg1 = make_leg_frame(649);
+            for (step_idx, src) in [leg0, leg1].iter().enumerate() {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), up_ptr.cast::<u8>(), src.len());
+                let idx = step_idx % READBACK_SLOTS;
+                game_alloc.Reset().unwrap();
+                game_list.Reset(&game_alloc, None).unwrap();
+                game_list.ResourceBarrier(&[transition(
+                    &ring[idx],
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&up_buf),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: fmt,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: pitch,
+                            },
+                        },
+                    },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&ring[idx]),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                game_list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                game_list.ResourceBarrier(&[transition(
+                    &ring[idx],
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                game_list.Close().unwrap();
+                game_q.ExecuteCommandLists(&[Some(game_list.cast::<ID3D12CommandList>().unwrap())]);
+                rx_val += 1;
+                game_q.Signal(&rx_fence, rx_val).unwrap();
+
+                fg_q.Wait(&rx_fence, rx_val).unwrap();
+                fg_alloc.Reset().unwrap();
+                fg_list.Reset(&fg_alloc, None).unwrap();
+                parity ^= 1;
+                let curr_tex = if parity == 0 { &res.tex_b } else { &res.tex_a };
+                record_copy_from_ring(&fg_list, &ring[idx], curr_tex);
+                record_flow_passes(&fg_list, &pipes, &res, srv_step, rtv_step, parity, true, true);
+                record_same_trust_passes(&fg_list, &pipes, &res, srv_step, rtv_step, parity, true, [0; 4]);
+                fg_list.Close().unwrap();
+                fg_q.ExecuteCommandLists(&[Some(fg_list.cast::<ID3D12CommandList>().unwrap())]);
+                fg_val += 1;
+                fg_q.Signal(&fg_fence, fg_val).unwrap();
+                if fg_fence.GetCompletedValue() < fg_val {
+                    fg_fence.SetEventOnCompletion(fg_val, fg_event).unwrap();
+                    WaitForSingleObject(fg_event, INFINITE);
+                }
+            }
+            fg_alloc.Reset().unwrap();
+            fg_list.Reset(&fg_alloc, None).unwrap();
+            fg_list.ResourceBarrier(&[transition(
+                &res.backs[0],
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            record_same_warp_draw(&fg_list, &pipes, &res, srv_step, rtv_step, parity, 0, 0.5, [0; 4], true, false, false);
+            fg_list.ResourceBarrier(&[transition(
+                &res.backs[0],
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            fg_list.CopyTextureRegion(&dst_rb, 0, 0, 0, &src_out, None);
+            fg_list.Close().unwrap();
+            fg_q.ExecuteCommandLists(&[Some(fg_list.cast::<ID3D12CommandList>().unwrap())]);
+            fg_val += 1;
+            fg_q.Signal(&fg_fence, fg_val).unwrap();
+            if fg_fence.GetCompletedValue() < fg_val {
+                fg_fence.SetEventOnCompletion(fg_val, fg_event).unwrap();
+                WaitForSingleObject(fg_event, INFINITE);
+            }
+            std::ptr::copy_nonoverlapping(rb_ptr.cast::<u8>(), got.as_mut_ptr(), got.len());
+            let mut min_r = 255u8;
+            for y in 440..540u32 {
+                let row = y as usize * pitch as usize;
+                for x in 615..660u32 {
+                    min_r = min_r.min(got[row + x as usize * 4]);
+                }
+            }
+            eprintln!("Thin swinging-leg check on {name}: min_r_in_band={min_r} (concrete=170, leg=32)");
+            assert!(min_r <= 115, "thin swinging leg vanished into concrete background (min_r={min_r})");
             let _ = windows::Win32::Foundation::CloseHandle(fg_event);
         }
     }
