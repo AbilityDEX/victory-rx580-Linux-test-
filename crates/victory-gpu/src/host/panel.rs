@@ -620,7 +620,12 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     let fps_str = format!("{:.0} FPS", shown_fps.round());
     let mut next_x = c.text(8, 6, 2, fps_color(shown_fps), &fps_str);
     if mult >= 2 {
-        let fg_badge = format!("IGPU {}X", mult);
+        let tag = if crate::igpu_fg::active_device() == crate::igpu_fg::FgDevice::Same {
+            "FG"
+        } else {
+            "IGPU"
+        };
+        let fg_badge = format!("{tag} {mult}X");
         next_x = c.text(next_x + 6, 10, 1, GREEN, &fg_badge);
     }
     let badge = if mult >= 2 {

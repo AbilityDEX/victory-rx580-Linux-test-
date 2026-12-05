@@ -39,7 +39,57 @@ const MAX_FLOW_UV_X: f32 = 0.25; // +-320 px at 1280 wide (covers +-200 px targe
 const MAX_FLOW_UV_Y: f32 = 0.25; // +-180 px at 720 tall (covers +-120 px target)
 
 static ACTIVE_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_DEVICE: AtomicU32 = AtomicU32::new(0);
 static DISPLAY_FPS_X10: AtomicU32 = AtomicU32::new(0);
+
+/// Frame-generation execution device selected by `VICTORY_IGPU_FG_DEVICE` (`same` or unset/iGPU).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FgDevice {
+    Igpu,
+    Same,
+}
+
+pub(crate) fn requested_device() -> FgDevice {
+    parse_device(std::env::var("VICTORY_IGPU_FG_DEVICE").ok().as_deref())
+}
+
+pub(crate) fn parse_device(raw: Option<&str>) -> FgDevice {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("same") => FgDevice::Same,
+        _ => FgDevice::Igpu,
+    }
+}
+
+/// Active frame-generation device (`FgDevice::Same` only when same-card FG is running).
+pub(crate) fn active_device() -> FgDevice {
+    if ACTIVE_DEVICE.load(Ordering::Relaxed) == 1 {
+        FgDevice::Same
+    } else {
+        FgDevice::Igpu
+    }
+}
+
+/// Minimum base FPS floor (`VICTORY_IGPU_FG_MIN_FPS`, default `12.0`, `0` = disabled).
+/// Below this real frame rate, same-card FG pauses in-between frames to avoid artifacts.
+pub(crate) fn parse_min_fps(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.min(60.0))
+        .unwrap_or(12.0)
+}
+
+fn min_fps_floor() -> f32 {
+    parse_min_fps(std::env::var("VICTORY_IGPU_FG_MIN_FPS").ok().as_deref())
+}
+
+/// Debug tint switch (`VICTORY_IGPU_FG_DEBUG=1`): tints fallback pixels red and repeated frames blue.
+pub(crate) fn parse_debug_view(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1"))
+}
+
+fn debug_view_enabled() -> bool {
+    parse_debug_view(std::env::var("VICTORY_IGPU_FG_DEBUG").ok().as_deref())
+}
 
 /// Requested multiplier from `VICTORY_IGPU_FG` (`0` = disabled, `2` or `3` = active).
 pub(crate) fn requested_multiplier() -> u32 {
@@ -114,10 +164,49 @@ fn estimate_uhd630_budget_ms(width: u32, height: u32, hierarchical: bool) -> (f3
 /// with the bridge (`VICTORY_IGPU_FG=2|3`) or there is nothing to switch.
 static LIVE_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
 
-/// The line `@fg=<1|2|3>` of `text`.
+/// Live minimum real FPS floor (`x10`, `u32::MAX` = use `VICTORY_IGPU_FG_MIN_FPS` start value,
+/// default `12.0`; `0` = never pause frame gen). Read from `@fg_min_fps=<N>`.
+static LIVE_MIN_FPS_X10: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Parses live `@fg=<1|2|3>` and `@fg_min_fps=<N>` lines from `text`.
 pub(crate) fn read_live(text: &str) {
     let given = text.lines().find_map(|l| l.trim().strip_prefix("@fg=")?.trim().parse::<u32>().ok());
     LIVE_MULTIPLIER.store(given.filter(|n| (1..=3).contains(n)).unwrap_or(0), Ordering::Relaxed);
+    let min_fps_x10 = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@fg_min_fps=")?.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v.min(60.0) * 10.0).round() as u32)
+        .unwrap_or(u32::MAX);
+    LIVE_MIN_FPS_X10.store(min_fps_x10, Ordering::Relaxed);
+}
+
+fn effective_min_fps(start_floor: f32) -> f32 {
+    match LIVE_MIN_FPS_X10.load(Ordering::Relaxed) {
+        u32::MAX => start_floor,
+        x10 => x10 as f32 / 10.0,
+    }
+}
+
+fn update_low_fps_pause(paused: &mut bool, base_fps: f64, min_fps: f32, real_frames: u64, tag: &str) -> bool {
+    if min_fps <= 0.0 {
+        if *paused {
+            *paused = false;
+            tracing::info!("{tag}: low-fps floor disabled (0), resuming in-between frames");
+        }
+        return false;
+    }
+    if real_frames < 8 {
+        return *paused;
+    }
+    if !*paused && base_fps < f64::from(min_fps) {
+        *paused = true;
+        tracing::info!(base_fps, min_fps, "{tag}: base fps below floor, showing real frames only");
+    } else if *paused && base_fps >= f64::from(min_fps) + 1.5 {
+        *paused = false;
+        tracing::info!(base_fps, min_fps, "{tag}: base fps recovered, resuming in-between frames");
+    }
+    *paused
 }
 
 /// Active dual-GPU frame generation multiplier (`0` when inactive, `2` or `3` when running).
@@ -821,6 +910,156 @@ float4 warp_ps(V v) : SV_Target {
 }
 "#;
 
+const WARP_SAME_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=12, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=4), visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(UAV(u1, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Params : register(b0) {
+    float t;
+    float hud_x1;
+    float hud_y1;
+    float inv_fw;
+    float inv_fh;
+    float max_uv_x;
+    float max_uv_y;
+    float full_w;
+    float full_h;
+    float debug_mode;
+    float repeat_frame;
+    float pad0;
+};
+Texture2D<float4> prev_tex : register(t0);
+Texture2D<float4> curr_tex : register(t1);
+Texture2D<float2> flow_tex : register(t2);
+Texture2D<float2> bwd_flow_tex : register(t3);
+RWByteAddressBuffer stats_uav : register(u1);
+SamplerState lin : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+float mismatch(float2 uv, float2 m) {
+    float2 o = 0.75 * float2(inv_fw, inv_fh);
+    float2 k[5] = { float2(0, 0), float2(o.x, o.y), float2(-o.x, o.y), float2(o.x, -o.y), float2(-o.x, -o.y) };
+    float2 a = uv - m * t;
+    float2 b = uv + m * (1.0 - t);
+    float3 P[5];
+    float3 C[5];
+    float3 mp = 0;
+    float3 mc = 0;
+    [unroll] for (int i = 0; i < 5; i++) {
+        P[i] = prev_tex.SampleLevel(lin, saturate(a + k[i]), 0).rgb;
+        C[i] = curr_tex.SampleLevel(lin, saturate(b + k[i]), 0).rgb;
+        mp += P[i];
+        mc += C[i];
+    }
+    mp *= 0.2;
+    mc *= 0.2;
+    const float3 L = float3(0.299, 0.587, 0.114);
+    float g = clamp((dot(mc, L) + 0.01) / (dot(mp, L) + 0.01), 0.6, 1.6667);
+    float3 e = 0;
+    [unroll] for (int j = 0; j < 5; j++) e += abs((P[j] - mp) * g - (C[j] - mc));
+    return dot(e, L) * 0.2 + 0.1 * dot(abs(mp * g - mc), L);
+}
+[RootSignature(RS)]
+float4 warp_same_ps(V v) : SV_Target {
+    if (repeat_frame > 0.5) {
+        float3 col = curr_tex.SampleLevel(lin, v.uv, 0).rgb;
+        if (debug_mode > 0.5) {
+            col = lerp(col, float3(0.15, 0.35, 1.0), 0.35);
+        }
+        return float4(col, 1.0);
+    }
+    if (t >= 0.999) {
+        return float4(curr_tex.SampleLevel(lin, v.uv, 0).rgb, 1.0);
+    }
+    if (v.uv.x < hud_x1 && v.uv.y < hud_y1) {
+        return float4(curr_tex.SampleLevel(lin, v.uv, 0).rgb, 1.0);
+    }
+    float2 mv = clamp(flow_tex.SampleLevel(lin, v.uv, 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float2 mv_r = flow_tex.SampleLevel(lin, saturate(v.uv + float2( inv_fw, 0)), 0).xy;
+    float2 mv_l = flow_tex.SampleLevel(lin, saturate(v.uv + float2(-inv_fw, 0)), 0).xy;
+    float2 mv_d = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0,  inv_fh)), 0).xy;
+    float2 mv_u = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0, -inv_fh)), 0).xy;
+
+    // Silhouette foreground motion preference.
+    float2 nb = mv;
+    float best = dot(mv, mv);
+    float s_r = dot(mv_r, mv_r); if (s_r > best * 1.3) { best = s_r; nb = mv_r; }
+    float s_l = dot(mv_l, mv_l); if (s_l > best * 1.3) { best = s_l; nb = mv_l; }
+    float s_d = dot(mv_d, mv_d); if (s_d > best * 1.3) { best = s_d; nb = mv_d; }
+    float s_u = dot(mv_u, mv_u); if (s_u > best * 1.3) { best = s_u; nb = mv_u; }
+    float e_mv = mismatch(v.uv, mv);
+    [branch] if (dot(nb - mv, nb - mv) > 1e-8) {
+        float e_nb = mismatch(v.uv, nb);
+        float take = smoothstep(-0.002, 0.006, e_mv - e_nb);
+        mv = lerp(mv, nb, take);
+        e_mv = lerp(e_mv, e_nb, take);
+    }
+    float e_0 = mismatch(v.uv, float2(0, 0));
+
+    float2 mv_bwd = clamp(bwd_flow_tex.SampleLevel(lin, v.uv, 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float2 px_scale = float2(full_w, full_h);
+    float fb_mid_px = length((mv + mv_bwd) * px_scale);
+    float fb_trust = 1.0 - smoothstep(2.5, 7.0, fb_mid_px);
+
+    float2 uv_p = v.uv - mv * t;
+    float2 uv_c = v.uv + mv * (1.0 - t);
+    bool in_p = (uv_p.x >= 0.0 && uv_p.x <= 1.0 && uv_p.y >= 0.0 && uv_p.y <= 1.0);
+    bool in_c = (uv_c.x >= 0.0 && uv_c.x <= 1.0 && uv_c.y >= 0.0 && uv_c.y <= 1.0);
+
+    float mv_mag = length(mv);
+    float tol = max(0.005, 0.25 * mv_mag);
+    float2 mv_at_p = flow_tex.SampleLevel(lin, saturate(uv_p), 0).xy;
+    float2 mv_at_c = flow_tex.SampleLevel(lin, saturate(uv_c), 0).xy;
+    float2 bwd_at_p = bwd_flow_tex.SampleLevel(lin, saturate(uv_p), 0).xy;
+    float2 bwd_at_c = bwd_flow_tex.SampleLevel(lin, saturate(uv_c), 0).xy;
+    float occ_p = 1.0 - smoothstep(3.0, 8.5, length((mv + bwd_at_p) * px_scale));
+    float occ_c = 1.0 - smoothstep(3.0, 8.5, length((mv + bwd_at_c) * px_scale));
+    float wp = (in_p ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 3.0 * tol, length(mv_at_p - mv))) * lerp(0.15, 1.0, occ_p);
+    float wc = (in_c ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 3.0 * tol, length(mv_at_c - mv))) * lerp(0.15, 1.0, occ_c);
+
+    float spread = length(mv_r - mv_l) + length(mv_d - mv_u);
+    float lim = max(0.014, 0.45 * mv_mag);
+    float coh = 1.0 - smoothstep(lim, 3.0 * lim, spread);
+
+    float3 c0 = prev_tex.SampleLevel(lin, saturate(uv_p), 0).rgb;
+    float3 c1 = curr_tex.SampleLevel(lin, saturate(uv_c), 0).rgb;
+    float diff = dot(abs(c0 - c1), float3(0.299, 0.587, 0.114));
+
+    float tp = (1.0 - t) * wp + 1e-4 * (in_p ? 1.0 : 0.0);
+    float tc = t * wc + 1e-4 * (in_c ? 1.0 : 0.0);
+    float3 both = (c0 * tp + c1 * tc) / max(tp + tc, 1e-5);
+    float3 one = lerp(c0, c1, smoothstep(0.35, 0.65, tc / max(tp + tc, 1e-5)));
+    float3 warped = lerp(both, one, smoothstep(0.06, 0.16, diff));
+
+    float3 p_0 = prev_tex.SampleLevel(lin, v.uv, 0).rgb;
+    float3 c_0 = curr_tex.SampleLevel(lin, v.uv, 0).rgb;
+    float still = dot(abs(p_0 - c_0), float3(0.299, 0.587, 0.114));
+    float3 near_real = lerp(lerp(p_0, c_0, t), t < 0.5 ? p_0 : c_0, smoothstep(0.06, 0.16, still));
+
+    // Confidence from motion agreement, forward-backward consistency, and post-warp color error.
+    float base_trust = max(max(wp, wc), coh * 0.5) * (mv_mag < 0.0005 ? 1.0 : saturate(coh + 0.35));
+    float warp_err = smoothstep(0.12, 0.28, diff) * smoothstep(0.15, 0.5, min(wp, wc));
+    float fb_weight = (mv_mag < 0.001) ? 1.0 : lerp(0.15, 1.0, fb_trust);
+    float trust = saturate(base_trust * 1.4) * smoothstep(0.0005 + 0.04 * e_0, 0.002 + 0.18 * e_0, e_0 - e_mv) * fb_weight * (1.0 - 0.85 * warp_err);
+    float3 out_col = lerp(near_real, warped, trust);
+
+    bool fell_back = (trust < 0.5);
+    if (((uint(v.at.x) & 3u) == 0u) && ((uint(v.at.y) & 3u) == 0u)) {
+        uint prev_val;
+        stats_uav.InterlockedAdd(0, fell_back ? 1u : 0u, prev_val);
+        stats_uav.InterlockedAdd(4, 1u, prev_val);
+    }
+    if (debug_mode > 0.5 && fell_back) {
+        out_col = lerp(out_col, float3(1.0, 0.1, 0.1), 0.55);
+    }
+    return float4(out_col, 1.0);
+}
+"#;
+
 fn compile_hlsl(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     // Explicit D3DCOMPILE_OPTIMIZATION_LEVEL1 (0) keeps FXC compile times well under 0.5 s
     // while maintaining full GPU performance alongside `[loop]` outer search bounds.
@@ -938,36 +1177,77 @@ pub(crate) struct PreparedIgpu {
     compile_ms: f32,
 }
 
+/// Pre-compiled primary-GPU queue and pipelines for `VICTORY_IGPU_FG_DEVICE=same`.
+pub(crate) struct PreparedSameCard {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    pipes: FgPipelines,
+    adapter_name: String,
+    vendor_id: u32,
+    format: DXGI_FORMAT,
+    hierarchical: bool,
+    multiplier: u32,
+    compile_ms: f32,
+}
+
+/// Pre-compiled frame-generation backend ready to attach to the window.
+pub(crate) enum PreparedFg {
+    Igpu(PreparedIgpu),
+    Same(PreparedSameCard),
+}
+
 // SAFETY: D3D12 devices, queues, root signatures, and PSOs are free-threaded.
 unsafe impl Send for PreparedIgpu {}
+// SAFETY: D3D12 devices, queues, root signatures, and PSOs are free-threaded.
+unsafe impl Send for PreparedSameCard {}
+// SAFETY: D3D12 COM pointers inside [`ID3D12Device`] are free-threaded.
+struct SendDevice(ID3D12Device);
+// SAFETY: [`ID3D12Device`] is free-threaded in D3D12.
+unsafe impl Send for SendDevice {}
 
-/// Non-blocking handle for background iGPU device + shader initialization.
+/// Non-blocking handle for background FG device + shader initialization.
 pub(crate) struct PendingIgpuInit {
-    rx: std::sync::mpsc::Receiver<anyhow::Result<PreparedIgpu>>,
+    rx: std::sync::mpsc::Receiver<anyhow::Result<PreparedFg>>,
 }
 
 impl PendingIgpuInit {
-    /// Spawns background iGPU device creation and shader compilation so the
+    /// Spawns background device/queue creation and shader compilation so the
     /// title/present thread never stalls waiting on `D3DCompile`.
     pub(crate) fn spawn(host: &Host, format: DXGI_FORMAT) -> Option<Self> {
         let multiplier = requested_multiplier();
         if multiplier < 2 || !format_supported(format) {
             return None;
         }
-        // SAFETY: valid primary D3D12 device.
-        let primary_luid = unsafe { host.device.GetAdapterLuid() };
         let hierarchical = use_hierarchical_flow();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<anyhow::Result<PreparedIgpu>>(1);
-        let spawned = std::thread::Builder::new()
-            .name("victory-igpu-init".into())
-            .spawn(move || {
-                let res = prepare_igpu_background(primary_luid, format, hierarchical, multiplier);
-                let _ = tx.send(res);
-            });
+        let dev_mode = requested_device();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<anyhow::Result<PreparedFg>>(1);
+        let spawned = match dev_mode {
+            FgDevice::Igpu => {
+                // SAFETY: valid primary D3D12 device.
+                let primary_luid = unsafe { host.device.GetAdapterLuid() };
+                std::thread::Builder::new()
+                    .name("victory-igpu-init".into())
+                    .spawn(move || {
+                        let res = prepare_igpu_background(primary_luid, format, hierarchical, multiplier)
+                            .map(PreparedFg::Igpu);
+                        let _ = tx.send(res);
+                    })
+            }
+            FgDevice::Same => {
+                let primary_dev = SendDevice(host.device.clone());
+                std::thread::Builder::new()
+                    .name("victory-same-fg-init".into())
+                    .spawn(move || {
+                        let res = prepare_same_card_background(primary_dev.0, format, hierarchical, multiplier)
+                            .map(PreparedFg::Same);
+                        let _ = tx.send(res);
+                    })
+            }
+        };
         match spawned {
             Ok(_) => Some(Self { rx }),
             Err(error) => {
-                tracing::warn!(%error, "could not spawn iGPU FG init thread");
+                tracing::warn!(%error, "could not spawn FG init thread");
                 None
             }
         }
@@ -975,14 +1255,64 @@ impl PendingIgpuInit {
 
     /// Non-blocking poll: returns `Some(Ok(prepared))` once ready, `Some(Err)` on failure,
     /// or `None` while compilation is still running in the background.
-    pub(crate) fn try_take(&self) -> Option<anyhow::Result<PreparedIgpu>> {
+    pub(crate) fn try_take(&self) -> Option<anyhow::Result<PreparedFg>> {
         match self.rx.try_recv() {
             Ok(res) => Some(res),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err(anyhow::anyhow!("iGPU FG init thread exited unexpectedly")))
+                Some(Err(anyhow::anyhow!("FG init thread exited unexpectedly")))
             }
         }
+    }
+}
+
+fn adapter_info_for_luid(luid: LUID) -> (String, u32) {
+    // SAFETY: plain DXGI enumeration by adapter LUID.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return ("Unknown Primary GPU".to_owned(), 0);
+        };
+        let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid) else {
+            return ("Unknown Primary GPU".to_owned(), 0);
+        };
+        let Ok(desc) = adapter.GetDesc1() else {
+            return ("Unknown Primary GPU".to_owned(), 0);
+        };
+        let name = String::from_utf16_lossy(&desc.Description)
+            .trim_end_matches('\0')
+            .to_owned();
+        (name, desc.VendorId)
+    }
+}
+
+fn prepare_same_card_background(
+    device: ID3D12Device,
+    format: DXGI_FORMAT,
+    hierarchical: bool,
+    multiplier: u32,
+) -> anyhow::Result<PreparedSameCard> {
+    let t0 = Instant::now();
+    // SAFETY: valid primary D3D12 device.
+    unsafe {
+        let luid = device.GetAdapterLuid();
+        let (adapter_name, vendor_id) = adapter_info_for_luid(luid);
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
+        let pipes = FgPipelines::new_same_card(&device, format, hierarchical)?;
+        let compile_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        Ok(PreparedSameCard {
+            device,
+            queue,
+            pipes,
+            adapter_name,
+            vendor_id,
+            format,
+            hierarchical,
+            multiplier,
+            compile_ms,
+        })
     }
 }
 
@@ -1279,6 +1609,7 @@ impl IgpuBridge {
                 }
             })?;
 
+        ACTIVE_DEVICE.store(0, Ordering::Relaxed);
         ACTIVE_MULTIPLIER.store(multiplier, Ordering::Relaxed);
         let (est_flow_ms, est_warp_ms) = estimate_uhd630_budget_ms(width, height, hierarchical);
         tracing::info!(
@@ -1477,6 +1808,7 @@ impl IgpuBridge {
 impl Drop for IgpuBridge {
     fn drop(&mut self) {
         ACTIVE_MULTIPLIER.store(0, Ordering::Relaxed);
+        ACTIVE_DEVICE.store(0, Ordering::Relaxed);
         DISPLAY_FPS_X10.store(0, Ordering::Relaxed);
         {
             let mut st = self.handoff_q.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1519,6 +1851,8 @@ struct HierPipelines {
     smooth_pso: ID3D12PipelineState,
     warp_root: ID3D12RootSignature,
     warp_pso: ID3D12PipelineState,
+    same_warp_root: Option<ID3D12RootSignature>,
+    same_warp_pso: Option<ID3D12PipelineState>,
 }
 
 struct FgPipelines {
@@ -1683,7 +2017,17 @@ impl HierPipelines {
             smooth_pso,
             warp_root,
             warp_pso,
+            same_warp_root: None,
+            same_warp_pso: None,
         })
+    }
+
+    fn enable_same_warp(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<()> {
+        let (root, vs) = create_root_and_vs(device, WARP_SAME_HLSL, s!("same_warp"))?;
+        let pso = create_pso_with_vs(device, &root, &vs, WARP_SAME_HLSL, s!("same_warp"), s!("warp_same_ps"), format)?;
+        self.same_warp_root = Some(root);
+        self.same_warp_pso = Some(pso);
+        Ok(())
     }
 }
 
@@ -1696,11 +2040,23 @@ impl FgPipelines {
         }
     }
 
+    fn new_same_card(device: &ID3D12Device, format: DXGI_FORMAT, hierarchical: bool) -> windows::core::Result<Self> {
+        if hierarchical {
+            let mut hier = HierPipelines::new(device, format)?;
+            hier.enable_same_warp(device, format)?;
+            Ok(Self { orig: None, hier: Some(hier) })
+        } else {
+            Ok(Self { orig: Some(OrigPipelines::new(device, format)?), hier: None })
+        }
+    }
+
     #[cfg(test)]
     fn new_all(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        let mut hier = HierPipelines::new(device, format)?;
+        hier.enable_same_warp(device, format)?;
         Ok(Self {
             orig: Some(OrigPipelines::new(device, format)?),
-            hier: Some(HierPipelines::new(device, format)?),
+            hier: Some(hier),
         })
     }
 
@@ -1716,9 +2072,25 @@ impl FgPipelines {
             let pso = create_pso_with_vs(device, &root, &vs, WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), format)?;
             hier.warp_root = root;
             hier.warp_pso = pso;
+            if hier.same_warp_pso.is_some() {
+                hier.enable_same_warp(device, format)?;
+            }
         }
         Ok(())
     }
+}
+
+struct SameCardExtras {
+    bwd_flow_tex: ID3D12Resource,
+    rtv_bwd_flow: usize,
+    pyr_rb: ID3D12Resource,
+    pyr_ptr: *const u8,
+    pyr_pitch: u32,
+    pyr_dims_coarse: (u32, u32),
+    stats_zero: ID3D12Resource,
+    stats_uav: ID3D12Resource,
+    stats_rb: ID3D12Resource,
+    stats_ptr: *const u32,
 }
 
 struct IgpuResources {
@@ -1726,7 +2098,7 @@ struct IgpuResources {
     height: u32,
     format: DXGI_FORMAT,
     row_pitch: u32,
-    upload: ID3D12Resource,
+    upload: Option<ID3D12Resource>,
     upload_ptr: *mut u8,
     tex_a: ID3D12Resource,
     tex_b: ID3D12Resource,
@@ -1749,6 +2121,7 @@ struct IgpuResources {
     motion_ptr: *const u8,
     motion_pitch: u32,
     motion_dims: (u32, u32),
+    same: Option<SameCardExtras>,
 }
 
 /// Flow level read back for the fast-motion check (1 = 1/32 of the picture).
@@ -1797,6 +2170,9 @@ struct IgpuWorker {
     disp_since: Instant,
     disp_frames: u32,
     fast_px: f32,
+    min_fps: f32,
+    low_fps_paused: bool,
+    real_frames: u64,
     /// Median motion of the picture between the last two real frames, output pixels.
     motion_px: f32,
     fast_skipped: u32,
@@ -1804,6 +2180,7 @@ struct IgpuWorker {
     fast_log: Instant,
 }
 
+#[cfg(test)]
 fn build_igpu_resources_with_backs(
     device: &ID3D12Device,
     backs: Vec<ID3D12Resource>,
@@ -1812,6 +2189,19 @@ fn build_igpu_resources_with_backs(
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+) -> anyhow::Result<IgpuResources> {
+    build_fg_resources_with_backs(device, backs, srv_step, rtv_step, width, height, format, true)
+}
+
+fn build_fg_resources_with_backs(
+    device: &ID3D12Device,
+    backs: Vec<ID3D12Resource>,
+    srv_step: usize,
+    rtv_step: usize,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    with_upload: bool,
 ) -> anyhow::Result<IgpuResources> {
     let row_pitch = (width * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     let upload_bytes = u64::from(row_pitch) * u64::from(height);
@@ -1824,31 +2214,36 @@ fn build_igpu_resources_with_backs(
     }
     let (flow_w, flow_h) = pyr_dims[1]; // 1/4 res
 
-    // SAFETY: valid D3D12 resource/heap creation on Intel device.
+    // SAFETY: valid D3D12 resource/heap creation on FG device.
     unsafe {
-        let up_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-        let up_desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: upload_bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
+        let (upload, upload_ptr) = if with_upload {
+            let up_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let up_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: upload_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut up_opt: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &up_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &up_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut up_opt,
+            )?;
+            let buf = up_opt.ok_or_else(|| anyhow::anyhow!("missing upload buf"))?;
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            buf.Map(0, None, Some(&mut ptr))?;
+            (Some(buf), ptr.cast())
+        } else {
+            (None, std::ptr::null_mut())
         };
-        let mut up_opt: Option<ID3D12Resource> = None;
-        device.CreateCommittedResource(
-            &up_heap,
-            D3D12_HEAP_FLAG_NONE,
-            &up_desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ,
-            None,
-            &mut up_opt,
-        )?;
-        let upload = up_opt.ok_or_else(|| anyhow::anyhow!("missing upload buf"))?;
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        upload.Map(0, None, Some(&mut ptr))?;
 
         let def_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let make_tex = |w: u32, h: u32, fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, init: D3D12_RESOURCE_STATES| -> anyhow::Result<ID3D12Resource> {
@@ -1932,7 +2327,8 @@ fn build_igpu_resources_with_backs(
         let rtv_pyr_a_base = 1 + num_backs;
         let rtv_pyr_b_base = rtv_pyr_a_base + PYR_LEVELS;
         let rtv_hflow_base = rtv_pyr_b_base + PYR_LEVELS;
-        let total_rtvs = (rtv_hflow_base + HFLOW_LEVELS) as u32;
+        let rtv_bwd_flow = rtv_hflow_base + HFLOW_LEVELS;
+        let total_rtvs = (rtv_bwd_flow + usize::from(!with_upload)) as u32;
         // SRV layout:
         //  0..3:   parity 0 [tex_a, tex_b, flow_tex]
         //  3..6:   parity 1 [tex_b, tex_a, flow_tex]
@@ -1940,7 +2336,11 @@ fn build_igpu_resources_with_backs(
         // 12..18:  pyr B downsample sources [tex_b, pyr_b[0..5]]
         // 18..68:  hierarchical flow 5-SRV tables (2 parities * 5 stages * 5 SRVs)
         // 68..73:  smooth 5-SRV table [hflow[4], dummy...]
-        let total_srvs: u32 = 73;
+        // Same-card extras (when !with_upload):
+        // 73..77:  same-card parity 0 [tex_a, tex_b, flow_tex, bwd_flow_tex]
+        // 77..81:  same-card parity 1 [tex_b, tex_a, flow_tex, bwd_flow_tex]
+        // 81:      stats_uav (RWByteAddressBuffer u1)
+        let total_srvs: u32 = if with_upload { 73 } else { 82 };
 
         let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -2020,13 +2420,142 @@ fn build_igpu_resources_with_backs(
             make_rtv(rtv_hflow_base + stage, &hflow[stage]);
         }
 
+        let same = if !with_upload {
+            let bwd_flow_tex = make_tex(
+                flow_w,
+                flow_h,
+                DXGI_FORMAT_R16G16_FLOAT,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )?;
+            make_rtv(rtv_bwd_flow, &bwd_flow_tex);
+            make_srv(73, &tex_a, format);
+            make_srv(74, &tex_b, format);
+            make_srv(75, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+            make_srv(76, &bwd_flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+            make_srv(77, &tex_b, format);
+            make_srv(78, &tex_a, format);
+            make_srv(79, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+            make_srv(80, &bwd_flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+
+            let pyr_dims_coarse = motion_dims;
+            let pyr_pitch = (pyr_dims_coarse.0 * 2).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            let pyr_rb_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: u64::from(pyr_pitch) * u64::from(pyr_dims_coarse.1),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut pyr_rb_opt: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &rb_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &pyr_rb_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut pyr_rb_opt,
+            )?;
+            let pyr_rb = pyr_rb_opt.ok_or_else(|| anyhow::anyhow!("same-card pyr readback buffer"))?;
+            let mut pyr_map: *mut c_void = std::ptr::null_mut();
+            pyr_rb.Map(0, None, Some(&mut pyr_map))?;
+
+            let stats_up_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let stats_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 16,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut stats_zero_opt: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &stats_up_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &stats_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut stats_zero_opt,
+            )?;
+            let stats_zero = stats_zero_opt.ok_or_else(|| anyhow::anyhow!("same-card stats zero buffer"))?;
+            let mut zero_map: *mut c_void = std::ptr::null_mut();
+            stats_zero.Map(0, None, Some(&mut zero_map))?;
+            std::ptr::write_bytes(zero_map.cast::<u8>(), 0, 16);
+
+            let stats_uav_desc = D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..stats_desc
+            };
+            let mut stats_uav_opt: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &def_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &stats_uav_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut stats_uav_opt,
+            )?;
+            let stats_uav = stats_uav_opt.ok_or_else(|| anyhow::anyhow!("same-card stats UAV buffer"))?;
+
+            let mut stats_rb_opt: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &rb_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &stats_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut stats_rb_opt,
+            )?;
+            let stats_rb = stats_rb_opt.ok_or_else(|| anyhow::anyhow!("same-card stats readback buffer"))?;
+            let mut stats_map: *mut c_void = std::ptr::null_mut();
+            stats_rb.Map(0, None, Some(&mut stats_map))?;
+            std::ptr::write_bytes(stats_map.cast::<u8>(), 0, 16);
+
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 2,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            };
+            let uav_handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_cpu.ptr + 81 * srv_step };
+            device.CreateUnorderedAccessView(Some(&stats_uav), None, Some(&uav_desc), uav_handle);
+
+            Some(SameCardExtras {
+                bwd_flow_tex,
+                rtv_bwd_flow,
+                pyr_rb,
+                pyr_ptr: pyr_map.cast::<u8>().cast_const(),
+                pyr_pitch,
+                pyr_dims_coarse,
+                stats_zero,
+                stats_uav,
+                stats_rb,
+                stats_ptr: stats_map.cast::<u32>().cast_const(),
+            })
+        } else {
+            None
+        };
+
         Ok(IgpuResources {
             width,
             height,
             format,
             row_pitch,
             upload,
-            upload_ptr: ptr.cast(),
+            upload_ptr,
             tex_a,
             tex_b,
             pyr_dims,
@@ -2046,8 +2575,29 @@ fn build_igpu_resources_with_backs(
             motion_ptr: motion_map.cast::<u8>().cast_const(),
             motion_pitch,
             motion_dims,
+            same,
         })
     }
+}
+
+fn build_fg_resources(
+    device: &ID3D12Device,
+    swap_chain: &IDXGISwapChain3,
+    srv_step: usize,
+    rtv_step: usize,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    with_upload: bool,
+) -> anyhow::Result<IgpuResources> {
+    let mut backs = Vec::with_capacity(BUFFERS as usize);
+    // SAFETY: valid swap chain buffers.
+    unsafe {
+        for bi in 0..BUFFERS {
+            backs.push(swap_chain.GetBuffer(bi)?);
+        }
+    }
+    build_fg_resources_with_backs(device, backs, srv_step, rtv_step, width, height, format, with_upload)
 }
 
 fn build_igpu_resources(
@@ -2059,14 +2609,7 @@ fn build_igpu_resources(
     height: u32,
     format: DXGI_FORMAT,
 ) -> anyhow::Result<IgpuResources> {
-    let mut backs = Vec::with_capacity(BUFFERS as usize);
-    // SAFETY: valid swap chain buffers.
-    unsafe {
-        for bi in 0..BUFFERS {
-            backs.push(swap_chain.GetBuffer(bi)?);
-        }
-    }
-    build_igpu_resources_with_backs(device, backs, srv_step, rtv_step, width, height, format)
+    build_fg_resources(device, swap_chain, srv_step, rtv_step, width, height, format, true)
 }
 
 unsafe fn set_viewport_scissor(list: &ID3D12GraphicsCommandList, w: u32, h: u32) {
@@ -2087,6 +2630,26 @@ unsafe fn set_viewport_scissor(list: &ID3D12GraphicsCommandList, w: u32, h: u32)
     }
 }
 
+/// Records copy from a primary-device `COMMON` ring texture into `curr_tex` (`PIXEL_SHADER_RESOURCE`).
+unsafe fn record_copy_from_ring(
+    list: &ID3D12GraphicsCommandList,
+    ring_tex: &ID3D12Resource,
+    curr_tex: &ID3D12Resource,
+) {
+    // SAFETY: caller ensures open list and valid states (`ring_tex` in COMMON, `curr_tex` in PSR).
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(ring_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(curr_tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        list.CopyResource(curr_tex, ring_tex);
+        list.ResourceBarrier(&[
+            transition(ring_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+            transition(curr_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        ]);
+    }
+}
+
 /// Records upload of `res.upload` into `curr_tex` (`parity == 0 => tex_b`, `parity == 1 => tex_a`)
 /// plus optional pyramid build and optical flow estimation (`hierarchical = true` vs Simo's original).
 unsafe fn record_upload_and_flow(
@@ -2099,6 +2662,9 @@ unsafe fn record_upload_and_flow(
     has_prev: bool,
     hierarchical: bool,
 ) {
+    let Some(upload) = &res.upload else {
+        return;
+    };
     // SAFETY: caller ensures open list, idle resources, and valid mapped upload contents.
     unsafe {
         let curr_is_b = parity == 0;
@@ -2110,7 +2676,7 @@ unsafe fn record_upload_and_flow(
             D3D12_RESOURCE_STATE_COPY_DEST,
         )]);
         let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&res.upload),
+            pResource: std::mem::transmute_copy(upload),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -2136,6 +2702,24 @@ unsafe fn record_upload_and_flow(
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         )]);
+        record_flow_passes(list, pipes, res, srv_step, rtv_step, parity, has_prev, hierarchical);
+    }
+}
+
+/// Records pyramid build and optical flow estimation once `curr_tex` holds the new frame.
+unsafe fn record_flow_passes(
+    list: &ID3D12GraphicsCommandList,
+    pipes: &FgPipelines,
+    res: &IgpuResources,
+    srv_step: usize,
+    rtv_step: usize,
+    parity: usize,
+    has_prev: bool,
+    hierarchical: bool,
+) {
+    // SAFETY: caller ensures open list and `curr_tex` in `PIXEL_SHADER_RESOURCE`.
+    unsafe {
+        let curr_is_b = parity == 0;
 
         list.SetDescriptorHeaps(&[Some(res.srv_heap.clone())]);
         list.IASetPrimitiveTopology(
@@ -2317,6 +2901,203 @@ unsafe fn record_upload_and_flow(
             D3D12_RESOURCE_STATE_COPY_SOURCE,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         )]);
+
+        // 5) Same-card extras: backward flow (`curr -> prev`) for bidirectional consistency +
+        //    occlusion check, plus 1/32 luma pyramid readback for scene-cut detection.
+        if let Some(same) = &res.same {
+            let bwd_parity = parity ^ 1;
+            list.SetGraphicsRootSignature(&hier.hflow_root);
+            for stage in 0..HFLOW_LEVELS {
+                let pyr_idx = PYR_LEVELS - 1 - stage;
+                let (fw, fh) = res.pyr_dims[pyr_idx];
+                let (cw, ch) = if stage == 0 { (fw, fh) } else { res.pyr_dims[pyr_idx + 1] };
+                let target = &res.hflow[stage];
+                list.ResourceBarrier(&[transition(
+                    target,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                let rtv = rtv_at(res.rtv_hflow_base + stage);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                let (pso, mode) = match stage {
+                    0 => (&hier.coarse_pso, 0.0f32),
+                    1 => (&hier.mid_pso, 2.0f32),
+                    2 => (&hier.mid_pso, 1.0f32),
+                    3 => (&hier.mid_pso, 0.0f32),
+                    _ => (&hier.fine_pso, 0.0f32),
+                };
+                list.SetPipelineState(pso);
+                let c = [
+                    1.0f32 / fw as f32,
+                    1.0f32 / fh as f32,
+                    1.0f32 / cw as f32,
+                    1.0f32 / ch as f32,
+                    1.0f32 / fine_w as f32,
+                    1.0f32 / fine_h as f32,
+                    mode,
+                    0.0,
+                ];
+                list.SetGraphicsRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+                let table_slot = 18 + (bwd_parity * HFLOW_LEVELS + stage) * 5;
+                list.SetGraphicsRootDescriptorTable(1, srv_at(table_slot));
+                set_viewport_scissor(list, fw, fh);
+                list.DrawInstanced(3, 1, 0, 0);
+                list.ResourceBarrier(&[transition(
+                    target,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            list.ResourceBarrier(&[transition(
+                &same.bwd_flow_tex,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let rtv = rtv_at(same.rtv_bwd_flow);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.SetPipelineState(&hier.smooth_pso);
+            let c = [1.0f32 / res.flow_w as f32, 1.0f32 / res.flow_h as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            list.SetGraphicsRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, srv_at(68));
+            set_viewport_scissor(list, res.flow_w, res.flow_h);
+            list.DrawInstanced(3, 1, 0, 0);
+            list.ResourceBarrier(&[transition(
+                &same.bwd_flow_tex,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+
+            let coarse_pyr = if curr_is_b { &res.pyr_b[PYR_LEVELS - 2] } else { &res.pyr_a[PYR_LEVELS - 2] };
+            list.ResourceBarrier(&[transition(
+                coarse_pyr,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let dst_p = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&same.pyr_rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8_UNORM,
+                            Width: same.pyr_dims_coarse.0,
+                            Height: same.pyr_dims_coarse.1,
+                            Depth: 1,
+                            RowPitch: same.pyr_pitch,
+                        },
+                    },
+                },
+            };
+            let src_p = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(coarse_pyr),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst_p, 0, 0, 0, &src_p, None);
+            list.ResourceBarrier(&[transition(
+                coarse_pyr,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+    }
+}
+
+/// Records the same-card bidirectional warp draw + fallback stats UAV into `res.backs[back_idx]`.
+unsafe fn record_same_warp_draw(
+    list: &ID3D12GraphicsCommandList,
+    pipes: &FgPipelines,
+    res: &IgpuResources,
+    srv_step: usize,
+    rtv_step: usize,
+    parity: usize,
+    back_idx: usize,
+    t: f32,
+    hud_rect: [u32; 4],
+    hierarchical: bool,
+    debug_mode: bool,
+    repeat_frame: bool,
+) {
+    let (Some(hier), Some(same)) = (&pipes.hier, &res.same) else {
+        unsafe { record_warp_draw(list, pipes, res, srv_step, rtv_step, parity, back_idx, t, hud_rect, hierarchical); }
+        return;
+    };
+    let (Some(same_root), Some(same_pso)) = (&hier.same_warp_root, &hier.same_warp_pso) else {
+        unsafe { record_warp_draw(list, pipes, res, srv_step, rtv_step, parity, back_idx, t, hud_rect, hierarchical); }
+        return;
+    };
+    // SAFETY: caller ensures open list, `backs[back_idx]` in `RENDER_TARGET`, and `same.stats_uav` in `COMMON`.
+    unsafe {
+        list.ResourceBarrier(&[transition(
+            &same.stats_uav,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.CopyBufferRegion(&same.stats_uav, 0, &same.stats_zero, 0, 8);
+        list.ResourceBarrier(&[transition(
+            &same.stats_uav,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+
+        let mut rtv = res.rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += (1 + back_idx) * rtv_step;
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.SetDescriptorHeaps(&[Some(res.srv_heap.clone())]);
+        let hud_x1 = if hud_rect[2] > 0 {
+            (hud_rect[2] + 4) as f32 / res.width as f32
+        } else {
+            0.0
+        };
+        let hud_y1 = if hud_rect[3] > 0 {
+            (hud_rect[3] + 4) as f32 / res.height as f32
+        } else {
+            0.0
+        };
+        list.SetGraphicsRootSignature(same_root);
+        list.SetPipelineState(same_pso);
+        let c = [
+            t,
+            hud_x1,
+            hud_y1,
+            1.0f32 / res.flow_w as f32,
+            1.0f32 / res.flow_h as f32,
+            MAX_FLOW_UV_X,
+            MAX_FLOW_UV_Y,
+            res.width as f32,
+            res.height as f32,
+            if debug_mode { 1.0 } else { 0.0 },
+            if repeat_frame { 1.0 } else { 0.0 },
+            0.0,
+        ];
+        list.SetGraphicsRoot32BitConstants(0, 12, c.as_ptr().cast(), 0);
+        let srv_start = res.srv_heap.GetGPUDescriptorHandleForHeapStart();
+        let srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: srv_start.ptr + ((73 + parity * 4) * srv_step) as u64,
+        };
+        let uav_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: srv_start.ptr + (81 * srv_step) as u64,
+        };
+        list.SetGraphicsRootDescriptorTable(1, srv_gpu);
+        list.SetGraphicsRootDescriptorTable(2, uav_gpu);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        );
+        set_viewport_scissor(list, res.width, res.height);
+        list.DrawInstanced(3, 1, 0, 0);
+
+        list.ResourceBarrier(&[transition(
+            &same.stats_uav,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.CopyBufferRegion(&same.stats_rb, 0, &same.stats_uav, 0, 8);
+        list.ResourceBarrier(&[transition(
+            &same.stats_uav,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )]);
     }
 }
 
@@ -2445,6 +3226,9 @@ impl IgpuWorker {
                 disp_since: Instant::now(),
                 disp_frames: 0,
                 fast_px: fast_motion_px(),
+                min_fps: min_fps_floor(),
+                low_fps_paused: false,
+                real_frames: 0,
                 motion_px: 0.0,
                 fast_skipped: 0,
                 fast_made: 0,
@@ -2519,32 +3303,8 @@ impl IgpuWorker {
         }
     }
 
-    /// Median length of the coarse flow, in output pixels (the flow is in UV).
     fn read_motion_px(&self) -> f32 {
-        let (w, h) = self.res.motion_dims;
-        let (sw, sh) = (self.res.width as f32, self.res.height as f32);
-        let mut lens = Vec::with_capacity((w * h) as usize);
-        for y in 0..h {
-            // SAFETY: mapped readback buffer of `motion_pitch * h` bytes, written by the waited copy.
-            let row = unsafe {
-                std::slice::from_raw_parts(
-                    self.res.motion_ptr.add((y * self.res.motion_pitch) as usize).cast::<u16>(),
-                    (w * 2) as usize,
-                )
-            };
-            for x in 0..w as usize {
-                let (u, v) = (f16_to_f32(row[2 * x]) * sw, f16_to_f32(row[2 * x + 1]) * sh);
-                let l = (u * u + v * v).sqrt();
-                if l.is_finite() {
-                    lens.push(l);
-                }
-            }
-        }
-        if lens.is_empty() {
-            return 0.0;
-        }
-        let mid = lens.len() / 2;
-        *lens.select_nth_unstable_by(mid, f32::total_cmp).1
+        read_motion_px_from(&self.res)
     }
 
     fn present_frame(&mut self, t: f32, hud_rect: [u32; 4]) {
@@ -2597,7 +3357,7 @@ impl IgpuWorker {
     }
 
     fn run(&mut self, shared: Arc<(Mutex<SharedState>, Condvar)>) {
-        let mut ewma_dt = Duration::from_millis(140);
+        let mut ewma_dt = Duration::from_millis(50);
         let mut last_arrival: Option<Instant> = None;
         loop {
             let (pkt, resize, stopped) = {
@@ -2632,6 +3392,7 @@ impl IgpuWorker {
                 ewma_dt = Duration::from_secs_f64(ewma_dt.as_secs_f64() * 0.7 + dt.as_secs_f64() * 0.3);
             }
             last_arrival = Some(now);
+            self.real_frames += 1;
 
             let hud_rect = pkt.hud_rect;
             self.upload_and_estimate_flow(&pkt);
@@ -2650,13 +3411,22 @@ impl IgpuWorker {
                 0 => self.multiplier,
                 asked => asked.min(self.multiplier),
             };
+            let live_min_fps = effective_min_fps(self.min_fps);
+            let base_fps = 1.0 / ewma_dt.as_secs_f64().max(1e-4);
+            let low_fps = update_low_fps_pause(
+                &mut self.low_fps_paused,
+                base_fps,
+                live_min_fps,
+                self.real_frames,
+                "iGPU FG",
+            );
             let step_wait = (ewma_dt / multiplier).min(Duration::from_millis(140));
             // A fast camera turn: the real frame alone (see `fast_motion_px`).
             let fast = self.fast_px > 0.0 && self.motion_px > self.fast_px;
             if multiplier > 1 {
                 if fast {
                     self.fast_skipped += 1;
-                } else {
+                } else if !low_fps {
                     self.fast_made += 1;
                 }
             }
@@ -2669,7 +3439,7 @@ impl IgpuWorker {
                 self.fast_made = 0;
                 self.fast_log = Instant::now();
             }
-            let multiplier = if fast { 1 } else { multiplier };
+            let multiplier = if fast || low_fps { 1 } else { multiplier };
             for step in 1..multiplier {
                 let t = step as f32 / multiplier as f32;
                 self.present_frame(t, hud_rect);
@@ -2684,6 +3454,977 @@ impl IgpuWorker {
                 }
             }
             self.present_frame(1.0, hud_rect);
+        }
+    }
+}
+
+/// Median length of the coarse flow, in output pixels (the flow is in UV).
+fn read_motion_px_from(res: &IgpuResources) -> f32 {
+    let (w, h) = res.motion_dims;
+    let (sw, sh) = (res.width as f32, res.height as f32);
+    let mut lens = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        // SAFETY: mapped readback buffer of `motion_pitch * h` bytes, written by the waited copy.
+        let row = unsafe {
+            std::slice::from_raw_parts(
+                res.motion_ptr.add((y * res.motion_pitch) as usize).cast::<u16>(),
+                (w * 2) as usize,
+            )
+        };
+        for x in 0..w as usize {
+            let (u, v) = (f16_to_f32(row[2 * x]) * sw, f16_to_f32(row[2 * x + 1]) * sh);
+            let l = (u * u + v * v).sqrt();
+            if l.is_finite() {
+                lens.push(l);
+            }
+        }
+    }
+    if lens.is_empty() {
+        return 0.0;
+    }
+    let mid = lens.len() / 2;
+    *lens.select_nth_unstable_by(mid, f32::total_cmp).1
+}
+
+struct SameFrameJob {
+    slot_idx: usize,
+    fence_val: u64,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    hud_rect: [u32; 4],
+    ring_tex: ID3D12Resource,
+}
+
+// SAFETY: `ID3D12Resource` COM pointer is free-threaded in D3D12.
+unsafe impl Send for SameFrameJob {}
+
+struct SameSharedState {
+    latest: Option<SameFrameJob>,
+    resize: Option<(u32, u32, DXGI_FORMAT)>,
+    busy: bool,
+    stopped: bool,
+}
+
+struct SameShared {
+    mtx: Mutex<SameSharedState>,
+    cv: Condvar,
+    idle_cv: Condvar,
+}
+
+/// Primary-GPU bridge that runs optical flow, HUD-masked interpolation, and SwapChain
+/// presentation on the same device without CPU readback (`VICTORY_IGPU_FG_DEVICE=same`).
+pub(crate) struct SameCardBridge {
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    pub(crate) target: ID3D12Resource,
+    ring_targets: Vec<ID3D12Resource>,
+    slot_in_use: [bool; READBACK_SLOTS],
+    next_slot: usize,
+    rx_fence: ID3D12Fence,
+    pace_event: HANDLE,
+    seq: u64,
+    completed_slots: Arc<Mutex<[bool; READBACK_SLOTS]>>,
+    shared: Arc<SameShared>,
+    worker_thread: Option<JoinHandle<()>>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; ring slot ownership is strictly fenced + locked.
+unsafe impl Send for SameCardBridge {}
+
+fn make_ring_targets(
+    device: &ID3D12Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> windows::core::Result<Vec<ID3D12Resource>> {
+    let mut ring = Vec::with_capacity(READBACK_SLOTS);
+    for _ in 0..READBACK_SLOTS {
+        ring.push(make_rx_target(device, width, height, format)?);
+    }
+    Ok(ring)
+}
+
+impl SameCardBridge {
+    /// Attaches a pre-compiled [`PreparedSameCard`] to `hwnd` on the primary device.
+    pub(crate) fn from_prepared(
+        host: &Host,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        prepared: PreparedSameCard,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            format_supported(format),
+            "format {} is unsupported by same-card FG",
+            format.0
+        );
+        let multiplier = prepared.multiplier;
+        let hierarchical = prepared.hierarchical;
+        let adapter_name = prepared.adapter_name.clone();
+        let vendor_id = prepared.vendor_id;
+        let compile_ms = prepared.compile_ms;
+
+        let target = make_rx_target(&host.device, width, height, format)?;
+        let ring_targets = make_ring_targets(&host.device, width, height, format)?;
+        // SAFETY: valid primary device and event creation.
+        let rx_fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+        let pace_event = unsafe { CreateEventW(None, false, false, None)? };
+
+        let completed_slots = Arc::new(Mutex::new([false; READBACK_SLOTS]));
+        let shared = Arc::new(SameShared {
+            mtx: Mutex::new(SameSharedState {
+                latest: None,
+                resize: None,
+                busy: false,
+                stopped: false,
+            }),
+            cv: Condvar::new(),
+            idle_cv: Condvar::new(),
+        });
+
+        DISPLAY_FPS_X10.store(0, Ordering::Relaxed);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
+        let hwnd_raw = hwnd.0 as usize;
+        let shared_w = shared.clone();
+        let completed_w = completed_slots.clone();
+        let rx_fence_w = rx_fence.clone();
+        struct SendFence(ID3D12Fence);
+        // SAFETY: `ID3D12Fence` is free-threaded in D3D12.
+        unsafe impl Send for SendFence {}
+        let rx_fence_send = SendFence(rx_fence_w);
+        let worker_thread = std::thread::Builder::new()
+            .name("victory-same-fg".into())
+            .spawn(move || {
+                let hwnd = HWND(hwnd_raw as *mut c_void);
+                match SameCardWorker::from_prepared(
+                    prepared,
+                    rx_fence_send.0,
+                    hwnd,
+                    width,
+                    height,
+                    format,
+                ) {
+                    Ok(mut worker) => {
+                        let _ = init_tx.send(Ok(()));
+                        worker.run(&shared_w, &completed_w);
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                    }
+                }
+            })?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = worker_thread.join();
+                unsafe { let _ = windows::Win32::Foundation::CloseHandle(pace_event); }
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = worker_thread.join();
+                unsafe { let _ = windows::Win32::Foundation::CloseHandle(pace_event); }
+                anyhow::bail!("same-card FG thread failed during swap-chain attach");
+            }
+        }
+
+        ACTIVE_DEVICE.store(1, Ordering::Relaxed);
+        ACTIVE_MULTIPLIER.store(multiplier, Ordering::Relaxed);
+        tracing::info!(
+            adapter = %adapter_name,
+            vendor = format_args!("{:#06x}", vendor_id),
+            multiplier,
+            width,
+            height,
+            flow = if hierarchical { "hierarchical" } else { "original" },
+            init_ms = format_args!("{compile_ms:.0}"),
+            "same-card Frame Generation active"
+        );
+        Ok(Self {
+            width,
+            height,
+            format,
+            target,
+            ring_targets,
+            slot_in_use: [false; READBACK_SLOTS],
+            next_slot: 0,
+            rx_fence,
+            pace_event,
+            seq: 0,
+            completed_slots,
+            shared,
+            worker_thread: Some(worker_thread),
+        })
+    }
+
+    pub(crate) fn resize(
+        &mut self,
+        host: &Host,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(format_supported(format), "unsupported format {}", format.0);
+        if self.seq > 0 {
+            // SAFETY: wait for primary queue copies into `target`/`ring_targets` to finish.
+            unsafe {
+                if self.rx_fence.GetCompletedValue() < self.seq {
+                    let ev = CreateEventW(None, false, false, None)?;
+                    if self.rx_fence.SetEventOnCompletion(self.seq, ev).is_ok() {
+                        let _ = WaitForSingleObject(ev, INFINITE);
+                    }
+                    let _ = windows::Win32::Foundation::CloseHandle(ev);
+                }
+            }
+        }
+        {
+            let mut st = self.shared.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = st.latest.take() {
+                let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+                flags[old.slot_idx] = true;
+            }
+            st.resize = Some((width, height, format));
+            self.shared.cv.notify_one();
+            while st.busy || st.resize.is_some() {
+                st = self.shared.idle_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        self.target = make_rx_target(&host.device, width, height, format)?;
+        self.ring_targets = make_ring_targets(&host.device, width, height, format)?;
+        self.width = width;
+        self.height = height;
+        self.format = format;
+        self.slot_in_use = [false; READBACK_SLOTS];
+        self.next_slot = 0;
+        {
+            let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+            *flags = [false; READBACK_SLOTS];
+        }
+        Ok(())
+    }
+
+    /// Reclaims completed ring slots and records a GPU-only `CopyResource` from `target`
+    /// (`COPY_DEST` -> `COMMON`) into a free ring texture (`COMMON`).
+    pub(crate) fn record_handoff(&mut self, list: &ID3D12GraphicsCommandList) -> Option<usize> {
+        {
+            let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, done) in flags.iter_mut().enumerate() {
+                if *done {
+                    self.slot_in_use[idx] = false;
+                    *done = false;
+                }
+            }
+        }
+        let mut chosen = None;
+        for off in 0..READBACK_SLOTS {
+            let idx = (self.next_slot + off) % READBACK_SLOTS;
+            if !self.slot_in_use[idx] {
+                chosen = Some(idx);
+                break;
+            }
+        }
+        let idx = chosen?;
+        self.next_slot = (idx + 1) % READBACK_SLOTS;
+        self.slot_in_use[idx] = true;
+        let ring = &self.ring_targets[idx];
+        // SAFETY: `self.target` is in `COPY_DEST` and `ring` is in `COMMON`.
+        unsafe {
+            list.ResourceBarrier(&[
+                transition(&self.target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(ring, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(ring, &self.target);
+            list.ResourceBarrier(&[
+                transition(&self.target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                transition(ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            ]);
+        }
+        Some(idx)
+    }
+
+    /// Transitions `target` back to `COMMON` when all ring slots are busy.
+    pub(crate) fn finish_without_handoff(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: `target` is in `COPY_DEST`.
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                &self.target,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+    }
+
+    /// Signals `rx_fence` on `host.queue()` and wakes the same-card FG worker.
+    pub(crate) fn notify_submitted(&mut self, host: &Host, slot_idx: usize, hud_rect: [u32; 4]) {
+        self.seq += 1;
+        let fence_val = self.seq;
+        // SAFETY: `host.queue()` and `self.rx_fence` belong to `host.device`.
+        unsafe {
+            let _ = host.queue().Signal(&self.rx_fence, fence_val);
+        }
+        let job = SameFrameJob {
+            slot_idx,
+            fence_val,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            hud_rect,
+            ring_tex: self.ring_targets[slot_idx].clone(),
+        };
+        let mut st = self.shared.mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = st.latest.take() {
+            let mut flags = self.completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+            flags[old.slot_idx] = true;
+        }
+        st.latest = Some(job);
+        self.shared.cv.notify_one();
+    }
+
+    /// Enforces 2-frame GPU backpressure matching DXGI `BUFFERS = 2` swap-chain Present pacing.
+    pub(crate) fn pace_frame(&self) {
+        if self.seq <= 1 {
+            return;
+        }
+        let target = self.seq - 1;
+        // SAFETY: `rx_fence` and `pace_event` belong to this bridge; called from presenter lock.
+        unsafe {
+            if self.rx_fence.GetCompletedValue() < target
+                && self.rx_fence.SetEventOnCompletion(target, self.pace_event).is_ok()
+            {
+                let _ = WaitForSingleObject(self.pace_event, INFINITE);
+            }
+        }
+    }
+}
+
+impl Drop for SameCardBridge {
+    fn drop(&mut self) {
+        ACTIVE_MULTIPLIER.store(0, Ordering::Relaxed);
+        ACTIVE_DEVICE.store(0, Ordering::Relaxed);
+        DISPLAY_FPS_X10.store(0, Ordering::Relaxed);
+        {
+            let mut st = self.shared.mtx.lock().unwrap_or_else(|e| e.into_inner());
+            st.stopped = true;
+        }
+        self.shared.cv.notify_all();
+        if let Some(h) = self.worker_thread.take() {
+            let _ = h.join();
+        }
+        // SAFETY: `pace_event` is no longer waited on after joining worker thread.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.pace_event);
+        }
+    }
+}
+
+struct GpuTimer {
+    heap: ID3D12QueryHeap,
+    rb: ID3D12Resource,
+    ptr: *const u64,
+    freq: f64,
+}
+
+impl GpuTimer {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Option<Self> {
+        // SAFETY: valid device/queue timestamp query heap and readback buffer creation.
+        unsafe {
+            let freq = queue.GetTimestampFrequency().ok().filter(|&f| f > 0)? as f64;
+            let mut heap_opt: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 4,
+                        NodeMask: 0,
+                    },
+                    &mut heap_opt,
+                )
+                .ok()?;
+            let heap = heap_opt?;
+            let rb_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let rb_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 32,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut rb_opt: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &rb_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rb_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb_opt,
+                )
+                .ok()?;
+            let rb = rb_opt?;
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr)).ok()?;
+            let ptr = ptr.cast::<u64>();
+            if ptr.is_null() {
+                return None;
+            }
+            Some(Self { heap, rb, ptr, freq })
+        }
+    }
+
+    fn read_ms(&self, start_slot: usize) -> f64 {
+        // SAFETY: `execute_and_wait` completed before reading `start_slot..start_slot+2`.
+        unsafe {
+            let t0 = self.ptr.add(start_slot).read_volatile();
+            let t1 = self.ptr.add(start_slot + 1).read_volatile();
+            (t1.saturating_sub(t0)) as f64 * 1000.0 / self.freq
+        }
+    }
+}
+
+struct SameCardWorker {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    rx_fence: ID3D12Fence,
+    swap_chain: IDXGISwapChain3,
+    alloc: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    fence_val: u64,
+    event: HANDLE,
+    pipes: FgPipelines,
+    hierarchical: bool,
+    srv_step: usize,
+    rtv_step: usize,
+    res: IgpuResources,
+    timer: Option<GpuTimer>,
+    multiplier: u32,
+    parity: usize,
+    has_prev: bool,
+    disp_since: Instant,
+    disp_frames: u32,
+    fast_px: f32,
+    min_fps: f32,
+    debug_view: bool,
+    motion_px: f32,
+    fast_paused: bool,
+    low_fps_paused: bool,
+    real_frames: u64,
+    prev_coarse_luma: Vec<u8>,
+    scene_cut: bool,
+    last_fallback_ratio: f64,
+    last_present_at: Option<Instant>,
+    pace_sum_ms: f64,
+    pace_worst_ms: f64,
+    pace_count: u32,
+    fast_skipped: u32,
+    fast_made: u32,
+    fast_log: Instant,
+    cost_log: Instant,
+    cost_in_between: u32,
+    cost_flow_ms: f64,
+    cost_interp_ms: f64,
+    cost_present_ms: f64,
+    cost_fallback_px: u64,
+    cost_sampled_px: u64,
+    cost_repeated: u32,
+}
+
+fn read_coarse_luma(res: &IgpuResources) -> Vec<u8> {
+    let Some(same) = &res.same else {
+        return Vec::new();
+    };
+    let (cw, ch) = same.pyr_dims_coarse;
+    let mut out = Vec::with_capacity((cw * ch) as usize);
+    // SAFETY: `pyr_ptr` stays mapped for `pyr_rb` lifetime; `execute_and_wait` completed.
+    unsafe {
+        for y in 0..ch as usize {
+            let row = same.pyr_ptr.add(y * same.pyr_pitch as usize);
+            for x in 0..cw as usize {
+                out.push(*row.add(x * 2));
+            }
+        }
+    }
+    out
+}
+
+fn mean_abs_luma_diff(prev: &[u8], curr: &[u8]) -> f32 {
+    if prev.is_empty() || prev.len() != curr.len() {
+        return 0.0;
+    }
+    let sum: u64 = prev.iter().zip(curr.iter()).map(|(&a, &b)| u64::from(a.abs_diff(b))).sum();
+    sum as f32 / (prev.len() as f32 * 255.0)
+}
+
+fn wait_until_slot(shared: &SameShared, last_present_at: Option<Instant>, slot_dt: Duration) -> bool {
+    let target = match last_present_at {
+        Some(t0) => t0 + slot_dt.saturating_sub(Duration::from_millis(2)),
+        None => return false,
+    };
+    let wait = target.saturating_duration_since(Instant::now());
+    if wait.is_zero() {
+        let st = shared.mtx.lock().unwrap_or_else(|e| e.into_inner());
+        return st.latest.is_some() || st.resize.is_some() || st.stopped;
+    }
+    let st = shared.mtx.lock().unwrap_or_else(|e| e.into_inner());
+    if st.latest.is_some() || st.resize.is_some() || st.stopped {
+        return true;
+    }
+    let (guard, _) = shared.cv.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner());
+    guard.latest.is_some() || guard.resize.is_some() || guard.stopped
+}
+
+impl SameCardWorker {
+    fn from_prepared(
+        mut prepared: PreparedSameCard,
+        rx_fence: ID3D12Fence,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> anyhow::Result<Self> {
+        // SAFETY: valid primary device, queue, HWND, and swap-chain creation.
+        unsafe {
+            let device = prepared.device;
+            let queue = prepared.queue;
+            if prepared.format != format {
+                prepared.pipes.rebuild_warp_for_format(&device, format)?;
+            }
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: BUFFERS,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let swap_chain = factory
+                .CreateSwapChainForHwnd(&queue, hwnd, &sc_desc, None, None)?
+                .cast::<IDXGISwapChain3>()?;
+
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)?;
+            list.Close()?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let event = CreateEventW(None, false, false, None)?;
+            let srv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let res = build_fg_resources(&device, &swap_chain, srv_step, rtv_step, width, height, format, false)?;
+            let timer = GpuTimer::new(&device, &queue);
+            if timer.is_none() {
+                tracing::warn!("same-card FG: GPU timestamp queries unavailable; reporting 0.0 ms");
+            }
+            let now = Instant::now();
+            Ok(Self {
+                device,
+                queue,
+                rx_fence,
+                swap_chain,
+                alloc,
+                list,
+                fence,
+                fence_val: 0,
+                event,
+                pipes: prepared.pipes,
+                hierarchical: prepared.hierarchical,
+                srv_step,
+                rtv_step,
+                res,
+                timer,
+                multiplier: prepared.multiplier,
+                parity: 0,
+                has_prev: false,
+                disp_since: now,
+                disp_frames: 0,
+                fast_px: fast_motion_px(),
+                min_fps: min_fps_floor(),
+                debug_view: debug_view_enabled(),
+                motion_px: 0.0,
+                fast_paused: false,
+                low_fps_paused: false,
+                real_frames: 0,
+                prev_coarse_luma: Vec::new(),
+                scene_cut: false,
+                last_fallback_ratio: 0.0,
+                last_present_at: None,
+                pace_sum_ms: 0.0,
+                pace_worst_ms: 0.0,
+                pace_count: 0,
+                fast_skipped: 0,
+                fast_made: 0,
+                fast_log: now,
+                cost_log: now,
+                cost_in_between: 0,
+                cost_flow_ms: 0.0,
+                cost_interp_ms: 0.0,
+                cost_present_ms: 0.0,
+                cost_fallback_px: 0,
+                cost_sampled_px: 0,
+                cost_repeated: 0,
+            })
+        }
+    }
+
+    fn execute_and_wait(&mut self) {
+        // SAFETY: command list was recorded on this thread.
+        unsafe {
+            let _ = self.list.Close();
+            self.queue
+                .ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>().unwrap())]);
+            self.fence_val += 1;
+            let _ = self.queue.Signal(&self.fence, self.fence_val);
+            if self.fence.GetCompletedValue() < self.fence_val
+                && self.fence.SetEventOnCompletion(self.fence_val, self.event).is_ok()
+            {
+                let _ = WaitForSingleObject(self.event, INFINITE);
+            }
+        }
+    }
+
+    fn handle_resize(&mut self, width: u32, height: u32, format: DXGI_FORMAT) -> anyhow::Result<()> {
+        if (self.res.width, self.res.height, self.res.format) == (width, height, format) {
+            return Ok(());
+        }
+        self.res.backs.clear();
+        // SAFETY: prior work already waited on `self.fence` in `execute_and_wait`.
+        unsafe {
+            self.swap_chain
+                .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))?;
+            if self.res.format != format {
+                self.pipes.rebuild_warp_for_format(&self.device, format)?;
+            }
+        }
+        self.res = build_fg_resources(
+            &self.device,
+            &self.swap_chain,
+            self.srv_step,
+            self.rtv_step,
+            width,
+            height,
+            format,
+            false,
+        )?;
+        self.has_prev = false;
+        self.prev_coarse_luma.clear();
+        self.scene_cut = false;
+        self.last_fallback_ratio = 0.0;
+        self.last_present_at = None;
+        Ok(())
+    }
+
+    fn copy_and_estimate_flow(&mut self, job: &SameFrameJob, completed_slots: &Mutex<[bool; READBACK_SLOTS]>) {
+        // SAFETY: `job.ring_tex` is kept alive until `execute_and_wait` completes; GPU-to-GPU
+        // synchronization is ordered via `queue.Wait(&self.rx_fence, job.fence_val)`.
+        unsafe {
+            let _ = self.queue.Wait(&self.rx_fence, job.fence_val);
+            let _ = self.alloc.Reset();
+            let _ = self.list.Reset(&self.alloc, None);
+            self.parity ^= 1;
+            let curr_tex = if self.parity == 0 { &self.res.tex_b } else { &self.res.tex_a };
+            record_copy_from_ring(&self.list, &job.ring_tex, curr_tex);
+            if let Some(t) = &self.timer {
+                self.list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            }
+            record_flow_passes(
+                &self.list,
+                &self.pipes,
+                &self.res,
+                self.srv_step,
+                self.rtv_step,
+                self.parity,
+                self.has_prev,
+                self.hierarchical,
+            );
+            if let Some(t) = &self.timer {
+                self.list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                self.list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &t.rb, 0);
+            }
+        }
+        self.execute_and_wait();
+        {
+            let mut flags = completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+            flags[job.slot_idx] = true;
+        }
+        if self.has_prev {
+            if let Some(t) = &self.timer {
+                self.cost_flow_ms += t.read_ms(0);
+            }
+            if self.hierarchical {
+                self.motion_px = read_motion_px_from(&self.res);
+                let luma = read_coarse_luma(&self.res);
+                let luma_diff = mean_abs_luma_diff(&self.prev_coarse_luma, &luma);
+                self.scene_cut = !self.prev_coarse_luma.is_empty() && luma_diff > 0.22;
+                self.prev_coarse_luma = luma;
+            }
+        } else {
+            self.scene_cut = false;
+        }
+    }
+
+    fn present_frame(&mut self, t: f32, hud_rect: [u32; 4], is_in_between: bool, repeat_frame: bool) {
+        // SAFETY: valid swapchain backbuffer and warp pipeline on primary device.
+        unsafe {
+            let idx = self.swap_chain.GetCurrentBackBufferIndex() as usize;
+            let back = &self.res.backs[idx];
+            let _ = self.alloc.Reset();
+            let _ = self.list.Reset(&self.alloc, None);
+            self.list.ResourceBarrier(&[transition(
+                back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            if is_in_between
+                && let Some(timer) = &self.timer
+            {
+                self.list.EndQuery(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+            }
+            record_same_warp_draw(
+                &self.list,
+                &self.pipes,
+                &self.res,
+                self.srv_step,
+                self.rtv_step,
+                self.parity,
+                idx,
+                t,
+                hud_rect,
+                self.hierarchical,
+                self.debug_view,
+                repeat_frame,
+            );
+            if is_in_between
+                && let Some(timer) = &self.timer
+            {
+                self.list.EndQuery(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+                self.list.ResolveQueryData(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2, 2, &timer.rb, 16);
+            }
+            self.list.ResourceBarrier(&[transition(
+                back,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+        }
+        self.execute_and_wait();
+        if is_in_between && !repeat_frame {
+            if let Some(timer) = &self.timer {
+                self.cost_interp_ms += timer.read_ms(2);
+            }
+            if let Some(same) = &self.res.same {
+                // SAFETY: `stats_ptr` is mapped for `stats_rb` and `execute_and_wait` completed.
+                let (fb, total) = unsafe { (*same.stats_ptr, *same.stats_ptr.add(1)) };
+                if total > 0 {
+                    self.cost_fallback_px += u64::from(fb);
+                    self.cost_sampled_px += u64::from(total);
+                    self.last_fallback_ratio = f64::from(fb) / f64::from(total);
+                }
+            }
+        }
+        let p0 = Instant::now();
+        // SAFETY: valid flip-model DXGI swapchain; sync interval 1 prevents tearing.
+        let presented = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)).is_ok() };
+        let pres_ms = p0.elapsed().as_secs_f64() * 1000.0;
+        let now = Instant::now();
+        if presented {
+            if let Some(prev_at) = self.last_present_at {
+                let gap_ms = now.duration_since(prev_at).as_secs_f64() * 1000.0;
+                self.pace_sum_ms += gap_ms;
+                if gap_ms > self.pace_worst_ms {
+                    self.pace_worst_ms = gap_ms;
+                }
+                self.pace_count += 1;
+            }
+            self.last_present_at = Some(now);
+            if is_in_between {
+                self.cost_present_ms += pres_ms;
+                if repeat_frame {
+                    self.cost_repeated += 1;
+                } else {
+                    self.cost_in_between += 1;
+                }
+            }
+            self.disp_frames += 1;
+            let elapsed = self.disp_since.elapsed();
+            if elapsed >= Duration::from_millis(450) {
+                let fps = f64::from(self.disp_frames) / elapsed.as_secs_f64();
+                DISPLAY_FPS_X10.store(
+                    (fps * 10.0).round().clamp(1.0, 9999.0) as u32,
+                    Ordering::Relaxed,
+                );
+                self.disp_since = now;
+                self.disp_frames = 0;
+            }
+        }
+        let cost_elapsed = self.cost_log.elapsed();
+        if cost_elapsed >= Duration::from_secs(5) {
+            let secs = cost_elapsed.as_secs_f64().max(1e-3);
+            let n_per_sec = f64::from(self.cost_in_between) / secs;
+            let denom = f64::from(self.cost_in_between.max(1));
+            let flow_a = if self.cost_in_between > 0 { self.cost_flow_ms / denom } else { 0.0 };
+            let interp_b = if self.cost_in_between > 0 { self.cost_interp_ms / denom } else { 0.0 };
+            let present_c = if self.cost_in_between > 0 { self.cost_present_ms / denom } else { 0.0 };
+            let total_x = flow_a + interp_b + present_c;
+            let pace_avg = if self.pace_count > 0 {
+                self.pace_sum_ms / f64::from(self.pace_count)
+            } else {
+                0.0
+            };
+            let pace_worst = self.pace_worst_ms;
+            let fb_pct = if self.cost_sampled_px > 0 {
+                100.0 * self.cost_fallback_px as f64 / self.cost_sampled_px as f64
+            } else {
+                0.0
+            };
+            let repeated = self.cost_repeated;
+            tracing::info!(
+                "same-card FG: {n_per_sec:.1} in-between frames a second, GPU {total_x:.1} ms per in-between frame (flow {flow_a:.1}, interpolate {interp_b:.1}, present {present_c:.1})"
+            );
+            tracing::info!("same-card FG pacing: avg {pace_avg:.1} ms, worst {pace_worst:.1} ms");
+            tracing::info!("same-card FG: {fb_pct:.1} % of pixels fell back, {repeated} frames repeated");
+            self.cost_in_between = 0;
+            self.cost_flow_ms = 0.0;
+            self.cost_interp_ms = 0.0;
+            self.cost_present_ms = 0.0;
+            self.pace_sum_ms = 0.0;
+            self.pace_worst_ms = 0.0;
+            self.pace_count = 0;
+            self.cost_fallback_px = 0;
+            self.cost_sampled_px = 0;
+            self.cost_repeated = 0;
+            self.cost_log = now;
+        }
+    }
+
+    fn run(&mut self, shared: &SameShared, completed_slots: &Mutex<[bool; READBACK_SLOTS]>) {
+        let mut ewma_dt = Duration::from_millis(50);
+        let mut last_arrival: Option<Instant> = None;
+        loop {
+            let (job, resize, stopped) = {
+                let mut st = shared.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                st.busy = false;
+                shared.idle_cv.notify_all();
+                while st.latest.is_none() && st.resize.is_none() && !st.stopped {
+                    st = shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                st.busy = true;
+                (st.latest.take(), st.resize.take(), st.stopped)
+            };
+            if stopped {
+                let mut st = shared.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                st.busy = false;
+                shared.idle_cv.notify_all();
+                break;
+            }
+            if let Some((w, h, f)) = resize {
+                if let Err(e) = self.handle_resize(w, h, f) {
+                    tracing::warn!(%e, "same-card FG swap chain resize failed");
+                }
+            }
+            let Some(job) = job else { continue };
+            if (job.width, job.height, job.format) != (self.res.width, self.res.height, self.res.format) {
+                if let Err(e) = self.handle_resize(job.width, job.height, job.format) {
+                    tracing::warn!(%e, "same-card FG swap chain match-resize failed");
+                    let mut flags = completed_slots.lock().unwrap_or_else(|e| e.into_inner());
+                    flags[job.slot_idx] = true;
+                    continue;
+                }
+            }
+
+            let now = Instant::now();
+            if let Some(prev) = last_arrival {
+                let dt = now.duration_since(prev).clamp(Duration::from_millis(16), Duration::from_millis(300));
+                ewma_dt = Duration::from_secs_f64(ewma_dt.as_secs_f64() * 0.7 + dt.as_secs_f64() * 0.3);
+            }
+            last_arrival = Some(now);
+            self.real_frames += 1;
+
+            let hud_rect = job.hud_rect;
+            self.copy_and_estimate_flow(&job, completed_slots);
+
+            if !self.has_prev {
+                self.present_frame(1.0, hud_rect, false, false);
+                self.has_prev = true;
+                continue;
+            }
+
+            let multiplier = match LIVE_MULTIPLIER.load(Ordering::Relaxed) {
+                0 => self.multiplier,
+                asked => asked.min(self.multiplier),
+            };
+            let live_min_fps = effective_min_fps(self.min_fps);
+            let base_fps = 1.0 / ewma_dt.as_secs_f64().max(1e-4);
+            let _ = update_low_fps_pause(
+                &mut self.low_fps_paused,
+                base_fps,
+                live_min_fps,
+                self.real_frames,
+                "same-card FG",
+            );
+            if self.fast_px > 0.0 {
+                if !self.fast_paused && self.motion_px > self.fast_px {
+                    self.fast_paused = true;
+                } else if self.fast_paused && self.motion_px <= self.fast_px * 0.85 {
+                    self.fast_paused = false;
+                }
+            } else {
+                self.fast_paused = false;
+            }
+            if multiplier > 1 {
+                if self.fast_paused {
+                    self.fast_skipped += 1;
+                } else if !self.low_fps_paused {
+                    self.fast_made += 1;
+                }
+            }
+            if self.fast_log.elapsed() >= Duration::from_secs(10) {
+                if self.fast_skipped > 0 {
+                    tracing::info!(
+                        skipped = self.fast_skipped,
+                        made = self.fast_made,
+                        limit_px = self.fast_px,
+                        last_motion_px = self.motion_px,
+                        "same-card FG: fast turns shown as real frames only"
+                    );
+                }
+                self.fast_skipped = 0;
+                self.fast_made = 0;
+                self.fast_log = Instant::now();
+            }
+
+            if multiplier <= 1 || self.fast_paused || self.low_fps_paused {
+                let repeat_tint = multiplier > 1 && (self.fast_paused || self.low_fps_paused);
+                if repeat_tint {
+                    self.cost_repeated += multiplier - 1;
+                }
+                self.present_frame(1.0, hud_rect, false, repeat_tint);
+                continue;
+            }
+
+            let slot_dt = (ewma_dt / multiplier).min(Duration::from_millis(140));
+            let repeat_whole = self.scene_cut || self.last_fallback_ratio > 0.65;
+            if repeat_whole {
+                self.last_fallback_ratio = 0.0;
+            }
+            for step in 1..multiplier {
+                let t = step as f32 / multiplier as f32;
+                self.present_frame(t, hud_rect, true, repeat_whole);
+                if wait_until_slot(shared, self.last_present_at, slot_dt) {
+                    break;
+                }
+            }
+            self.present_frame(1.0, hud_rect, false, false);
+        }
+        // SAFETY: close worker wait event after loop exits.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.event);
         }
     }
 }
@@ -2703,6 +4444,34 @@ mod tests {
         assert!(parse_flow_mode(None));
         assert!(parse_flow_mode(Some("1")));
         assert!(!parse_flow_mode(Some("0")));
+        assert_eq!(parse_device(None), FgDevice::Igpu);
+        assert_eq!(parse_device(Some("")), FgDevice::Igpu);
+        assert_eq!(parse_device(Some("igpu")), FgDevice::Igpu);
+        assert_eq!(parse_device(Some("same")), FgDevice::Same);
+        assert_eq!(parse_device(Some(" SAME ")), FgDevice::Same);
+        assert_eq!(parse_min_fps(None), 12.0);
+        assert_eq!(parse_min_fps(Some("0")), 0.0);
+        assert_eq!(parse_min_fps(Some("15")), 15.0);
+        assert!(!parse_debug_view(None));
+        assert!(!parse_debug_view(Some("0")));
+        assert!(parse_debug_view(Some("1")));
+        read_live("@fg=2\n@fg_min_fps=8\n");
+        assert_eq!(LIVE_MULTIPLIER.load(Ordering::Relaxed), 2);
+        assert_eq!(effective_min_fps(12.0), 8.0);
+        read_live("@fg_min_fps=0\n");
+        assert_eq!(effective_min_fps(12.0), 0.0);
+        read_live("@fg=3\n");
+        assert_eq!(LIVE_MULTIPLIER.load(Ordering::Relaxed), 3);
+        assert_eq!(effective_min_fps(12.0), 12.0);
+        assert_eq!(effective_min_fps(15.0), 15.0);
+        read_live("");
+        let mut paused = false;
+        assert!(!update_low_fps_pause(&mut paused, 9.0, 12.0, 3, "test"));
+        assert!(update_low_fps_pause(&mut paused, 11.0, 12.0, 8, "test"));
+        assert!(update_low_fps_pause(&mut paused, 12.5, 12.0, 9, "test"));
+        assert!(!update_low_fps_pause(&mut paused, 13.5, 12.0, 10, "test"));
+        assert!(update_low_fps_pause(&mut paused, 10.0, 12.0, 11, "test"));
+        assert!(!update_low_fps_pause(&mut paused, 10.0, 0.0, 12, "test"));
         let (est_flow, est_warp) = estimate_uhd630_budget_ms(1280, 720, true);
         assert!(est_flow <= 8.0, "estimated flow {est_flow:.2} ms > 8 ms");
         assert!(est_warp <= 4.0, "estimated warp {est_warp:.2} ms > 4 ms");
@@ -2725,6 +4494,8 @@ mod tests {
             ("smooth_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), s!("ps_5_1")),
             ("new_warp_vs", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("vs"), s!("vs_5_1")),
             ("new_warp_ps", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), s!("ps_5_1")),
+            ("same_warp_vs", WARP_SAME_HLSL, s!("same_warp"), s!("vs"), s!("vs_5_1")),
+            ("same_warp_ps", WARP_SAME_HLSL, s!("same_warp"), s!("warp_same_ps"), s!("ps_5_1")),
         ];
         let mut total_ms = 0.0;
         let mut hier_ms = 0.0;
@@ -3358,5 +5129,257 @@ mod tests {
             psnr_obj_new > psnr_obj_old + 8.0,
             "expected new object PSNR ({psnr_obj_new:.2}) >> orig ({psnr_obj_old:.2})"
         );
+    }
+
+    #[test]
+    fn same_card_ring_flow_warp_and_timer_on_primary_gpu() {
+        let Some((adapter, name)) = select_intel_test_adapter() else {
+            eprintln!("no hardware adapter available; skipping same-card FG test");
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let pitch = (w * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let canvas = Canvas::build(w + 256, h + 128, 128, 64);
+        let prev = canvas.crop(w, h, pitch, 0, 0);
+        let curr = canvas.crop(w, h, pitch, 40, 0);
+        let gt = canvas.crop(w, h, pitch, 20, 0);
+        // SAFETY: self-contained D3D12 two-queue same-device test.
+        unsafe {
+            let mut dev_opt: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut dev_opt).unwrap();
+            let device = dev_opt.unwrap();
+            let game_q: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fg_q: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let rx_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let fg_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let fg_event = CreateEventW(None, false, false, None).unwrap();
+
+            let game_alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let game_list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &game_alloc, None)
+                .unwrap();
+            game_list.Close().unwrap();
+
+            let fg_alloc: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let fg_list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &fg_alloc, None)
+                .unwrap();
+            fg_list.Close().unwrap();
+
+            let pipes = FgPipelines::new_same_card(&device, fmt, true).unwrap();
+            let srv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let def_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let out_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut out_opt: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &def_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &out_desc,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                    None,
+                    &mut out_opt,
+                )
+                .unwrap();
+            let out_tex = out_opt.unwrap();
+            let res = build_fg_resources_with_backs(&device, vec![out_tex], srv_step, rtv_step, w, h, fmt, false).unwrap();
+            assert!(res.upload.is_none());
+            let ring = make_ring_targets(&device, w, h, fmt).unwrap();
+            let timer = GpuTimer::new(&device, &fg_q).expect("GPU timestamp queries must initialize");
+
+            let up_bytes = u64::from(pitch) * u64::from(h);
+            let up_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let up_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: up_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut up_opt: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &up_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &up_desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut up_opt,
+                )
+                .unwrap();
+            let up_buf = up_opt.unwrap();
+            let mut up_ptr: *mut c_void = std::ptr::null_mut();
+            up_buf.Map(0, None, Some(&mut up_ptr)).unwrap();
+
+            let rb_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let mut rb_opt: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &rb_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &up_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb_opt,
+                )
+                .unwrap();
+            let rb_buf = rb_opt.unwrap();
+            let mut rb_ptr: *mut c_void = std::ptr::null_mut();
+            rb_buf.Map(0, None, Some(&mut rb_ptr)).unwrap();
+
+            let mut rx_val = 0u64;
+            let mut fg_val = 0u64;
+            let mut parity = 0usize;
+
+            for (idx, (bytes, has_prev)) in [(prev.as_slice(), false), (curr.as_slice(), true)].into_iter().enumerate() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), up_ptr.cast::<u8>(), bytes.len());
+                game_alloc.Reset().unwrap();
+                game_list.Reset(&game_alloc, None).unwrap();
+                game_list.ResourceBarrier(&[transition(
+                    &ring[idx],
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&up_buf),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: fmt,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: pitch,
+                            },
+                        },
+                    },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&ring[idx]),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                game_list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                game_list.ResourceBarrier(&[transition(
+                    &ring[idx],
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                game_list.Close().unwrap();
+                game_q.ExecuteCommandLists(&[Some(game_list.cast::<ID3D12CommandList>().unwrap())]);
+                rx_val += 1;
+                game_q.Signal(&rx_fence, rx_val).unwrap();
+
+                fg_q.Wait(&rx_fence, rx_val).unwrap();
+                fg_alloc.Reset().unwrap();
+                fg_list.Reset(&fg_alloc, None).unwrap();
+                parity ^= 1;
+                let curr_tex = if parity == 0 { &res.tex_b } else { &res.tex_a };
+                record_copy_from_ring(&fg_list, &ring[idx], curr_tex);
+                fg_list.EndQuery(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                record_flow_passes(&fg_list, &pipes, &res, srv_step, rtv_step, parity, has_prev, true);
+                fg_list.EndQuery(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                fg_list.ResolveQueryData(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &timer.rb, 0);
+                fg_list.Close().unwrap();
+                fg_q.ExecuteCommandLists(&[Some(fg_list.cast::<ID3D12CommandList>().unwrap())]);
+                fg_val += 1;
+                fg_q.Signal(&fg_fence, fg_val).unwrap();
+                if fg_fence.GetCompletedValue() < fg_val {
+                    fg_fence.SetEventOnCompletion(fg_val, fg_event).unwrap();
+                    WaitForSingleObject(fg_event, INFINITE);
+                }
+            }
+            let flow_gpu_ms = timer.read_ms(0);
+
+            fg_alloc.Reset().unwrap();
+            fg_list.Reset(&fg_alloc, None).unwrap();
+            fg_list.ResourceBarrier(&[transition(
+                &res.backs[0],
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            fg_list.EndQuery(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+            record_same_warp_draw(&fg_list, &pipes, &res, srv_step, rtv_step, parity, 0, 0.5, [0; 4], true, false, false);
+            fg_list.EndQuery(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+            fg_list.ResolveQueryData(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2, 2, &timer.rb, 16);
+            fg_list.ResourceBarrier(&[transition(
+                &res.backs[0],
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let dst_rb = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb_buf),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: fmt,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: pitch,
+                        },
+                    },
+                },
+            };
+            let src_out = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&res.backs[0]),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            fg_list.CopyTextureRegion(&dst_rb, 0, 0, 0, &src_out, None);
+            fg_list.Close().unwrap();
+            fg_q.ExecuteCommandLists(&[Some(fg_list.cast::<ID3D12CommandList>().unwrap())]);
+            fg_val += 1;
+            fg_q.Signal(&fg_fence, fg_val).unwrap();
+            if fg_fence.GetCompletedValue() < fg_val {
+                fg_fence.SetEventOnCompletion(fg_val, fg_event).unwrap();
+                WaitForSingleObject(fg_event, INFINITE);
+            }
+            let interp_gpu_ms = timer.read_ms(2);
+            let mut got = vec![0u8; pitch as usize * h as usize];
+            std::ptr::copy_nonoverlapping(rb_ptr.cast::<u8>(), got.as_mut_ptr(), got.len());
+            let psnr = psnr_region(&got, &gt, pitch, 32, 16, w - 32, h - 16);
+            let stats_ptr = res.same.as_ref().expect("same-card extras present").stats_ptr;
+            let (fell_back, sampled) = (*stats_ptr, *stats_ptr.add(1));
+            eprintln!(
+                "Same-card FG test on {name}: flow_gpu={flow_gpu_ms:.2}ms interp_gpu={interp_gpu_ms:.2}ms PSNR={psnr:.2}dB fell_back={fell_back}/{sampled}"
+            );
+            assert!(sampled > 0, "expected same-card trust telemetry sampled blocks > 0");
+            assert!(flow_gpu_ms > 0.0 && flow_gpu_ms < 50.0, "unexpected flow_gpu_ms: {flow_gpu_ms}");
+            assert!(interp_gpu_ms > 0.0 && interp_gpu_ms < 50.0, "unexpected interp_gpu_ms: {interp_gpu_ms}");
+            assert!(psnr > 30.0, "unexpected low PSNR on same-card warp: {psnr:.2} dB");
+            let _ = windows::Win32::Foundation::CloseHandle(fg_event);
+        }
     }
 }
