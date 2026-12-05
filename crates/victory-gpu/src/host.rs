@@ -13057,7 +13057,7 @@ impl Meter {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "SimLauncher".to_owned());
-        let mult = crate::igpu_fg::active_multiplier();
+        let mult = crate::igpu_fg::shown_multiplier();
         let text = if mult >= 2 {
             let shown_fps = crate::igpu_fg::display_fps().unwrap_or(fps * f64::from(mult));
             let tag = if crate::igpu_fg::active_device() == crate::igpu_fg::FgDevice::Same {

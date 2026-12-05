@@ -249,6 +249,16 @@ pub(crate) fn active_multiplier() -> u32 {
     ACTIVE_MULTIPLIER.load(Ordering::Relaxed)
 }
 
+/// The multiplier frame gen uses right now: the started one, capped by the mod menu's live `@fg=<1|2|3>`
+/// (`1` = off live). For the HUD badge (v0.3.1: it showed "FG 2X" after the mod menu turned frame gen off).
+pub(crate) fn shown_multiplier() -> u32 {
+    let active = active_multiplier();
+    match LIVE_MULTIPLIER.load(Ordering::Relaxed) {
+        0 => active,
+        asked => asked.min(active),
+    }
+}
+
 /// Real displayed output FPS from the secondary GPU swap chain (if active and measured).
 pub(crate) fn display_fps() -> Option<f64> {
     let v = DISPLAY_FPS_X10.load(Ordering::Relaxed);

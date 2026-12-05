@@ -611,7 +611,7 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.border(0, 0, BASE_W, BASE_H, BORDER);
 
     // 1. Coloured FPS header (real iGPU displayed FPS when FG is active) + badge.
-    let mult = crate::igpu_fg::active_multiplier();
+    let mult = crate::igpu_fg::shown_multiplier();
     let shown_fps = if mult >= 2 {
         crate::igpu_fg::display_fps().unwrap_or(s.fps * f64::from(mult))
     } else {
