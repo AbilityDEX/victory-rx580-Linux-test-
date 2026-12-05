@@ -49,6 +49,7 @@ class Item
     public long Imm, ImmAt;
     public string ImmHead;
     public bool GameStep;       // oyun adimi: deger ms, iki komutun okudugu sabit degisir
+    public bool Smooth;         // akici hareket: kare suresi yumusatma kancasi (1 acik, 0 oyunun kendisi)
     public int[] Mul;           // DUNYA: LOD olcek blogunun (0xa15e100, 32 float) bu kayitlarini carpar
     public bool DefOff;         // gecis grubu: yeni kurulumda kapali mi
     public string Def;          // sayi ayari: yeni kurulumdaki deger (aciklamanin altinda gosterilir)
@@ -281,6 +282,9 @@ class Menu : Form
             GameStep = true, Steps = new[] { 67f, 100f, 125f, 200f } });
         // 12-05 (v0.3.2): 125 by default (untouched row = 125, not the game's 67 slow motion).
         Def("125");
+        // 12-05 (v0.3.2): smoothed frame time (SmoothHook). Live test with the user: the jumps after a hitch went away.
+        all.Add(new Item { Page = m, Key = "smooth", Name = "Smooth motion", Note = "1 = on: the world moves evenly after a hitch, no jumps. 0 = the game's own", Smooth = true, Steps = new[] { 0f, 1f } });
+        Def("1");
         // 12-04 (live tests with the user): the title works out 32 LOD scales once a frame (0xa15e100 + 4 * index);
         // these rows multiply parts of them (LodHook). Index 29 (0xa15e174) took the far city outline away;
         // 0 and 11-17 follow the object detail distance (trees, props); 7 = vehicles; 1-2 = lights (car lamps
@@ -351,6 +355,8 @@ class Menu : Form
         // 12-02 (v0.2.8): world probe gather off again: with it on NPCs and the player get artifacts.
         // 12-03: clouds, fog, ground fog and cloud data stay ON in Balanced (user's choice).
         A(o, "Balanced preset", "RT, kill/blood effects off", () => { foreach (var x in all.Where(x => x.IsGroup)) x.Off = x.Key is "farshadow" or "rt" or "killfx" or "bloodcut" or "blooddecal" or "ptfxhit"; Apply(); });
+        // 12-05 (v0.3.2, user): every WORLD row to its lowest step at once (far city, trees/props, vehicles, lights, test rows).
+        A(o, "Ultra potato mode", "every WORLD setting at its lowest", () => { foreach (var x in all.Where(x => x.Mul != null)) x.At = 0; Apply(); });
         foreach (var n in new[] { 1, 2, 3 })
         {
             ADyn(o, $"save_{n}", () => F("Save {0}", n), "stores the current set", () => { SaveFile(Slot(n)); Say(F("saved: {0}", n)); });
@@ -688,6 +694,107 @@ class Menu : Form
     static readonly (long at, string op)[] StepLoads = { (0x2226045, "C5FA101D"), (0x2226833, "C5FA1005") };
     static readonly (int ms, float v, long rva)[] StepConsts = { (67, 1f / 15f, 0x6159ec0), (100, 0.1f, 0x6159dfc), (125, 0.125f, 0x615a6b8), (200, 0.2f, 0x6159f8c) };
 
+    // Smooth motion (12-05, v0.3.2). The title takes its raw frame time once a frame at 0x22266d4
+    // (vmulss xmm7, xmm0, [counter period]) and hands xmm7 to every clock (0x2226040, 9 calls). The jump there goes
+    // to a cave that gives the clocks a smoothed time instead: give = S + K * (owed - S), S = average frame time
+    // (A = 0.2), owed = real time not yet given (so the world loses no time), K = 0.6 (user's pick of 0.35/0.6/0.85).
+    // Frames over 0.5 s (loading, pause) pass as they are. xmm1-5 are free there (a call follows).
+    // Run victory_simo_082235: jumps after hitches gone (user), clock at 95-100 % of real time with game speed 200.
+    const long SmoothAt = 0x22266d4, SmoothBack = 0x22266dc, SmoothPeriod = 0x9e4f5c0;
+    const float SmoothA = 0.2f, SmoothK = 0.6f, SmoothMax = 0.5f;
+    long smoothCave;
+    int smoothPid;
+
+    byte[] SmoothCaveCode(long at)
+    {
+        var c = new List<byte>();
+        long sAvg = at + 0x100, owed = at + 0x104, a = at + 0x108, k = at + 0x10C, max = at + 0x110, flag = at + 0x120;
+        void Rip(byte[] op, long target, byte tail = 0, bool hasTail = false)
+        {
+            long end = at + c.Count + op.Length + 4 + (hasTail ? 1 : 0);
+            c.AddRange(op);
+            c.AddRange(BitConverter.GetBytes((int)(target - end)));
+            if (hasTail) c.Add(tail);
+        }
+        void B(params byte[] b) => c.AddRange(b);
+        Rip(new byte[] { 0xC5, 0xFA, 0x59, 0x3D }, modBase + SmoothPeriod); // 00 vmulss xmm7, xmm0, [period] (replaced)
+        Rip(new byte[] { 0x80, 0x3D }, flag, 0, true);                      // 08 cmp byte [flag], 0
+        B(0x74, 0x7E);                                                      // 0f je done
+        Rip(new byte[] { 0xC5, 0xFA, 0x10, 0x0D }, sAvg);                   // 11 vmovss xmm1, [S]
+        B(0xC5, 0xE8, 0x57, 0xD2);                                          // 19 vxorps xmm2, xmm2, xmm2
+        B(0xC5, 0xF8, 0x2E, 0xCA);                                          // 1d vucomiss xmm1, xmm2
+        B(0x75, 0x04);                                                      // 21 jne +4 (S set)
+        B(0xC5, 0xF8, 0x28, 0xCF);                                          // 23 vmovaps xmm1, xmm7 (first frame)
+        Rip(new byte[] { 0xC5, 0xF8, 0x2E, 0x3D }, max);                    // 27 vucomiss xmm7, [max]
+        B(0x77, 0x56);                                                      // 2f ja big
+        Rip(new byte[] { 0xC5, 0xFA, 0x10, 0x1D }, owed);                   // 31 vmovss xmm3, [owed]
+        B(0xC5, 0xE2, 0x58, 0xDF);                                          // 39 vaddss xmm3, xmm3, xmm7  owed += raw
+        B(0xC5, 0xC2, 0x5C, 0xE1);                                          // 3d vsubss xmm4, xmm7, xmm1  raw - S
+        Rip(new byte[] { 0xC5, 0xDA, 0x59, 0x25 }, a);                      // 41 vmulss xmm4, xmm4, [A]
+        B(0xC5, 0xF2, 0x58, 0xCC);                                          // 49 vaddss xmm1, xmm1, xmm4  S += A (raw - S)
+        Rip(new byte[] { 0xC5, 0xFA, 0x11, 0x0D }, sAvg);                   // 4d vmovss [S], xmm1
+        B(0xC5, 0xE2, 0x5C, 0xE1);                                          // 55 vsubss xmm4, xmm3, xmm1  owed - S
+        Rip(new byte[] { 0xC5, 0xDA, 0x59, 0x25 }, k);                      // 59 vmulss xmm4, xmm4, [K]
+        B(0xC5, 0xF2, 0x58, 0xEC);                                          // 61 vaddss xmm5, xmm1, xmm4  give
+        B(0xC5, 0xD2, 0x5D, 0xEB);                                          // 65 vminss xmm5, xmm5, xmm3  <= owed
+        B(0xC5, 0xD2, 0x5F, 0xEA);                                          // 69 vmaxss xmm5, xmm5, xmm2  >= 0
+        B(0xC5, 0xE2, 0x5C, 0xDD);                                          // 6d vsubss xmm3, xmm3, xmm5  owed -= give
+        Rip(new byte[] { 0xC5, 0xE2, 0x5D, 0x1D }, max);                    // 71 vminss xmm3, xmm3, [max]
+        Rip(new byte[] { 0xC5, 0xFA, 0x11, 0x1D }, owed);                   // 79 vmovss [owed], xmm3
+        B(0xC5, 0xF8, 0x28, 0xFD);                                          // 81 vmovaps xmm7, xmm5
+        B(0xEB, 0x08);                                                      // 85 jmp done
+        Rip(new byte[] { 0xC5, 0xFA, 0x11, 0x15 }, owed);                   // 87 big: vmovss [owed], xmm2 (0)
+        c.Add(0xE9);                                                        // 8f done: jmp back
+        c.AddRange(BitConverter.GetBytes((int)(modBase + SmoothBack - (at + c.Count + 4))));
+        return c.ToArray();
+    }
+
+    /// Puts the smooth-motion jump in once per game process and sets it on or off (a menu started again finds the cave
+    /// through the jump; the cave from the live test tool has the same code).
+    bool SmoothHook(bool on)
+    {
+        if (!codeOk || modBase == 0) return false;
+        if (smoothCave == 0 || smoothPid != pid)
+        {
+            var cur = Read(SmoothAt, 8);
+            if (cur == null) return false;
+            if (cur[0] == 0xE9)
+            {
+                long found = modBase + SmoothAt + 5 + BitConverter.ToInt32(cur, 1);
+                var code = SmoothCaveCode(found);
+                var there = ReadAbs(found, code.Length);
+                if (there == null || !there.AsSpan().SequenceEqual(code)) return false;
+                smoothCave = found; smoothPid = pid;
+            }
+            else
+            {
+                if (Convert.ToHexString(cur, 0, 4) != "C5FA593D" || SmoothAt + 8 + BitConverter.ToInt32(cur, 4) != SmoothPeriod) return false;
+                if (!on) return true; // nothing in yet: the game's own already
+                var h = W.OpenProcess(0x438, false, pid);
+                if (h == IntPtr.Zero) return false;
+                long got = 0, from = (modBase + modSize + 0xFFFF) & ~0xFFFFL;
+                for (long a = from; got == 0 && a < from + 0x60000000; a += 0x10000)
+                    got = (long)W.VirtualAllocEx(h, (IntPtr)a, (IntPtr)0x1000, 0x3000, 0x40);
+                for (long a = (modBase - 0x10000) & ~0xFFFFL; got == 0 && a > modBase - 0x60000000; a -= 0x10000)
+                    got = (long)W.VirtualAllocEx(h, (IntPtr)a, (IntPtr)0x1000, 0x3000, 0x40);
+                W.CloseHandle(h);
+                if (got == 0) return false;
+                if (!WriteAbs(got + 0x100, new byte[0x21]) || !WriteAbs(got, SmoothCaveCode(got))) return false;
+                var jump = new byte[8];
+                jump[0] = 0xE9;
+                BitConverter.GetBytes((int)(got - (modBase + SmoothAt + 5))).CopyTo(jump, 1);
+                jump[5] = jump[6] = jump[7] = 0x90;
+                if (!WriteCode(SmoothAt, jump)) return false;
+                smoothCave = got; smoothPid = pid;
+            }
+        }
+        var tune = new byte[12];
+        BitConverter.GetBytes(SmoothA).CopyTo(tune, 0);
+        BitConverter.GetBytes(SmoothK).CopyTo(tune, 4);
+        BitConverter.GetBytes(SmoothMax).CopyTo(tune, 8);
+        return WriteAbs(smoothCave + 0x108, tune) && WriteAbs(smoothCave + 0x120, new byte[] { (byte)(on ? 1 : 0) });
+    }
+
     bool SetGameStep(int ms)
     {
         if (!codeOk) return false;
@@ -728,6 +835,8 @@ class Menu : Form
             }
             foreach (var x in all.Where(x => x.GameStep && modBase != 0))
                 if (!SetGameStep(x.At >= 0 ? (int)x.Steps[x.At] : DefaultGameStepMs)) Say(F("write failed: {0}", ItemName(x)));
+            foreach (var x in all.Where(x => x.Smooth && modBase != 0))
+                if (!SmoothHook(x.At < 0 || x.Steps[x.At] == 1f)) Say(F("write failed: {0}", ItemName(x)));
             if (modBase != 0 && ((cave != 0 && cavePid == pid) || all.Any(x => x.Mul != null && x.At >= 0)))
                 if (!LodHook() || !WriteLodTable()) Say(F("write failed: {0}", T("WORLD")));
             SaveFile(Auto);
