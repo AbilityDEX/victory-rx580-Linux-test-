@@ -323,7 +323,7 @@ class Menu : Form
         Def("1");
         // v0.3.1 (12-05): under this real fps frame gen shows real frames only (in-between frames break up at 9-10 fps).
         L(o, "fg_min_fps", "Frame gen lowest fps", "Under this real fps, frame gen pauses (in-between frames look broken when fps is very low). 0 = never pause", 0f, 8f, 10f, 12f, 15f);
-        Def("12");
+        Def("0"); // 0 = never pause (v0.3.1: with 12 low-fps players thought frame gen did not work)
         L(o, "audio", "Sound", "0 = off (saves some CPU), 1 = on", 0f, 1f);
         Def("1");
         A(o, "Take screenshot", "to desktop, no menu", Shot);

@@ -69,13 +69,14 @@ pub(crate) fn active_device() -> FgDevice {
     }
 }
 
-/// Minimum base FPS floor (`VICTORY_IGPU_FG_MIN_FPS`, default `12.0`, `0` = disabled).
+/// Minimum base FPS floor (`VICTORY_IGPU_FG_MIN_FPS`, default `0` = disabled).
 /// Below this real frame rate, same-card FG pauses in-between frames to avoid artifacts.
+/// Default 0 (v0.3.1): with a floor on, low-fps players saw "frame gen does nothing".
 pub(crate) fn parse_min_fps(raw: Option<&str>) -> f32 {
     raw.and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|v| v.min(60.0))
-        .unwrap_or(12.0)
+        .unwrap_or(0.0)
 }
 
 fn min_fps_floor() -> f32 {
@@ -165,7 +166,7 @@ fn estimate_uhd630_budget_ms(width: u32, height: u32, hierarchical: bool) -> (f3
 static LIVE_MULTIPLIER: AtomicU32 = AtomicU32::new(0);
 
 /// Live minimum real FPS floor (`x10`, `u32::MAX` = use `VICTORY_IGPU_FG_MIN_FPS` start value,
-/// default `12.0`; `0` = never pause frame gen). Read from `@fg_min_fps=<N>`.
+/// default `0` = never pause frame gen). Read from `@fg_min_fps=<N>`.
 static LIVE_MIN_FPS_X10: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Parses live `@fg=<1|2|3>` and `@fg_min_fps=<N>` lines from `text`.
@@ -4793,7 +4794,7 @@ mod tests {
         assert_eq!(parse_device(Some("igpu")), FgDevice::Igpu);
         assert_eq!(parse_device(Some("same")), FgDevice::Same);
         assert_eq!(parse_device(Some(" SAME ")), FgDevice::Same);
-        assert_eq!(parse_min_fps(None), 12.0);
+        assert_eq!(parse_min_fps(None), 0.0);
         assert_eq!(parse_min_fps(Some("0")), 0.0);
         assert_eq!(parse_min_fps(Some("15")), 15.0);
         assert!(!parse_debug_view(None));
