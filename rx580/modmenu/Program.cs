@@ -190,6 +190,9 @@ class Menu : Form
     const string ScreenProbesOn = "spfilter_spinject_on_030";
     const string OcclusionMapOn = "hzb_on_031";
     const string FgFollowLauncher = "fg_follow_launcher_031";
+    const string ScreenProbeRaysOn = "sptrace_sprays_on_032";
+    const string RiskyOff = "risky_off_032";
+    const int DefaultGameStepMs = 125;
     readonly HashSet<string> done = new();
     bool migrated;
     string lang = "en";
@@ -243,10 +246,12 @@ class Menu : Form
         G(g, "fog", "Clouds and fog (all)", "All clouds and fog. Off: clear sky, big fps gain");
         // 12-04: 80 draws a frame for the shadows of power lines alone (1.65 ms timed); off by default.
         G(g, "cableshadow", "Cable shadows", "Shadows of power lines. Off: a bit faster, cables stay", true);
-        G(x9, "fogvol", "Ground fog", "Low fog near the ground. Off: faster, may leave smears");
-        G(x9, "cloudbake", "Cloud data + sky light", "Moving clouds and sky light. Off: clouds stop moving");
-        G(g, "sptrace", "Screen probes: ray trace", "Bounce light from what is on screen. Off: picture looks the same", true);
-        G(g, "sprays", "Screen probes: ray setup", "Bounce light from what is on screen. Off: picture looks the same", true);
+        // 12-05 (v0.3.2): ground fog, cloud data, far shadows and RT resolve start off (user's choice).
+        G(x9, "fogvol", "Ground fog", "Low fog near the ground. Off: faster, may leave smears", true);
+        G(x9, "cloudbake", "Cloud data + sky light", "Moving clouds and sky light. Off: clouds stop moving", true);
+        // 12-05 (v0.3.2): on by default (user: no visible fps change; 12-04 timing: ray setup 3.8 ms, ray trace small).
+        G(g, "sptrace", "Screen probes: ray trace", "Bounce light from what is on screen. Off: picture looks the same");
+        G(g, "sprays", "Screen probes: ray setup", "Bounce light from what is on screen. Off: picture looks the same");
         // 12-04: filter + inject on by default (together under 1 ms a frame): off, cars lost their outside
         // (sebyoso2) and the player glowed at night (11-29).
         G(g, "spfilter", "Screen probes: filter", "Bounce light from what is on screen. Off: player glows at night");
@@ -258,8 +263,8 @@ class Menu : Form
         G(x9, "water", "Water sim (breaks hair too)", "Water movement. Off: breaks hair and sea, no fps gain");
         G(x9, "shadow", "Shadows", "Sun and object shadows. Off: looks wrong, no fps gain");
         G(x9, "ao", "Ambient occlusion", "Soft dark in corners and creases. Off: no fps gain");
-        G(x9, "farshadow", "Far shadows", "Shadows far away. Off: no fps gain");
-        G(x9, "rt", "RT resolve", "Last step of ray-traced light. Off: no fps gain");
+        G(x9, "farshadow", "Far shadows", "Shadows far away. Off: no fps gain", true);
+        G(x9, "rt", "RT resolve", "Last step of ray-traced light. Off: no fps gain", true);
         // Defaults (12-04): launcher quality patches (SimoQualityPatches): lod 0.1, small 3.5, vehicle 1.5;
         // game step 67 = the title's own; WORLD x1 = the title's own; live values: engine defaults.
         V(m, "lod", "Object detail distance", "How far trees, props and small details are drawn. HIGHER = more detail, slower", 0xa15e200, 0.05f, 0.1f, 0.15f, 0.25f, 0.35f, 0.5f, 0.75f, 1f, 1.5f);
@@ -274,7 +279,8 @@ class Menu : Form
         all.Add(new Item { Page = m, Key = "step", Name = "Game speed at low fps (ms)",
             Note = "67 = the game's own: slow motion under 15 fps. 100+ = the world keeps real speed (idea: El1xr / Mandy)",
             GameStep = true, Steps = new[] { 67f, 100f, 125f, 200f } });
-        Def("67");
+        // 12-05 (v0.3.2): 125 by default (untouched row = 125, not the game's 67 slow motion).
+        Def("125");
         // 12-04 (live tests with the user): the title works out 32 LOD scales once a frame (0xa15e100 + 4 * index);
         // these rows multiply parts of them (LodHook). Index 29 (0xa15e174) took the far city outline away;
         // 0 and 11-17 follow the object detail distance (trees, props); 7 = vehicles; 1-2 = lights (car lamps
@@ -356,7 +362,7 @@ class Menu : Form
         try
         {
             if (File.Exists(Auto)) LoadFile(Auto);
-            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); done.Add(FgFollowLauncher); } // new state: the defaults hold these already
+            else { done.Add(ProbeGatherOff); done.Add(ScreenProbesOn); done.Add(FgFollowLauncher); done.Add(ScreenProbeRaysOn); done.Add(RiskyOff); } // new state: the defaults hold these already
             if (migrated) Apply(); // rewrite skip.txt + modmenu.json once with the one-time change
         }
         catch (Exception e) { Say(e.Message); }
@@ -720,8 +726,8 @@ class Menu : Form
                 if (x.Imm != 0 && codeOk && Read(x.ImmAt, x.ImmHead.Length / 2) is { } head && Convert.ToHexString(head) == x.ImmHead)
                     WriteCode(x.Imm, BitConverter.GetBytes(x.Steps[x.At]));
             }
-            foreach (var x in all.Where(x => x.GameStep && x.At >= 0 && modBase != 0))
-                if (!SetGameStep((int)x.Steps[x.At])) Say(F("write failed: {0}", ItemName(x)));
+            foreach (var x in all.Where(x => x.GameStep && modBase != 0))
+                if (!SetGameStep(x.At >= 0 ? (int)x.Steps[x.At] : DefaultGameStepMs)) Say(F("write failed: {0}", ItemName(x)));
             if (modBase != 0 && ((cave != 0 && cavePid == pid) || all.Any(x => x.Mul != null && x.At >= 0)))
                 if (!LodHook() || !WriteLodTable()) Say(F("write failed: {0}", T("WORLD")));
             SaveFile(Auto);
@@ -782,6 +788,26 @@ class Menu : Form
             if (all.FirstOrDefault(x => x.IsGroup && x.Key == "cableshadow") is { } cs)
             {
                 cs.Off = true;
+                migrated = true;
+            }
+        }
+        // v0.3.2 (12-05): screen probe ray trace + ray setup on once (they were off by default; the user sees no
+        // fps change with them on).
+        if (done.Add(ScreenProbeRaysOn))
+        {
+            foreach (var sp in all.Where(x => x.IsGroup && x.Key is "sptrace" or "sprays" && x.Off))
+            {
+                sp.Off = false;
+                migrated = true;
+            }
+        }
+        // v0.3.2 (12-05): RISKY tab's first two (ground fog, cloud data + sky light) and last two (far shadows,
+        // RT resolve) off once, as the new defaults.
+        if (done.Add(RiskyOff))
+        {
+            foreach (var rk in all.Where(x => x.IsGroup && x.Key is "fogvol" or "cloudbake" or "farshadow" or "rt" && !x.Off))
+            {
+                rk.Off = true;
                 migrated = true;
             }
         }
