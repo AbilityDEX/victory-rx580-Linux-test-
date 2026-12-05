@@ -364,11 +364,65 @@ impl Files {
             0 => None,
             n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
         };
-        match (other, self.io) {
+        let start = std::time::Instant::now();
+        let read = match (other, self.io) {
             (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
             (Some(file), Io::Direct) => read_direct(file, out, offset),
             (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
+        };
+        io_stats::note(start, read.as_ref().map_or(0, |n| *n), self.io);
+        read
+    }
+}
+
+/// Disk read counters, one log line every 5 s while the game reads (12-05, v0.3.1): players with the game on
+/// a hard disk see the ground missing and 10+ minute loads, and no log said how fast the disk really was.
+mod io_stats {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    static READS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static NANOS: AtomicU64 = AtomicU64::new(0);
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static SINCE: LazyLock<Mutex<Instant>> = LazyLock::new(|| Mutex::new(Instant::now()));
+    const EVERY: Duration = Duration::from_secs(5);
+
+    pub(super) fn note(start: Instant, bytes: usize, io: super::Io) {
+        let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        READS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(bytes as u64, Relaxed);
+        NANOS.fetch_add(nanos, Relaxed);
+        LONGEST.fetch_max(nanos, Relaxed);
+        // The reader that finds 5 s gone writes the line; the others never wait for it.
+        let Ok(mut since) = SINCE.try_lock() else { return };
+        let span = since.elapsed();
+        if span < EVERY {
+            return;
         }
+        *since = Instant::now();
+        drop(since);
+        let reads = READS.swap(0, Relaxed);
+        let bytes = BYTES.swap(0, Relaxed) as f64;
+        let busy = NANOS.swap(0, Relaxed) as f64;
+        let longest = LONGEST.swap(0, Relaxed) as f64;
+        if reads == 0 {
+            return;
+        }
+        let secs = span.as_secs_f64();
+        tracing::info!(
+            "disk reads (VICTORY_DSTORAGE_IO={io:?}, {} readers): {:.1} MB/s, {:.0} reads a second of {:.0} KB \
+             on average, {:.2} ms a read on average (longest {:.1} ms); the readers spent {:.0} % of the time \
+             reading (summed, over 100 % = side by side)",
+            super::worker_count(),
+            bytes / secs / 1e6,
+            reads as f64 / secs,
+            bytes / reads as f64 / 1024.0,
+            busy / reads as f64 / 1e6,
+            longest / 1e6,
+            busy / 1e9 / secs * 100.0,
+        );
     }
 }
 

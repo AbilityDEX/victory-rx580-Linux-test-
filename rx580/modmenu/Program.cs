@@ -179,6 +179,7 @@ class Menu : Form
     const string ProbeGatherOff = "probegather_off_028";
     const string ProbeGatherOn = "probegather_on_029";
     const string ScreenProbesOn = "spfilter_spinject_on_030";
+    const string OcclusionMapOn = "hzb_on_031";
     readonly HashSet<string> done = new();
     bool migrated;
     string lang = "en";
@@ -292,7 +293,7 @@ class Menu : Form
         Def("1");
         const string fl = "POP";
         G(fl, "hzbcpu", "CPU occluder image", "Objects vanishing? Stand still, turn this off: back = found it");
-        G(fl, "hzb", "Occlusion map (all)", "Objects vanishing? Stand still, turn this off: back = found it");
+        G(fl, "hzb", "Occlusion map (all)", "Test only: off makes skin dark and patchy. Turn it back on after the test");
         G(fl, "cullprev", "Previous frame culling", "Objects vanishing? Stand still, turn this off: back = found it");
         const string cr = "CRASH";
         G(cr, "killfx", "Kill screen effect", "Effect that can crash the game. Off: safer", true);
@@ -320,6 +321,9 @@ class Menu : Form
             () => cacheFiles < 0 ? "-" : $"{cacheFiles.ToString("N0", Inv)} · {(cacheBytes / 1048576.0).ToString("0", Inv)} MB", () => cacheFiles < 0 ? 0 : cacheFiles < 10000 ? 2 : 1);
         L(o, "fg", "Frame generation (iGPU)", "Extra frames made on the processor's graphics. 1 = off. Works only if frame gen is on in the launcher", 1f, 2f, 3f);
         Def("1");
+        // v0.3.1 (12-05): under this real fps frame gen shows real frames only (in-between frames break up at 9-10 fps).
+        L(o, "fg_min_fps", "Frame gen lowest fps", "Under this real fps, frame gen pauses (in-between frames look broken when fps is very low). 0 = never pause", 0f, 8f, 10f, 12f, 15f);
+        Def("12");
         L(o, "audio", "Sound", "0 = off (saves some CPU), 1 = on", 0f, 1f);
         Def("1");
         A(o, "Take screenshot", "to desktop, no menu", Shot);
@@ -766,6 +770,13 @@ class Menu : Form
                 cs.Off = true;
                 migrated = true;
             }
+        }
+        // v0.3.1 (12-05): the POP tab's "Occlusion map (all)" is a test switch, but the menu keeps it, and with
+        // it off the skin goes dark and patchy (Kaz, RX 580 8 GB; the user saw the same). Back on once.
+        if (done.Add(OcclusionMapOn) && all.FirstOrDefault(x => x.IsGroup && x.Key == "hzb") is { } hzb && hzb.Off)
+        {
+            hzb.Off = false;
+            migrated = true;
         }
     }
 
