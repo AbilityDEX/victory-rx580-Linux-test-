@@ -188,25 +188,59 @@ fn effective_min_fps(start_floor: f32) -> f32 {
     }
 }
 
-fn update_low_fps_pause(paused: &mut bool, base_fps: f64, min_fps: f32, real_frames: u64, tag: &str) -> bool {
-    if min_fps <= 0.0 {
-        if *paused {
-            *paused = false;
-            tracing::info!("{tag}: low-fps floor disabled (0), resuming in-between frames");
+struct LowFpsGuard {
+    paused: bool,
+    below_since: Option<Instant>,
+    above_since: Option<Instant>,
+}
+
+impl LowFpsGuard {
+    fn new() -> Self {
+        Self { paused: false, below_since: None, above_since: None }
+    }
+
+    /// Pauses after ~1 s continuously below `min_fps`, and resumes only after ~2 s
+    /// continuously above `min_fps + 3.0` (`min_fps == 0` disables immediately).
+    fn update(&mut self, base_fps: f64, min_fps: f32, real_frames: u64, now: Instant, tag: &str) -> bool {
+        if min_fps <= 0.0 {
+            self.below_since = None;
+            self.above_since = None;
+            if self.paused {
+                self.paused = false;
+                tracing::info!("{tag}: low-fps floor disabled (0), resuming in-between frames");
+            }
+            return false;
         }
-        return false;
+        if real_frames < 8 {
+            return self.paused;
+        }
+        if !self.paused {
+            self.above_since = None;
+            if base_fps < f64::from(min_fps) {
+                let since = *self.below_since.get_or_insert(now);
+                if now.duration_since(since) >= Duration::from_secs(1) {
+                    self.paused = true;
+                    self.below_since = None;
+                    tracing::info!(base_fps, min_fps, "{tag}: base fps below floor for 1s, showing real frames only");
+                }
+            } else {
+                self.below_since = None;
+            }
+        } else {
+            self.below_since = None;
+            if base_fps > f64::from(min_fps) + 3.0 {
+                let since = *self.above_since.get_or_insert(now);
+                if now.duration_since(since) >= Duration::from_secs(2) {
+                    self.paused = false;
+                    self.above_since = None;
+                    tracing::info!(base_fps, min_fps, "{tag}: base fps > min+3 for 2s, resuming in-between frames");
+                }
+            } else {
+                self.above_since = None;
+            }
+        }
+        self.paused
     }
-    if real_frames < 8 {
-        return *paused;
-    }
-    if !*paused && base_fps < f64::from(min_fps) {
-        *paused = true;
-        tracing::info!(base_fps, min_fps, "{tag}: base fps below floor, showing real frames only");
-    } else if *paused && base_fps >= f64::from(min_fps) + 1.5 {
-        *paused = false;
-        tracing::info!(base_fps, min_fps, "{tag}: base fps recovered, resuming in-between frames");
-    }
-    *paused
 }
 
 /// Active dual-GPU frame generation multiplier (`0` when inactive, `2` or `3` when running).
@@ -910,8 +944,141 @@ float4 warp_ps(V v) : SV_Target {
 }
 "#;
 
+const TRUST_SAME_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=12, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=4), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Params : register(b0) {
+    float hud_x1;
+    float hud_y1;
+    float inv_fw;
+    float inv_fh;
+    float max_uv_x;
+    float max_uv_y;
+    float full_w;
+    float full_h;
+    float inv_tw;
+    float inv_th;
+    float pad0;
+    float pad1;
+};
+Texture2D<float4> prev_tex : register(t0);
+Texture2D<float4> curr_tex : register(t1);
+Texture2D<float2> flow_tex : register(t2);
+Texture2D<float2> bwd_flow_tex : register(t3);
+SamplerState lin : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+float mismatch_mid(float2 uv, float2 m) {
+    float2 o = float2(inv_fw, inv_fh);
+    float2 k[5] = { float2(0, 0), float2(o.x, o.y), float2(-o.x, o.y), float2(o.x, -o.y), float2(-o.x, -o.y) };
+    float2 a = uv - m * 0.5;
+    float2 b = uv + m * 0.5;
+    float3 P[5];
+    float3 C[5];
+    float3 mp = 0;
+    float3 mc = 0;
+    [unroll] for (int i = 0; i < 5; i++) {
+        P[i] = prev_tex.SampleLevel(lin, saturate(a + k[i]), 0).rgb;
+        C[i] = curr_tex.SampleLevel(lin, saturate(b + k[i]), 0).rgb;
+        mp += P[i];
+        mc += C[i];
+    }
+    mp *= 0.2;
+    mc *= 0.2;
+    const float3 L = float3(0.299, 0.587, 0.114);
+    float g = clamp((dot(mc, L) + 0.01) / (dot(mp, L) + 0.01), 0.6, 1.6667);
+    float3 e = 0;
+    [unroll] for (int j = 0; j < 5; j++) e += abs((P[j] - mp) * g - (C[j] - mc));
+    return dot(e, L) * 0.2 + 0.1 * dot(abs(mp * g - mc), L);
+}
+[RootSignature(RS)]
+float4 trust_map_ps(V v) : SV_Target {
+    if (v.uv.x < hud_x1 && v.uv.y < hud_y1) {
+        return float4(1.0, 1.0, 1.0, 1.0);
+    }
+    float2 mv = clamp(flow_tex.SampleLevel(lin, v.uv, 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float2 mv_r = flow_tex.SampleLevel(lin, saturate(v.uv + float2( inv_fw, 0)), 0).xy;
+    float2 mv_l = flow_tex.SampleLevel(lin, saturate(v.uv + float2(-inv_fw, 0)), 0).xy;
+    float2 mv_d = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0,  inv_fh)), 0).xy;
+    float2 mv_u = flow_tex.SampleLevel(lin, saturate(v.uv + float2(0, -inv_fh)), 0).xy;
+
+    float2 nb = mv;
+    float best = dot(mv, mv);
+    float s_r = dot(mv_r, mv_r); if (s_r > best * 1.3) { best = s_r; nb = mv_r; }
+    float s_l = dot(mv_l, mv_l); if (s_l > best * 1.3) { best = s_l; nb = mv_l; }
+    float s_d = dot(mv_d, mv_d); if (s_d > best * 1.3) { best = s_d; nb = mv_d; }
+    float s_u = dot(mv_u, mv_u); if (s_u > best * 1.3) { best = s_u; nb = mv_u; }
+    float e_mv = mismatch_mid(v.uv, mv);
+    [branch] if (dot(nb - mv, nb - mv) > 1e-8) {
+        float e_nb = mismatch_mid(v.uv, nb);
+        float take = smoothstep(-0.002, 0.006, e_mv - e_nb);
+        mv = lerp(mv, nb, take);
+        e_mv = lerp(e_mv, e_nb, take);
+    }
+
+    float2 px_scale = float2(full_w, full_h);
+    float mv_mag_px = length(mv * px_scale);
+    if (mv_mag_px < 1.25) {
+        float3 p0 = prev_tex.SampleLevel(lin, v.uv, 0).rgb;
+        float3 c0 = curr_tex.SampleLevel(lin, v.uv, 0).rgb;
+        float still = dot(abs(p0 - c0), float3(0.299, 0.587, 0.114));
+        float st_trust = 1.0 - 0.35 * smoothstep(0.08, 0.25, still);
+        return float4(st_trust, st_trust, st_trust, 1.0);
+    }
+
+    float e_0 = mismatch_mid(v.uv, float2(0, 0));
+    float2 mv_bwd = clamp(bwd_flow_tex.SampleLevel(lin, v.uv, 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float2 bwd_at_p = clamp(bwd_flow_tex.SampleLevel(lin, saturate(v.uv - mv * 0.5), 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float2 bwd_at_c = clamp(bwd_flow_tex.SampleLevel(lin, saturate(v.uv + mv * 0.5), 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
+    float fb_mid_px = length((mv + mv_bwd) * px_scale);
+    float fb_p_px = length((mv + bwd_at_p) * px_scale);
+    float fb_c_px = length((mv + bwd_at_c) * px_scale);
+    float fb_best_px = min(fb_mid_px, min(fb_p_px, fb_c_px) * 1.15);
+    float fb_trust = 1.0 - smoothstep(4.5, 13.0, fb_best_px);
+
+    float err_trust = 1.0 - smoothstep(0.06, 0.16, e_mv);
+    float flow_not_worse = 1.0 - smoothstep(0.008, 0.04, e_mv - e_0);
+
+    float mv_mag = length(mv);
+    float spread = length(mv_r - mv_l) + length(mv_d - mv_u);
+    float lim = max(0.02, 0.65 * mv_mag);
+    float coh_trust = 1.0 - smoothstep(lim, max(0.06, 1.5 * mv_mag), spread);
+
+    float tr = saturate(fb_trust * err_trust * flow_not_worse * lerp(0.55, 1.0, coh_trust));
+    return float4(tr, tr, tr, 1.0);
+}
+[RootSignature(RS)]
+float4 trust_blur_ps(V v) : SV_Target {
+    float center = prev_tex.SampleLevel(lin, v.uv, 0).r;
+    float n = prev_tex.SampleLevel(lin, saturate(v.uv + float2(0.0, -inv_th)), 0).r;
+    float s = prev_tex.SampleLevel(lin, saturate(v.uv + float2(0.0,  inv_th)), 0).r;
+    float e = prev_tex.SampleLevel(lin, saturate(v.uv + float2( inv_tw, 0.0)), 0).r;
+    float w = prev_tex.SampleLevel(lin, saturate(v.uv + float2(-inv_tw, 0.0)), 0).r;
+    float loc_min = min(center, min(min(n, s), min(e, w)));
+
+    float sum = 0.0;
+    float wsum = 0.0;
+    [unroll] for (int dy = -2; dy <= 2; dy++) {
+        [unroll] for (int dx = -2; dx <= 2; dx++) {
+            float wt = exp(-0.28 * float(dx * dx + dy * dy));
+            float val = prev_tex.SampleLevel(lin, saturate(v.uv + float2(dx * inv_tw, dy * inv_th)), 0).r;
+            sum += wt * val;
+            wsum += wt;
+        }
+    }
+    float gauss = sum / wsum;
+    float smooth_tr = saturate(lerp(loc_min, gauss, 0.72));
+    return float4(smooth_tr, smooth_tr, smooth_tr, 1.0);
+}
+"#;
+
 const WARP_SAME_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=4), visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(UAV(u1, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=12, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=5), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 cbuffer Params : register(b0) {
     float t;
     float hud_x1;
@@ -930,7 +1097,7 @@ Texture2D<float4> prev_tex : register(t0);
 Texture2D<float4> curr_tex : register(t1);
 Texture2D<float2> flow_tex : register(t2);
 Texture2D<float2> bwd_flow_tex : register(t3);
-RWByteAddressBuffer stats_uav : register(u1);
+Texture2D<float> trust_tex : register(t4);
 SamplerState lin : register(s0);
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -996,14 +1163,7 @@ float4 warp_same_ps(V v) : SV_Target {
         float e_nb = mismatch(v.uv, nb);
         float take = smoothstep(-0.002, 0.006, e_mv - e_nb);
         mv = lerp(mv, nb, take);
-        e_mv = lerp(e_mv, e_nb, take);
     }
-    float e_0 = mismatch(v.uv, float2(0, 0));
-
-    float2 mv_bwd = clamp(bwd_flow_tex.SampleLevel(lin, v.uv, 0).xy, float2(-max_uv_x, -max_uv_y), float2(max_uv_x, max_uv_y));
-    float2 px_scale = float2(full_w, full_h);
-    float fb_mid_px = length((mv + mv_bwd) * px_scale);
-    float fb_trust = 1.0 - smoothstep(2.5, 7.0, fb_mid_px);
 
     float2 uv_p = v.uv - mv * t;
     float2 uv_c = v.uv + mv * (1.0 - t);
@@ -1016,14 +1176,11 @@ float4 warp_same_ps(V v) : SV_Target {
     float2 mv_at_c = flow_tex.SampleLevel(lin, saturate(uv_c), 0).xy;
     float2 bwd_at_p = bwd_flow_tex.SampleLevel(lin, saturate(uv_p), 0).xy;
     float2 bwd_at_c = bwd_flow_tex.SampleLevel(lin, saturate(uv_c), 0).xy;
+    float2 px_scale = float2(full_w, full_h);
     float occ_p = 1.0 - smoothstep(3.0, 8.5, length((mv + bwd_at_p) * px_scale));
     float occ_c = 1.0 - smoothstep(3.0, 8.5, length((mv + bwd_at_c) * px_scale));
     float wp = (in_p ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 3.0 * tol, length(mv_at_p - mv))) * lerp(0.15, 1.0, occ_p);
     float wc = (in_c ? 1.0 : 0.0) * (1.0 - smoothstep(tol, 3.0 * tol, length(mv_at_c - mv))) * lerp(0.15, 1.0, occ_c);
-
-    float spread = length(mv_r - mv_l) + length(mv_d - mv_u);
-    float lim = max(0.014, 0.45 * mv_mag);
-    float coh = 1.0 - smoothstep(lim, 3.0 * lim, spread);
 
     float3 c0 = prev_tex.SampleLevel(lin, saturate(uv_p), 0).rgb;
     float3 c1 = curr_tex.SampleLevel(lin, saturate(uv_c), 0).rgb;
@@ -1040,20 +1197,10 @@ float4 warp_same_ps(V v) : SV_Target {
     float still = dot(abs(p_0 - c_0), float3(0.299, 0.587, 0.114));
     float3 near_real = lerp(lerp(p_0, c_0, t), t < 0.5 ? p_0 : c_0, smoothstep(0.06, 0.16, still));
 
-    // Confidence from motion agreement, forward-backward consistency, and post-warp color error.
-    float base_trust = max(max(wp, wc), coh * 0.5) * (mv_mag < 0.0005 ? 1.0 : saturate(coh + 0.35));
-    float warp_err = smoothstep(0.12, 0.28, diff) * smoothstep(0.15, 0.5, min(wp, wc));
-    float fb_weight = (mv_mag < 0.001) ? 1.0 : lerp(0.15, 1.0, fb_trust);
-    float trust = saturate(base_trust * 1.4) * smoothstep(0.0005 + 0.04 * e_0, 0.002 + 0.18 * e_0, e_0 - e_mv) * fb_weight * (1.0 - 0.85 * warp_err);
+    // Smooth bilinearly upsampled 1/8-res trust map avoids pixel/block-sized islands.
+    float trust = saturate(trust_tex.SampleLevel(lin, v.uv, 0).r);
     float3 out_col = lerp(near_real, warped, trust);
-
-    bool fell_back = (trust < 0.5);
-    if (((uint(v.at.x) & 3u) == 0u) && ((uint(v.at.y) & 3u) == 0u)) {
-        uint prev_val;
-        stats_uav.InterlockedAdd(0, fell_back ? 1u : 0u, prev_val);
-        stats_uav.InterlockedAdd(4, 1u, prev_val);
-    }
-    if (debug_mode > 0.5 && fell_back) {
+    if (debug_mode > 0.5 && trust < 0.5) {
         out_col = lerp(out_col, float3(1.0, 0.1, 0.1), 0.55);
     }
     return float4(out_col, 1.0);
@@ -1853,6 +2000,9 @@ struct HierPipelines {
     warp_pso: ID3D12PipelineState,
     same_warp_root: Option<ID3D12RootSignature>,
     same_warp_pso: Option<ID3D12PipelineState>,
+    trust_root: Option<ID3D12RootSignature>,
+    trust_map_pso: Option<ID3D12PipelineState>,
+    trust_blur_pso: Option<ID3D12PipelineState>,
 }
 
 struct FgPipelines {
@@ -2019,14 +2169,39 @@ impl HierPipelines {
             warp_pso,
             same_warp_root: None,
             same_warp_pso: None,
+            trust_root: None,
+            trust_map_pso: None,
+            trust_blur_pso: None,
         })
     }
 
     fn enable_same_warp(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<()> {
         let (root, vs) = create_root_and_vs(device, WARP_SAME_HLSL, s!("same_warp"))?;
         let pso = create_pso_with_vs(device, &root, &vs, WARP_SAME_HLSL, s!("same_warp"), s!("warp_same_ps"), format)?;
+        let (t_root, t_vs) = create_root_and_vs(device, TRUST_SAME_HLSL, s!("same_trust"))?;
+        let map_pso = create_pso_with_vs(
+            device,
+            &t_root,
+            &t_vs,
+            TRUST_SAME_HLSL,
+            s!("same_trust"),
+            s!("trust_map_ps"),
+            DXGI_FORMAT_R8_UNORM,
+        )?;
+        let blur_pso = create_pso_with_vs(
+            device,
+            &t_root,
+            &t_vs,
+            TRUST_SAME_HLSL,
+            s!("same_trust"),
+            s!("trust_blur_ps"),
+            DXGI_FORMAT_R8_UNORM,
+        )?;
         self.same_warp_root = Some(root);
         self.same_warp_pso = Some(pso);
+        self.trust_root = Some(t_root);
+        self.trust_map_pso = Some(map_pso);
+        self.trust_blur_pso = Some(blur_pso);
         Ok(())
     }
 }
@@ -2087,10 +2262,14 @@ struct SameCardExtras {
     pyr_ptr: *const u8,
     pyr_pitch: u32,
     pyr_dims_coarse: (u32, u32),
-    stats_zero: ID3D12Resource,
-    stats_uav: ID3D12Resource,
-    stats_rb: ID3D12Resource,
-    stats_ptr: *const u32,
+    trust_raw_tex: ID3D12Resource,
+    trust_tex: ID3D12Resource,
+    rtv_trust_raw: usize,
+    rtv_trust: usize,
+    trust_rb: ID3D12Resource,
+    trust_ptr: *const u8,
+    trust_pitch: u32,
+    trust_dims: (u32, u32),
 }
 
 struct IgpuResources {
@@ -2171,7 +2350,7 @@ struct IgpuWorker {
     disp_frames: u32,
     fast_px: f32,
     min_fps: f32,
-    low_fps_paused: bool,
+    low_fps: LowFpsGuard,
     real_frames: u64,
     /// Median motion of the picture between the last two real frames, output pixels.
     motion_px: f32,
@@ -2328,7 +2507,9 @@ fn build_fg_resources_with_backs(
         let rtv_pyr_b_base = rtv_pyr_a_base + PYR_LEVELS;
         let rtv_hflow_base = rtv_pyr_b_base + PYR_LEVELS;
         let rtv_bwd_flow = rtv_hflow_base + HFLOW_LEVELS;
-        let total_rtvs = (rtv_bwd_flow + usize::from(!with_upload)) as u32;
+        let rtv_trust_raw = rtv_bwd_flow + 1;
+        let rtv_trust = rtv_bwd_flow + 2;
+        let total_rtvs = (rtv_bwd_flow + if with_upload { 0 } else { 3 }) as u32;
         // SRV layout:
         //  0..3:   parity 0 [tex_a, tex_b, flow_tex]
         //  3..6:   parity 1 [tex_b, tex_a, flow_tex]
@@ -2337,10 +2518,10 @@ fn build_fg_resources_with_backs(
         // 18..68:  hierarchical flow 5-SRV tables (2 parities * 5 stages * 5 SRVs)
         // 68..73:  smooth 5-SRV table [hflow[4], dummy...]
         // Same-card extras (when !with_upload):
-        // 73..77:  same-card parity 0 [tex_a, tex_b, flow_tex, bwd_flow_tex]
-        // 77..81:  same-card parity 1 [tex_b, tex_a, flow_tex, bwd_flow_tex]
-        // 81:      stats_uav (RWByteAddressBuffer u1)
-        let total_srvs: u32 = if with_upload { 73 } else { 82 };
+        // 73..78:  same-card parity 0 [tex_a, tex_b, flow_tex, bwd_flow_tex, trust_tex]
+        // 78..83:  same-card parity 1 [tex_b, tex_a, flow_tex, bwd_flow_tex, trust_tex]
+        // 83..87:  trust_blur 4-SRV table [trust_raw_tex, dummy...]
+        let total_srvs: u32 = if with_upload { 73 } else { 87 };
 
         let srv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -2428,15 +2609,39 @@ fn build_fg_resources_with_backs(
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             )?;
+            let trust_dims = pyr_dims[2]; // 1/8 res coarse smooth trust map
+            let trust_raw_tex = make_tex(
+                trust_dims.0,
+                trust_dims.1,
+                DXGI_FORMAT_R8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )?;
+            let trust_tex = make_tex(
+                trust_dims.0,
+                trust_dims.1,
+                DXGI_FORMAT_R8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )?;
             make_rtv(rtv_bwd_flow, &bwd_flow_tex);
+            make_rtv(rtv_trust_raw, &trust_raw_tex);
+            make_rtv(rtv_trust, &trust_tex);
+
             make_srv(73, &tex_a, format);
             make_srv(74, &tex_b, format);
             make_srv(75, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
             make_srv(76, &bwd_flow_tex, DXGI_FORMAT_R16G16_FLOAT);
-            make_srv(77, &tex_b, format);
-            make_srv(78, &tex_a, format);
-            make_srv(79, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
-            make_srv(80, &bwd_flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+            make_srv(77, &trust_tex, DXGI_FORMAT_R8_UNORM);
+            make_srv(78, &tex_b, format);
+            make_srv(79, &tex_a, format);
+            make_srv(80, &flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+            make_srv(81, &bwd_flow_tex, DXGI_FORMAT_R16G16_FLOAT);
+            make_srv(82, &trust_tex, DXGI_FORMAT_R8_UNORM);
+            make_srv(83, &trust_raw_tex, DXGI_FORMAT_R8_UNORM);
+            for k in 1..4 {
+                make_srv(83 + k, &trust_tex, DXGI_FORMAT_R8_UNORM);
+            }
 
             let pyr_dims_coarse = motion_dims;
             let pyr_pitch = (pyr_dims_coarse.0 * 2).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
@@ -2463,10 +2668,10 @@ fn build_fg_resources_with_backs(
             let mut pyr_map: *mut c_void = std::ptr::null_mut();
             pyr_rb.Map(0, None, Some(&mut pyr_map))?;
 
-            let stats_up_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-            let stats_desc = D3D12_RESOURCE_DESC {
+            let trust_pitch = trust_dims.0.next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+            let trust_rb_desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: 16,
+                Width: u64::from(trust_pitch) * u64::from(trust_dims.1),
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -2474,64 +2679,19 @@ fn build_fg_resources_with_backs(
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 ..Default::default()
             };
-            let mut stats_zero_opt: Option<ID3D12Resource> = None;
-            device.CreateCommittedResource(
-                &stats_up_heap,
-                D3D12_HEAP_FLAG_NONE,
-                &stats_desc,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-                None,
-                &mut stats_zero_opt,
-            )?;
-            let stats_zero = stats_zero_opt.ok_or_else(|| anyhow::anyhow!("same-card stats zero buffer"))?;
-            let mut zero_map: *mut c_void = std::ptr::null_mut();
-            stats_zero.Map(0, None, Some(&mut zero_map))?;
-            std::ptr::write_bytes(zero_map.cast::<u8>(), 0, 16);
-
-            let stats_uav_desc = D3D12_RESOURCE_DESC {
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..stats_desc
-            };
-            let mut stats_uav_opt: Option<ID3D12Resource> = None;
-            device.CreateCommittedResource(
-                &def_heap,
-                D3D12_HEAP_FLAG_NONE,
-                &stats_uav_desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut stats_uav_opt,
-            )?;
-            let stats_uav = stats_uav_opt.ok_or_else(|| anyhow::anyhow!("same-card stats UAV buffer"))?;
-
-            let mut stats_rb_opt: Option<ID3D12Resource> = None;
+            let mut trust_rb_opt: Option<ID3D12Resource> = None;
             device.CreateCommittedResource(
                 &rb_heap,
                 D3D12_HEAP_FLAG_NONE,
-                &stats_desc,
+                &trust_rb_desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
-                &mut stats_rb_opt,
+                &mut trust_rb_opt,
             )?;
-            let stats_rb = stats_rb_opt.ok_or_else(|| anyhow::anyhow!("same-card stats readback buffer"))?;
-            let mut stats_map: *mut c_void = std::ptr::null_mut();
-            stats_rb.Map(0, None, Some(&mut stats_map))?;
-            std::ptr::write_bytes(stats_map.cast::<u8>(), 0, 16);
-
-            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: 2,
-                        StructureByteStride: 0,
-                        CounterOffsetInBytes: 0,
-                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    },
-                },
-            };
-            let uav_handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_cpu.ptr + 81 * srv_step };
-            device.CreateUnorderedAccessView(Some(&stats_uav), None, Some(&uav_desc), uav_handle);
+            let trust_rb = trust_rb_opt.ok_or_else(|| anyhow::anyhow!("same-card trust readback buffer"))?;
+            let mut trust_map: *mut c_void = std::ptr::null_mut();
+            trust_rb.Map(0, None, Some(&mut trust_map))?;
+            std::ptr::write_bytes(trust_map.cast::<u8>(), 255, trust_rb_desc.Width as usize);
 
             Some(SameCardExtras {
                 bwd_flow_tex,
@@ -2540,10 +2700,14 @@ fn build_fg_resources_with_backs(
                 pyr_ptr: pyr_map.cast::<u8>().cast_const(),
                 pyr_pitch,
                 pyr_dims_coarse,
-                stats_zero,
-                stats_uav,
-                stats_rb,
-                stats_ptr: stats_map.cast::<u32>().cast_const(),
+                trust_raw_tex,
+                trust_tex,
+                rtv_trust_raw,
+                rtv_trust,
+                trust_rb,
+                trust_ptr: trust_map.cast::<u8>().cast_const(),
+                trust_pitch,
+                trust_dims,
             })
         } else {
             None
@@ -3004,7 +3168,138 @@ unsafe fn record_flow_passes(
     }
 }
 
-/// Records the same-card bidirectional warp draw + fallback stats UAV into `res.backs[back_idx]`.
+/// Computes the smoothed 1/8-res coarse trust map and copies it to `same.trust_rb`.
+unsafe fn record_same_trust_passes(
+    list: &ID3D12GraphicsCommandList,
+    pipes: &FgPipelines,
+    res: &IgpuResources,
+    srv_step: usize,
+    rtv_step: usize,
+    parity: usize,
+    has_prev: bool,
+    hud_rect: [u32; 4],
+) {
+    if !has_prev {
+        return;
+    }
+    let (Some(hier), Some(same)) = (&pipes.hier, &res.same) else {
+        return;
+    };
+    let (Some(trust_root), Some(map_pso), Some(blur_pso)) =
+        (&hier.trust_root, &hier.trust_map_pso, &hier.trust_blur_pso)
+    else {
+        return;
+    };
+    // SAFETY: valid shader-visible SRV and RTV descriptor heaps on primary device.
+    let (srv_start, rtv_start) = unsafe {
+        (
+            res.srv_heap.GetGPUDescriptorHandleForHeapStart(),
+            res.rtv_heap.GetCPUDescriptorHandleForHeapStart(),
+        )
+    };
+    let srv_at = |slot: usize| D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: srv_start.ptr + (slot * srv_step) as u64,
+    };
+    let rtv_at = |slot: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: rtv_start.ptr + slot * rtv_step,
+    };
+    let (tw, th) = same.trust_dims;
+    let hud_x1 = if hud_rect[2] > 0 {
+        (hud_rect[2] + 4) as f32 / res.width as f32
+    } else {
+        0.0
+    };
+    let hud_y1 = if hud_rect[3] > 0 {
+        (hud_rect[3] + 4) as f32 / res.height as f32
+    } else {
+        0.0
+    };
+    let c = [
+        hud_x1,
+        hud_y1,
+        1.0f32 / res.flow_w as f32,
+        1.0f32 / res.flow_h as f32,
+        MAX_FLOW_UV_X,
+        MAX_FLOW_UV_Y,
+        res.width as f32,
+        res.height as f32,
+        1.0f32 / tw as f32,
+        1.0f32 / th as f32,
+        0.0,
+        0.0,
+    ];
+    // SAFETY: caller ensures open list and resources initialized in `PIXEL_SHADER_RESOURCE`.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(res.srv_heap.clone())]);
+        list.SetGraphicsRootSignature(trust_root);
+        list.SetGraphicsRoot32BitConstants(0, 12, c.as_ptr().cast(), 0);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        );
+        set_viewport_scissor(list, tw, th);
+
+        list.ResourceBarrier(&[transition(
+            &same.trust_raw_tex,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        )]);
+        let rtv_raw = rtv_at(same.rtv_trust_raw);
+        list.OMSetRenderTargets(1, Some(&rtv_raw), false, None);
+        list.SetPipelineState(map_pso);
+        list.SetGraphicsRootDescriptorTable(1, srv_at(73 + parity * 5));
+        list.DrawInstanced(3, 1, 0, 0);
+        list.ResourceBarrier(&[transition(
+            &same.trust_raw_tex,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
+
+        list.ResourceBarrier(&[transition(
+            &same.trust_tex,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        )]);
+        let rtv_blur = rtv_at(same.rtv_trust);
+        list.OMSetRenderTargets(1, Some(&rtv_blur), false, None);
+        list.SetPipelineState(blur_pso);
+        list.SetGraphicsRootDescriptorTable(1, srv_at(83));
+        list.DrawInstanced(3, 1, 0, 0);
+        list.ResourceBarrier(&[transition(
+            &same.trust_tex,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        let dst_t = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&same.trust_rb),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8_UNORM,
+                        Width: tw,
+                        Height: th,
+                        Depth: 1,
+                        RowPitch: same.trust_pitch,
+                    },
+                },
+            },
+        };
+        let src_t = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&same.trust_tex),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&dst_t, 0, 0, 0, &src_t, None);
+        list.ResourceBarrier(&[transition(
+            &same.trust_tex,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+}
+
+/// Records the same-card bidirectional warp draw sampling smoothed 1/8-res `trust_tex`.
 unsafe fn record_same_warp_draw(
     list: &ID3D12GraphicsCommandList,
     pipes: &FgPipelines,
@@ -3019,7 +3314,7 @@ unsafe fn record_same_warp_draw(
     debug_mode: bool,
     repeat_frame: bool,
 ) {
-    let (Some(hier), Some(same)) = (&pipes.hier, &res.same) else {
+    let Some(hier) = &pipes.hier else {
         unsafe { record_warp_draw(list, pipes, res, srv_step, rtv_step, parity, back_idx, t, hud_rect, hierarchical); }
         return;
     };
@@ -3027,20 +3322,12 @@ unsafe fn record_same_warp_draw(
         unsafe { record_warp_draw(list, pipes, res, srv_step, rtv_step, parity, back_idx, t, hud_rect, hierarchical); }
         return;
     };
-    // SAFETY: caller ensures open list, `backs[back_idx]` in `RENDER_TARGET`, and `same.stats_uav` in `COMMON`.
+    if res.same.is_none() {
+        unsafe { record_warp_draw(list, pipes, res, srv_step, rtv_step, parity, back_idx, t, hud_rect, hierarchical); }
+        return;
+    }
+    // SAFETY: caller ensures open list and `backs[back_idx]` in `RENDER_TARGET`.
     unsafe {
-        list.ResourceBarrier(&[transition(
-            &same.stats_uav,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        )]);
-        list.CopyBufferRegion(&same.stats_uav, 0, &same.stats_zero, 0, 8);
-        list.ResourceBarrier(&[transition(
-            &same.stats_uav,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
-
         let mut rtv = res.rtv_heap.GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += (1 + back_idx) * rtv_step;
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -3074,30 +3361,14 @@ unsafe fn record_same_warp_draw(
         list.SetGraphicsRoot32BitConstants(0, 12, c.as_ptr().cast(), 0);
         let srv_start = res.srv_heap.GetGPUDescriptorHandleForHeapStart();
         let srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: srv_start.ptr + ((73 + parity * 4) * srv_step) as u64,
-        };
-        let uav_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: srv_start.ptr + (81 * srv_step) as u64,
+            ptr: srv_start.ptr + ((73 + parity * 5) * srv_step) as u64,
         };
         list.SetGraphicsRootDescriptorTable(1, srv_gpu);
-        list.SetGraphicsRootDescriptorTable(2, uav_gpu);
         list.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         );
         set_viewport_scissor(list, res.width, res.height);
         list.DrawInstanced(3, 1, 0, 0);
-
-        list.ResourceBarrier(&[transition(
-            &same.stats_uav,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
-        list.CopyBufferRegion(&same.stats_rb, 0, &same.stats_uav, 0, 8);
-        list.ResourceBarrier(&[transition(
-            &same.stats_uav,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_COMMON,
-        )]);
     }
 }
 
@@ -3227,7 +3498,7 @@ impl IgpuWorker {
                 disp_frames: 0,
                 fast_px: fast_motion_px(),
                 min_fps: min_fps_floor(),
-                low_fps_paused: false,
+                low_fps: LowFpsGuard::new(),
                 real_frames: 0,
                 motion_px: 0.0,
                 fast_skipped: 0,
@@ -3413,13 +3684,7 @@ impl IgpuWorker {
             };
             let live_min_fps = effective_min_fps(self.min_fps);
             let base_fps = 1.0 / ewma_dt.as_secs_f64().max(1e-4);
-            let low_fps = update_low_fps_pause(
-                &mut self.low_fps_paused,
-                base_fps,
-                live_min_fps,
-                self.real_frames,
-                "iGPU FG",
-            );
+            let low_fps = self.low_fps.update(base_fps, live_min_fps, self.real_frames, now, "iGPU FG");
             let step_wait = (ewma_dt / multiplier).min(Duration::from_millis(140));
             // A fast camera turn: the real frame alone (see `fast_motion_px`).
             let fast = self.fast_px > 0.0 && self.motion_px > self.fast_px;
@@ -3913,15 +4178,21 @@ struct SameCardWorker {
     debug_view: bool,
     motion_px: f32,
     fast_paused: bool,
-    low_fps_paused: bool,
+    low_fps: LowFpsGuard,
     real_frames: u64,
     prev_coarse_luma: Vec<u8>,
     scene_cut: bool,
     last_fallback_ratio: f64,
+    whole_repeat: bool,
+    good_trust_streak: u32,
     last_present_at: Option<Instant>,
+    last_active_present_at: Option<Instant>,
     pace_sum_ms: f64,
     pace_worst_ms: f64,
     pace_count: u32,
+    active_pace_sum_ms: f64,
+    active_pace_worst_ms: f64,
+    active_pace_count: u32,
     fast_skipped: u32,
     fast_made: u32,
     fast_log: Instant,
@@ -3930,9 +4201,32 @@ struct SameCardWorker {
     cost_flow_ms: f64,
     cost_interp_ms: f64,
     cost_present_ms: f64,
-    cost_fallback_px: u64,
-    cost_sampled_px: u64,
+    cost_fallback_sum: f64,
     cost_repeated: u32,
+}
+
+fn read_trust_fallback_ratio(res: &IgpuResources) -> f64 {
+    let Some(same) = &res.same else {
+        return 0.0;
+    };
+    let (tw, th) = same.trust_dims;
+    let total = (tw as usize) * (th as usize);
+    if total == 0 {
+        return 0.0;
+    }
+    let mut untrusted = 0usize;
+    // SAFETY: `trust_ptr` is mapped for `trust_rb` and `execute_and_wait` completed.
+    unsafe {
+        for y in 0..th as usize {
+            let row = same.trust_ptr.add(y * same.trust_pitch as usize);
+            for x in 0..tw as usize {
+                if *row.add(x) < 128 {
+                    untrusted += 1;
+                }
+            }
+        }
+    }
+    untrusted as f64 / total as f64
 }
 
 fn read_coarse_luma(res: &IgpuResources) -> Vec<u8> {
@@ -4050,15 +4344,21 @@ impl SameCardWorker {
                 debug_view: debug_view_enabled(),
                 motion_px: 0.0,
                 fast_paused: false,
-                low_fps_paused: false,
+                low_fps: LowFpsGuard::new(),
                 real_frames: 0,
                 prev_coarse_luma: Vec::new(),
                 scene_cut: false,
                 last_fallback_ratio: 0.0,
+                whole_repeat: false,
+                good_trust_streak: 0,
                 last_present_at: None,
+                last_active_present_at: None,
                 pace_sum_ms: 0.0,
                 pace_worst_ms: 0.0,
                 pace_count: 0,
+                active_pace_sum_ms: 0.0,
+                active_pace_worst_ms: 0.0,
+                active_pace_count: 0,
                 fast_skipped: 0,
                 fast_made: 0,
                 fast_log: now,
@@ -4067,8 +4367,7 @@ impl SameCardWorker {
                 cost_flow_ms: 0.0,
                 cost_interp_ms: 0.0,
                 cost_present_ms: 0.0,
-                cost_fallback_px: 0,
-                cost_sampled_px: 0,
+                cost_fallback_sum: 0.0,
                 cost_repeated: 0,
             })
         }
@@ -4117,7 +4416,10 @@ impl SameCardWorker {
         self.prev_coarse_luma.clear();
         self.scene_cut = false;
         self.last_fallback_ratio = 0.0;
+        self.whole_repeat = false;
+        self.good_trust_streak = 0;
         self.last_present_at = None;
+        self.last_active_present_at = None;
         Ok(())
     }
 
@@ -4144,6 +4446,16 @@ impl SameCardWorker {
                 self.has_prev,
                 self.hierarchical,
             );
+            record_same_trust_passes(
+                &self.list,
+                &self.pipes,
+                &self.res,
+                self.srv_step,
+                self.rtv_step,
+                self.parity,
+                self.has_prev,
+                job.hud_rect,
+            );
             if let Some(t) = &self.timer {
                 self.list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                 self.list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &t.rb, 0);
@@ -4164,13 +4476,38 @@ impl SameCardWorker {
                 let luma_diff = mean_abs_luma_diff(&self.prev_coarse_luma, &luma);
                 self.scene_cut = !self.prev_coarse_luma.is_empty() && luma_diff > 0.22;
                 self.prev_coarse_luma = luma;
+                self.last_fallback_ratio = read_trust_fallback_ratio(&self.res);
+                if self.scene_cut || self.last_fallback_ratio > 0.36 {
+                    self.whole_repeat = true;
+                    self.good_trust_streak = 0;
+                } else if self.whole_repeat {
+                    if self.last_fallback_ratio < 0.24 {
+                        self.good_trust_streak += 1;
+                        if self.good_trust_streak >= 2 {
+                            self.whole_repeat = false;
+                            self.good_trust_streak = 0;
+                        }
+                    } else {
+                        self.good_trust_streak = 0;
+                    }
+                }
             }
         } else {
             self.scene_cut = false;
+            self.last_fallback_ratio = 0.0;
+            self.whole_repeat = false;
+            self.good_trust_streak = 0;
         }
     }
 
-    fn present_frame(&mut self, t: f32, hud_rect: [u32; 4], is_in_between: bool, repeat_frame: bool) {
+    fn present_frame(
+        &mut self,
+        t: f32,
+        hud_rect: [u32; 4],
+        is_in_between: bool,
+        repeat_frame: bool,
+        is_active: bool,
+    ) {
         // SAFETY: valid swapchain backbuffer and warp pipeline on primary device.
         unsafe {
             let idx = self.swap_chain.GetCurrentBackBufferIndex() as usize;
@@ -4218,15 +4555,7 @@ impl SameCardWorker {
             if let Some(timer) = &self.timer {
                 self.cost_interp_ms += timer.read_ms(2);
             }
-            if let Some(same) = &self.res.same {
-                // SAFETY: `stats_ptr` is mapped for `stats_rb` and `execute_and_wait` completed.
-                let (fb, total) = unsafe { (*same.stats_ptr, *same.stats_ptr.add(1)) };
-                if total > 0 {
-                    self.cost_fallback_px += u64::from(fb);
-                    self.cost_sampled_px += u64::from(total);
-                    self.last_fallback_ratio = f64::from(fb) / f64::from(total);
-                }
-            }
+            self.cost_fallback_sum += self.last_fallback_ratio;
         }
         let p0 = Instant::now();
         // SAFETY: valid flip-model DXGI swapchain; sync interval 1 prevents tearing.
@@ -4243,6 +4572,19 @@ impl SameCardWorker {
                 self.pace_count += 1;
             }
             self.last_present_at = Some(now);
+            if is_active {
+                if let Some(prev_act) = self.last_active_present_at {
+                    let gap_ms = now.duration_since(prev_act).as_secs_f64() * 1000.0;
+                    self.active_pace_sum_ms += gap_ms;
+                    if gap_ms > self.active_pace_worst_ms {
+                        self.active_pace_worst_ms = gap_ms;
+                    }
+                    self.active_pace_count += 1;
+                }
+                self.last_active_present_at = Some(now);
+            } else {
+                self.last_active_present_at = None;
+            }
             if is_in_between {
                 self.cost_present_ms += pres_ms;
                 if repeat_frame {
@@ -4278,8 +4620,8 @@ impl SameCardWorker {
                 0.0
             };
             let pace_worst = self.pace_worst_ms;
-            let fb_pct = if self.cost_sampled_px > 0 {
-                100.0 * self.cost_fallback_px as f64 / self.cost_sampled_px as f64
+            let fb_pct = if self.cost_in_between > 0 {
+                100.0 * self.cost_fallback_sum / denom
             } else {
                 0.0
             };
@@ -4287,7 +4629,15 @@ impl SameCardWorker {
             tracing::info!(
                 "same-card FG: {n_per_sec:.1} in-between frames a second, GPU {total_x:.1} ms per in-between frame (flow {flow_a:.1}, interpolate {interp_b:.1}, present {present_c:.1})"
             );
-            tracing::info!("same-card FG pacing: avg {pace_avg:.1} ms, worst {pace_worst:.1} ms");
+            if self.active_pace_count > 0 {
+                let act_avg = self.active_pace_sum_ms / f64::from(self.active_pace_count);
+                let act_worst = self.active_pace_worst_ms;
+                tracing::info!(
+                    "same-card FG pacing: active avg {act_avg:.1} ms, worst {act_worst:.1} ms (overall avg {pace_avg:.1} ms, worst {pace_worst:.1} ms)"
+                );
+            } else {
+                tracing::info!("same-card FG pacing: paused/off (overall avg {pace_avg:.1} ms, worst {pace_worst:.1} ms)");
+            }
             tracing::info!("same-card FG: {fb_pct:.1} % of pixels fell back, {repeated} frames repeated");
             self.cost_in_between = 0;
             self.cost_flow_ms = 0.0;
@@ -4296,8 +4646,10 @@ impl SameCardWorker {
             self.pace_sum_ms = 0.0;
             self.pace_worst_ms = 0.0;
             self.pace_count = 0;
-            self.cost_fallback_px = 0;
-            self.cost_sampled_px = 0;
+            self.active_pace_sum_ms = 0.0;
+            self.active_pace_worst_ms = 0.0;
+            self.active_pace_count = 0;
+            self.cost_fallback_sum = 0.0;
             self.cost_repeated = 0;
             self.cost_log = now;
         }
@@ -4350,7 +4702,7 @@ impl SameCardWorker {
             self.copy_and_estimate_flow(&job, completed_slots);
 
             if !self.has_prev {
-                self.present_frame(1.0, hud_rect, false, false);
+                self.present_frame(1.0, hud_rect, false, false, false);
                 self.has_prev = true;
                 continue;
             }
@@ -4361,13 +4713,7 @@ impl SameCardWorker {
             };
             let live_min_fps = effective_min_fps(self.min_fps);
             let base_fps = 1.0 / ewma_dt.as_secs_f64().max(1e-4);
-            let _ = update_low_fps_pause(
-                &mut self.low_fps_paused,
-                base_fps,
-                live_min_fps,
-                self.real_frames,
-                "same-card FG",
-            );
+            let low_fps = self.low_fps.update(base_fps, live_min_fps, self.real_frames, now, "same-card FG");
             if self.fast_px > 0.0 {
                 if !self.fast_paused && self.motion_px > self.fast_px {
                     self.fast_paused = true;
@@ -4380,7 +4726,7 @@ impl SameCardWorker {
             if multiplier > 1 {
                 if self.fast_paused {
                     self.fast_skipped += 1;
-                } else if !self.low_fps_paused {
+                } else if !low_fps {
                     self.fast_made += 1;
                 }
             }
@@ -4399,28 +4745,26 @@ impl SameCardWorker {
                 self.fast_log = Instant::now();
             }
 
-            if multiplier <= 1 || self.fast_paused || self.low_fps_paused {
-                let repeat_tint = multiplier > 1 && (self.fast_paused || self.low_fps_paused);
+            if multiplier <= 1 || self.fast_paused || low_fps {
+                let repeat_tint = multiplier > 1 && (self.fast_paused || low_fps);
                 if repeat_tint {
                     self.cost_repeated += multiplier - 1;
                 }
-                self.present_frame(1.0, hud_rect, false, repeat_tint);
+                self.present_frame(1.0, hud_rect, false, repeat_tint, false);
                 continue;
             }
 
             let slot_dt = (ewma_dt / multiplier).min(Duration::from_millis(140));
-            let repeat_whole = self.scene_cut || self.last_fallback_ratio > 0.65;
-            if repeat_whole {
-                self.last_fallback_ratio = 0.0;
-            }
+            let repeat_whole = self.whole_repeat;
+            let active = !repeat_whole;
             for step in 1..multiplier {
                 let t = step as f32 / multiplier as f32;
-                self.present_frame(t, hud_rect, true, repeat_whole);
+                self.present_frame(t, hud_rect, true, repeat_whole, active);
                 if wait_until_slot(shared, self.last_present_at, slot_dt) {
                     break;
                 }
             }
-            self.present_frame(1.0, hud_rect, false, false);
+            self.present_frame(1.0, hud_rect, false, false, active);
         }
         // SAFETY: close worker wait event after loop exits.
         unsafe {
@@ -4465,13 +4809,19 @@ mod tests {
         assert_eq!(effective_min_fps(12.0), 12.0);
         assert_eq!(effective_min_fps(15.0), 15.0);
         read_live("");
-        let mut paused = false;
-        assert!(!update_low_fps_pause(&mut paused, 9.0, 12.0, 3, "test"));
-        assert!(update_low_fps_pause(&mut paused, 11.0, 12.0, 8, "test"));
-        assert!(update_low_fps_pause(&mut paused, 12.5, 12.0, 9, "test"));
-        assert!(!update_low_fps_pause(&mut paused, 13.5, 12.0, 10, "test"));
-        assert!(update_low_fps_pause(&mut paused, 10.0, 12.0, 11, "test"));
-        assert!(!update_low_fps_pause(&mut paused, 10.0, 0.0, 12, "test"));
+        let mut guard = LowFpsGuard::new();
+        let t0 = Instant::now();
+        assert!(!guard.update(9.0, 12.0, 3, t0, "test"));
+        assert!(!guard.update(11.0, 12.0, 8, t0, "test"));
+        assert!(!guard.update(11.0, 12.0, 9, t0 + Duration::from_millis(900), "test"));
+        assert!(guard.update(11.0, 12.0, 10, t0 + Duration::from_millis(1050), "test"));
+        assert!(guard.update(14.5, 12.0, 11, t0 + Duration::from_secs(5), "test")); // <= 12+3 stays paused
+        assert!(guard.update(15.5, 12.0, 12, t0 + Duration::from_secs(5), "test")); // starts 2s hold
+        assert!(guard.update(15.5, 12.0, 13, t0 + Duration::from_millis(6500), "test")); // < 2s
+        assert!(!guard.update(15.5, 12.0, 14, t0 + Duration::from_millis(7100), "test")); // > 2s resumes
+        assert!(guard.update(10.0, 12.0, 15, t0 + Duration::from_secs(8), "test") == false);
+        assert!(guard.update(10.0, 12.0, 16, t0 + Duration::from_millis(9100), "test"));
+        assert!(!guard.update(10.0, 0.0, 17, t0 + Duration::from_millis(9200), "test"));
         let (est_flow, est_warp) = estimate_uhd630_budget_ms(1280, 720, true);
         assert!(est_flow <= 8.0, "estimated flow {est_flow:.2} ms > 8 ms");
         assert!(est_warp <= 4.0, "estimated warp {est_warp:.2} ms > 4 ms");
@@ -4494,6 +4844,9 @@ mod tests {
             ("smooth_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), s!("ps_5_1")),
             ("new_warp_vs", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("vs"), s!("vs_5_1")),
             ("new_warp_ps", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), s!("ps_5_1")),
+            ("same_trust_vs", TRUST_SAME_HLSL, s!("same_trust"), s!("vs"), s!("vs_5_1")),
+            ("trust_map_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("trust_map_ps"), s!("ps_5_1")),
+            ("trust_blur_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("trust_blur_ps"), s!("ps_5_1")),
             ("same_warp_vs", WARP_SAME_HLSL, s!("same_warp"), s!("vs"), s!("vs_5_1")),
             ("same_warp_ps", WARP_SAME_HLSL, s!("same_warp"), s!("warp_same_ps"), s!("ps_5_1")),
         ];
@@ -5307,6 +5660,7 @@ mod tests {
                 record_copy_from_ring(&fg_list, &ring[idx], curr_tex);
                 fg_list.EndQuery(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 record_flow_passes(&fg_list, &pipes, &res, srv_step, rtv_step, parity, has_prev, true);
+                record_same_trust_passes(&fg_list, &pipes, &res, srv_step, rtv_step, parity, has_prev, [0; 4]);
                 fg_list.EndQuery(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
                 fg_list.ResolveQueryData(&timer.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &timer.rb, 0);
                 fg_list.Close().unwrap();
@@ -5370,12 +5724,12 @@ mod tests {
             let mut got = vec![0u8; pitch as usize * h as usize];
             std::ptr::copy_nonoverlapping(rb_ptr.cast::<u8>(), got.as_mut_ptr(), got.len());
             let psnr = psnr_region(&got, &gt, pitch, 32, 16, w - 32, h - 16);
-            let stats_ptr = res.same.as_ref().expect("same-card extras present").stats_ptr;
-            let (fell_back, sampled) = (*stats_ptr, *stats_ptr.add(1));
+            let fb_ratio = read_trust_fallback_ratio(&res);
             eprintln!(
-                "Same-card FG test on {name}: flow_gpu={flow_gpu_ms:.2}ms interp_gpu={interp_gpu_ms:.2}ms PSNR={psnr:.2}dB fell_back={fell_back}/{sampled}"
+                "Same-card FG test on {name}: flow+trust_gpu={flow_gpu_ms:.2}ms interp_gpu={interp_gpu_ms:.2}ms PSNR={psnr:.2}dB fell_back={:.2}%",
+                fb_ratio * 100.0
             );
-            assert!(sampled > 0, "expected same-card trust telemetry sampled blocks > 0");
+            assert!(fb_ratio < 0.25, "unexpected high fallback on clean shifted test: {:.1}%", fb_ratio * 100.0);
             assert!(flow_gpu_ms > 0.0 && flow_gpu_ms < 50.0, "unexpected flow_gpu_ms: {flow_gpu_ms}");
             assert!(interp_gpu_ms > 0.0 && interp_gpu_ms < 50.0, "unexpected interp_gpu_ms: {interp_gpu_ms}");
             assert!(psnr > 30.0, "unexpected low PSNR on same-card warp: {psnr:.2} dB");
