@@ -13421,6 +13421,9 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            // Match CoolFox's proven direct-present path: diagnostic HUD/banner drawing
+            // must not add another GPU copy/composite pass to normal release frames.
+            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             let hud_rect = p.panel.rect().unwrap_or([0; 4]);
             #[cfg(not(feature = "diagnostics"))]
