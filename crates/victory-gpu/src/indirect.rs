@@ -395,7 +395,7 @@ fn make_shader_for(device: &ID3D12Device, source: &str, name: &str) -> windows::
             None,
             None,
             s!("main"),
-            s!("cs_5_1"),
+            s!("cs_5_0"),
             0,
             0,
             &mut code,
@@ -1066,7 +1066,7 @@ void main() {
                 None,
                 None,
                 s!("main"),
-                s!("cs_5_1"),
+                s!("cs_5_0"),
                 0,
                 0,
                 &mut code,
@@ -4106,7 +4106,7 @@ void work() {
                 compile(DRAW, s!("first"), s!("ps_5_1")).ok()?,
                 compile(DRAW, s!("second"), s!("ps_5_1")).ok()?,
             ];
-            let cs = compile(WORK, s!("work"), s!("cs_5_1")).ok()?;
+            let cs = compile(WORK, s!("work"), s!("cs_5_0")).ok()?;
             // SAFETY: plain object creation on a device of our own; the
             // views are made in heaps that live as long as the rig.
             unsafe {
