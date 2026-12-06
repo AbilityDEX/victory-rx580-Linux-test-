@@ -5591,8 +5591,7 @@ impl State {
         }
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
+    /// Runs a mesh dispatch with the title's full three-dimensional group count.
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         self.window = None;
         if crate::draw_map::skip_draw() {

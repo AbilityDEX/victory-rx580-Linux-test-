@@ -2110,11 +2110,11 @@ mod state {
         static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 8 {
-            tracing::info!(call = n, x, flags = _flags, indirect = format_args!("{indirect:#x}"), payload = format_args!("{_payload:#x}"), "title DispatchMeshX");
+            tracing::info!(call = n, x, flags = _flags, indirect = %format!("{indirect:#x}"), payload = %format!("{_payload:#x}"), "title DispatchMeshX");
         }
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(indirect = format_args!("{indirect:#x}"), "indirect mesh dispatches dropped"));
+            ONCE.call_once(|| tracing::warn!(indirect = %format!("{indirect:#x}"), "indirect mesh dispatches dropped"));
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
