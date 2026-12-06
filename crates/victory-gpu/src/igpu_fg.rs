@@ -2094,7 +2094,7 @@ fn create_pso_with_vs(
     ps_entry: PCSTR,
     rtv_format: DXGI_FORMAT,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let ps = compile_hlsl(source, name, ps_entry, s!("ps_5_1"))?;
+    let ps = compile_hlsl(source, name, ps_entry, s!("ps_5_0"))?;
     // SAFETY: valid compiled DXBC blobs, root signature, and device.
     unsafe {
         let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
@@ -2128,7 +2128,7 @@ fn create_root_and_vs(
     source: &str,
     name: PCSTR,
 ) -> windows::core::Result<(ID3D12RootSignature, ID3DBlob)> {
-    let vs = compile_hlsl(source, name, s!("vs"), s!("vs_5_1"))?;
+    let vs = compile_hlsl(source, name, s!("vs"), s!("vs_5_0"))?;
     // SAFETY: valid compiled DXBC blob containing embedded root signature.
     let root: ID3D12RootSignature = unsafe {
         let bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
@@ -4952,26 +4952,26 @@ mod tests {
     #[test]
     fn flow_and_warp_shaders_compile() {
         let cases: &[(&str, &str, PCSTR, PCSTR, PCSTR)] = &[
-            ("orig_flow_vs", FLOW_HLSL, s!("igpu_flow"), s!("vs"), s!("vs_5_1")),
-            ("orig_flow_ps", FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), s!("ps_5_1")),
-            ("orig_warp_vs", WARP_HLSL, s!("igpu_warp"), s!("vs"), s!("vs_5_1")),
-            ("orig_warp_ps", WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), s!("ps_5_1")),
-            ("down_vs", DOWN_HLSL, s!("igpu_down"), s!("vs"), s!("vs_5_1")),
-            ("down_rgb_ps", DOWN_HLSL, s!("igpu_down"), s!("down_rgb_ps"), s!("ps_5_1")),
-            ("down_pyr_ps", DOWN_HLSL, s!("igpu_down"), s!("down_pyr_ps"), s!("ps_5_1")),
-            ("hflow_vs", HFLOW_HLSL, s!("igpu_hflow"), s!("vs"), s!("vs_5_1")),
-            ("coarse_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("coarse_ps"), s!("ps_5_1")),
-            ("mid_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("mid_ps"), s!("ps_5_1")),
-            ("fine_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("fine_ps"), s!("ps_5_1")),
-            ("smooth_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), s!("ps_5_1")),
-            ("new_warp_vs", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("vs"), s!("vs_5_1")),
-            ("new_warp_ps", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), s!("ps_5_1")),
-            ("same_trust_vs", TRUST_SAME_HLSL, s!("same_trust"), s!("vs"), s!("vs_5_1")),
-            ("trust_map_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("trust_map_ps"), s!("ps_5_1")),
-            ("trust_blur_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("trust_blur_ps"), s!("ps_5_1")),
-            ("fine_trust_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("fine_trust_ps"), s!("ps_5_1")),
-            ("same_warp_vs", WARP_SAME_HLSL, s!("same_warp"), s!("vs"), s!("vs_5_1")),
-            ("same_warp_ps", WARP_SAME_HLSL, s!("same_warp"), s!("warp_same_ps"), s!("ps_5_1")),
+            ("orig_flow_vs", FLOW_HLSL, s!("igpu_flow"), s!("vs"), s!("vs_5_0")),
+            ("orig_flow_ps", FLOW_HLSL, s!("igpu_flow"), s!("flow_ps"), s!("ps_5_0")),
+            ("orig_warp_vs", WARP_HLSL, s!("igpu_warp"), s!("vs"), s!("vs_5_0")),
+            ("orig_warp_ps", WARP_HLSL, s!("igpu_warp"), s!("warp_ps"), s!("ps_5_0")),
+            ("down_vs", DOWN_HLSL, s!("igpu_down"), s!("vs"), s!("vs_5_0")),
+            ("down_rgb_ps", DOWN_HLSL, s!("igpu_down"), s!("down_rgb_ps"), s!("ps_5_0")),
+            ("down_pyr_ps", DOWN_HLSL, s!("igpu_down"), s!("down_pyr_ps"), s!("ps_5_0")),
+            ("hflow_vs", HFLOW_HLSL, s!("igpu_hflow"), s!("vs"), s!("vs_5_0")),
+            ("coarse_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("coarse_ps"), s!("ps_5_0")),
+            ("mid_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("mid_ps"), s!("ps_5_0")),
+            ("fine_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("fine_ps"), s!("ps_5_0")),
+            ("smooth_ps", HFLOW_HLSL, s!("igpu_hflow"), s!("smooth_ps"), s!("ps_5_0")),
+            ("new_warp_vs", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("vs"), s!("vs_5_0")),
+            ("new_warp_ps", WARP_NEW_HLSL, s!("igpu_warp_new"), s!("warp_ps"), s!("ps_5_0")),
+            ("same_trust_vs", TRUST_SAME_HLSL, s!("same_trust"), s!("vs"), s!("vs_5_0")),
+            ("trust_map_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("trust_map_ps"), s!("ps_5_0")),
+            ("trust_blur_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("trust_blur_ps"), s!("ps_5_0")),
+            ("fine_trust_ps", TRUST_SAME_HLSL, s!("same_trust"), s!("fine_trust_ps"), s!("ps_5_0")),
+            ("same_warp_vs", WARP_SAME_HLSL, s!("same_warp"), s!("vs"), s!("vs_5_0")),
+            ("same_warp_ps", WARP_SAME_HLSL, s!("same_warp"), s!("warp_same_ps"), s!("ps_5_0")),
         ];
         let mut total_ms = 0.0;
         let mut hier_ms = 0.0;
