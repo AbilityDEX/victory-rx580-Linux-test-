@@ -56,9 +56,10 @@ unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out pointer is
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; the out pointers are
     // ours.
-    unsafe {
+    let result = unsafe {
         D3DCompile(
             SOURCE.as_ptr().cast(),
             SOURCE.len(),
@@ -70,8 +71,29 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
             0,
             0,
             &mut code,
-            None,
-        )?;
+            Some(&mut errors as *mut Option<ID3DBlob>),
+        )
+    };
+    if let Err(error) = result {
+        let diagnostic = errors.as_ref().map_or_else(String::new, |blob| {
+            // SAFETY: ID3DBlob owns this byte range for the duration of the
+            // conversion; it is compiler diagnostic text, not a C string.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer().cast::<u8>(),
+                    blob.GetBufferSize(),
+                )
+            };
+            String::from_utf8_lossy(bytes).trim().to_owned()
+        });
+        tracing::warn!(
+            %error,
+            compiler_diagnostics = %diagnostic,
+            entry = ?entry,
+            target = ?target,
+            "D3DCompile rejected display compositor shader"
+        );
+        return Err(error);
     }
     code.ok_or_else(windows::core::Error::empty)
 }
