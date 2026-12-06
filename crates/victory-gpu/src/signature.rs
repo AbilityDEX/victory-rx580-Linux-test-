@@ -7,6 +7,18 @@ use crate::object::{
 };
 use crate::resource::PAGEABLE_IIDS;
 
+const XBOX_DISPATCH_MESH_ARGUMENT: u32 = 107;
+const PC_DISPATCH_MESH_ARGUMENT: u32 = 10;
+
+/// Translate console-only indirect argument types to their PC D3D12 values.
+fn normalize_argument_types(arguments: &mut [[u32; 4]]) {
+    for argument in arguments {
+        if argument[0] == XBOX_DISPATCH_MESH_ARGUMENT {
+            argument[0] = PC_DISPATCH_MESH_ARGUMENT;
+        }
+    }
+}
+
 const SIGNATURE_IIDS: [Iid; 4] = [
     guid(
         0xc36a797c,
@@ -56,15 +68,8 @@ pub(crate) extern "system" fn create(
         // SAFETY: the title passes `count` argument descriptions.
         unsafe { std::slice::from_raw_parts(desc.arguments, desc.count as usize) }.to_vec()
     };
-    // Xbox D3D12.X uses 107 for indirect DispatchMesh. The PC D3D12
-    // command-signature enum uses 10 for the same operation. Normalize it
-    // before ExecuteIndirect sees the signature; otherwise kind 107 is
-    // rejected by the renderer's supported-kind checks.
-    for argument in &mut arguments {
-        if argument[0] == 107 {
-            argument[0] = 10;
-        }
-    }
+    // Xbox D3D12.X's indirect DispatchMesh type is not the PC enum value.
+    normalize_argument_types(&mut arguments);
     tracing::debug!(stride = desc.stride, ?arguments, "command signature");
     let signature = Box::new(Signature {
         object: Object::new(&FUNCTIONS),
@@ -146,11 +151,7 @@ mod tests {
     #[test]
     fn xbox_indirect_mesh_argument_is_normalized_to_pc_dispatch_mesh() {
         let mut arguments = [[107u32, 12, 0x1234, 0x5678]];
-        for argument in &mut arguments {
-            if argument[0] == 107 {
-                argument[0] = 10;
-            }
-        }
+        normalize_argument_types(&mut arguments);
         assert_eq!(arguments, [[10, 12, 0x1234, 0x5678]]);
     }
 
