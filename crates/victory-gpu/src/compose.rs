@@ -150,17 +150,24 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
-        );
+        let vs = compile(s!("vs"), s!("vs_5_1")).map_err(|e| {
+            tracing::warn!(error = %e, hresult = format_args!("{:#010x}", e.code().0 as u32), "display compositor vertex shader compilation failed");
+            e
+        })?;
+        let ps = compile(s!("ps"), s!("ps_5_1")).map_err(|e| {
+            tracing::warn!(error = %e, hresult = format_args!("{:#010x}", e.code().0 as u32), "display compositor pixel shader compilation failed");
+            e
+        })?;
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
             let bytes = |b: &ID3DBlob| {
                 std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
             };
             let device = &host.device;
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs)).map_err(|e| {
+                tracing::warn!(error = %e, hresult = format_args!("{:#010x}", e.code().0 as u32), "display compositor root-signature creation failed");
+                e
+            })?;
             let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
                 pShaderBytecode: b.GetBufferPointer(),
                 BytecodeLength: b.GetBufferSize(),
@@ -200,7 +207,10 @@ impl Composer {
                 ..Default::default()
             };
             desc.RTVFormats[0] = format;
-            let pso = device.CreateGraphicsPipelineState(&desc)?;
+            let pso = device.CreateGraphicsPipelineState(&desc).map_err(|e| {
+                tracing::warn!(error = %e, hresult = format_args!("{:#010x}", e.code().0 as u32), "display compositor graphics-pipeline creation failed");
+                e
+            })?;
             Ok(Composer {
                 root,
                 pso,
