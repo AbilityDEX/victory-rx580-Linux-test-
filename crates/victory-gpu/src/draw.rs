@@ -5593,7 +5593,7 @@ impl State {
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         self.window = None;
         if crate::draw_map::skip_draw() {
             return;
@@ -5629,13 +5629,19 @@ impl State {
                     }
                     // (The host takes 65,535 groups in a dimension: more is
                     // undefined there.)
-                    if x > 65_535 {
-                        once!(x, "a mesh dispatch of more groups than the host takes: cut");
+                    if x > 65_535 || y > 65_535 || z > 65_535 {
+                        once!((x, y, z), "a mesh dispatch dimension exceeds the host limit of 65,535");
                     }
                     // SAFETY: an open list with everything set.
                     let q = crate::draw_map::query_begin(&list.list);
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    unsafe {
+                        l6.DispatchMesh(
+                            x.min(65_535),
+                            y.min(65_535),
+                            z.min(65_535),
+                        )
+                    };
                     crate::draw_map::query_end(&list.list, q);
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
@@ -5644,7 +5650,9 @@ impl State {
                         self.record_draw_map(
                             "mesh",
                             crate::pipeline::host_pipeline(self.pipeline as This),
-                            u64::from(x.min(65_535)),
+                            u64::from(x.min(65_535))
+                                .saturating_mul(u64::from(y.min(65_535)))
+                                .saturating_mul(u64::from(z.min(65_535))),
                             0,
                             0,
                             false,
