@@ -88,7 +88,32 @@ impl Pending {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                let elapsed_ms = began.elapsed().as_millis() as u64;
+                super::library::note_time(&self.key, elapsed_ms);
+                let stage_summary: Vec<String> = self
+                    .shaders
+                    .iter()
+                    .map(|s| format!("{}:{}", s.stage, s.hash))
+                    .collect();
+                match &made {
+                    Some(pipeline) => tracing::info!(
+                        key = %self.key,
+                        stages = ?stage_summary,
+                        elapsed_ms,
+                        compute = pipeline.compute,
+                        mesh = pipeline.mesh,
+                        mesh_emulated = pipeline.mesh_emu.is_some(),
+                        screen_pass = self.screen,
+                        "host pipeline ready"
+                    ),
+                    None => tracing::warn!(
+                        key = %self.key,
+                        stages = ?stage_summary,
+                        elapsed_ms,
+                        screen_pass = self.screen,
+                        "host pipeline unavailable after build"
+                    ),
+                }
                 made
             };
             let _ = self.made.set(made);

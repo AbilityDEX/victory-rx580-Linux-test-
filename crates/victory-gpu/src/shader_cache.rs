@@ -154,7 +154,7 @@ impl ShaderPack {
         let file_len = reader.metadata()?.len();
 
         #[cfg(windows)]
-        let mapped = MappedRead::open(&path);
+        let mut mapped = MappedRead::open(&path);
 
         let mut index = HashMap::new();
         let mut valid_end = 0u64;
@@ -202,10 +202,26 @@ impl ShaderPack {
             valid_end = at;
         }
 
-        let eof = file_len.max(valid_end);
+        // A previous process may have been interrupted halfway through an
+        // append. The reader stops at that first incomplete record; appending
+        // after it would make every later record permanently unreachable on
+        // the next startup. Remove only the invalid tail before accepting new
+        // writes. On Windows, release the read-only mapping before truncating.
+        if valid_end < file_len {
+            #[cfg(windows)]
+            drop(mapped.take());
+            writer_file.set_len(valid_end)?;
+            tracing::warn!(
+                discarded_bytes = file_len - valid_end,
+                valid_bytes = valid_end,
+                "truncated incomplete tail of packed shader cache"
+            );
+        }
+        let eof = valid_end;
         tracing::info!(
             entries = index.len(),
-            bytes = file_len,
+            bytes = eof,
+            discarded_bytes = file_len - eof,
             "packed shader cache ready"
         );
         Ok(Self {
@@ -1074,6 +1090,40 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    #[test]
+    fn packed_cache_truncates_torn_tail_before_appending() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = [0x31; 32];
+        let key_b = [0x72; 32];
+
+        let pack = ShaderPack::open(dir.path()).unwrap();
+        pack.put(key_a, b"first payload");
+        drop(pack);
+
+        let path = dir.path().join(PACK_FILE);
+        let good_len = std::fs::metadata(&path).unwrap().len();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee])
+            .unwrap();
+
+        let pack = ShaderPack::open(dir.path()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len);
+        assert!(pack.index.read().unwrap().contains_key(&key_a));
+        assert_eq!(pack.index.read().unwrap().len(), 1);
+
+        pack.put(key_b, b"second payload");
+        drop(pack);
+
+        let reopened = ShaderPack::open(dir.path()).unwrap();
+        let index = reopened.index.read().unwrap();
+        assert!(index.contains_key(&key_a));
+        assert!(index.contains_key(&key_b));
+        assert_eq!(index.len(), 2);
     }
 
     #[test]

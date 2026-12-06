@@ -738,6 +738,23 @@ impl HostPipeline {
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
+
+        // Record the exact shader-stage mix for every pipeline that reaches
+        // host creation. This distinguishes UI raster pipelines from the
+        // title's mesh/world pipelines and makes unsupported stages visible.
+        let stage_summary: Vec<String> = shaders
+            .iter()
+            .map(|s| format!("{}:{}", s.stage, s.hash))
+            .collect();
+        tracing::info!(
+            key_stages = ?stage_summary,
+            graphics_state = g.is_some(),
+            screen_pass = g.is_some_and(GraphicsState::screen_pass),
+            input_elements = g.map_or(0, |state| state.inputs.len()),
+            render_targets = g.map_or(0, |state| state.targets.NumRenderTargets),
+            "host pipeline build requested"
+        );
+
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
             _ => None,
@@ -747,6 +764,16 @@ impl HostPipeline {
                 .iter()
                 .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
         {
+            let unsupported: Vec<&str> = shaders
+                .iter()
+                .filter(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+                .map(|s| s.stage)
+                .collect();
+            tracing::warn!(
+                unsupported_stages = ?unsupported,
+                shaders = ?shaders,
+                "host pipeline rejected because a shader stage has no host lowering"
+            );
             return refuse(
                 "only vertex, mesh, pixel and compute stages are translated",
                 shaders,
