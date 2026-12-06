@@ -1,0 +1,356 @@
+=== LATEST LOG ===
+/home/deck/.local/share/Steam/steamapps/compatdata/2422988101/pfx/drive_c/users/steamuser/AppData/Local/OldWolf/logs/victory_simo_203401/run.log
+
+=== RENDERING AND DESCRIPTOR ERRORS ===
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+[0m title indirect mesh execution 
+
+=== LATEST LOG END ===
+[2m=
+[0mSome("0x4fd2bf54") 
+[3mcounted
+[2m=
+[0mfalse
+[2m2026-12-06T20:39:15.945432Z
+[0m 
+[32m INFO
+[0m 
+[2mvictory_gpu::list
+[2m:
+[0m title indirect mesh execution 
+[3mstride
+[2m=
+[0m12 
+[3mmax
+[2m=
+[0m1 
+[3maddress
+[2m=
+[0mSome("0x19e690400") 
+[3mcounted
+[2m=
+[0mfalse
+[2m2026-12-06T20:39:15.946566Z
+[0m 
+[32m INFO
+[0m 
+[2mvictory_gpu::list
+[2m:
+[0m title indirect mesh execution 
+[3mstride
+[2m=
+[0m12 
+[3mmax
+[2m=
+[0m1 
+[3maddress
+[2m=
+[0mSome("0x19e690c40") 
+[3mcounted
+[2m=
+[0mfalse
+[2m2026-12-06T20:39:15.946623Z
+[0m 
+[32m INFO
+[0m 
+[2mvictory_gpu::list
+[2m:
+[0m title indirect mesh execution 
+[3mstride
+[2m=
+[0m12 
+[3mmax
+[2m=
+[0m1 
+[3maddress
+[2m=
+[0mSome("0x19e690220") 
+[3mcounted
+[2m=
+[0mfalse
+[2m2026-12-06T20:39:15.946676Z
+[0m 
+[32m INFO
+[0m 
+[2mvictory_gpu::list
+[2m:
+[0m title indirect mesh execution 
+[3mstride
+[2m=
+[0m12 
+[3mmax
+[2m=
+[0m1 
+[3maddress
+[2m=
+[0mSome("0x4fd2bf64") 
+[3mcounted
+[2m=
+[0mfalse
+[2m2026-12-06T20:39:15.946735Z
+[0m 
+[32m INFO
+[0m 
+[2mvictory_gpu::list
+[2m:
+[0m title indirect mesh execution 
+[3mstride
+[2m=
+[0m12 
+[3mmax
+[2m=
+[0m1 
+[3maddress
+[2m=
+[0mSome("0x19e690420") 
+[3mcounted
+[2m=
+[0mfalse
