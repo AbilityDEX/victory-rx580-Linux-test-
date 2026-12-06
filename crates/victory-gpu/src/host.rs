@@ -2373,9 +2373,9 @@ impl PlanePass {
     fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
         use windows::core::s;
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-        let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
+        let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_0"))?;
         let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
-        let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
+        let ps = compile(source, s!("plane"), s!("ps_5_0"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -6156,7 +6156,7 @@ impl Host {
                 None,
                 None,
                 windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
+                windows::core::s!("cs_5_0"),
                 0,
                 0,
                 &mut code,
