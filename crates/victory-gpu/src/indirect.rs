@@ -4101,10 +4101,10 @@ void work() {
         /// The default adapter, as the layer takes it; `None` without one
         /// or on a software adapter.
         fn new() -> Option<Self> {
-            let vs = compile(DRAW, s!("corner"), s!("vs_5_1")).ok()?;
+            let vs = compile(DRAW, s!("corner"), s!("vs_5_0")).ok()?;
             let ps = [
-                compile(DRAW, s!("first"), s!("ps_5_1")).ok()?,
-                compile(DRAW, s!("second"), s!("ps_5_1")).ok()?,
+                compile(DRAW, s!("first"), s!("ps_5_0")).ok()?,
+                compile(DRAW, s!("second"), s!("ps_5_0")).ok()?,
             ];
             let cs = compile(WORK, s!("work"), s!("cs_5_0")).ok()?;
             // SAFETY: plain object creation on a device of our own; the
