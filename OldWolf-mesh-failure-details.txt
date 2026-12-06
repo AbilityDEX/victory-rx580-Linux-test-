@@ -1,0 +1,501 @@
+=== MESH / INDIRECT FAILURE DETAILS ===
+16752291-[2m2026-12-06T20:42:33.292431Z
+16752292-[0m 
+--
+16752526-[2mvictory_gpu::host
+16752527-[2m:
+16752528:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16752529-[2m2026-12-06T20:42:34.320154Z
+16752530-[0m 
+--
+16752708-[2mvictory_gpu::host
+16752709-[2m:
+16752710:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16752711-[2m2026-12-06T20:42:35.334692Z
+16752712-[0m 
+--
+16752883-[2mvictory_gpu::host
+16752884-[2m:
+16752885:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16752886-[2m2026-12-06T20:42:36.363781Z
+16752887-[0m 
+--
+16753058-[2mvictory_gpu::host
+16753059-[2m:
+16753060:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16753061-[2m2026-12-06T20:42:37.383986Z
+16753062-[0m 
+--
+16753246-[2mvictory_gpu::host
+16753247-[2m:
+16753248:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16753249-[2m2026-12-06T20:42:38.388492Z
+16753250-[0m 
+--
+16753484-[2mvictory_gpu::host
+16753485-[2m:
+16753486:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16753487-[2m2026-12-06T20:42:39.399416Z
+16753488-[0m 
+--
+16753666-[2mvictory_gpu::host
+16753667-[2m:
+16753668:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16753669-[2m2026-12-06T20:42:40.417836Z
+16753670-[0m 
+--
+16753841-[2mvictory_gpu::host
+16753842-[2m:
+16753843:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16753844-[2m2026-12-06T20:42:41.428107Z
+16753845-[0m 
+--
+16754044-[2mvictory_gpu::host
+16754045-[2m:
+16754046:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16754047-[2m2026-12-06T20:42:42.446522Z
+16754048-[0m 
+--
+16754212-[2mvictory_gpu::host
+16754213-[2m:
+16754214:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16754215-[2m2026-12-06T20:42:43.456372Z
+16754216-[0m 
+--
+16754450-[2mvictory_gpu::host
+16754451-[2m:
+16754452:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16754453-[2m2026-12-06T20:42:44.460625Z
+16754454-[0m 
+--
+16772302-[2mvictory_gpu::host
+16772303-[2m:
+16772304:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16772305-[2m2026-12-06T20:42:45.900587Z
+16772306-[0m 
+--
+16808959-[2mvictory_gpu::host
+16808960-[2m:
+16808961:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16808962-[2m2026-12-06T20:42:47.013883Z
+16808963-[0m 
+--
+16839688-[2mvictory_gpu::host
+16839689-[2m:
+16839690:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16839691-[2m2026-12-06T20:42:48.138342Z
+16839692-[0m 
+--
+16840111-[2mvictory_gpu::host
+16840112-[2m:
+16840113:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16840114-[2m2026-12-06T20:42:49.188944Z
+16840115-[0m 
+--
+16840356-[2mvictory_gpu::host
+16840357-[2m:
+16840358:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16840359-[2m2026-12-06T20:42:50.231836Z
+16840360-[0m 
+--
+16840544-[2mvictory_gpu::host
+16840545-[2m:
+16840546:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16840547-[2m2026-12-06T20:42:51.232622Z
+16840548-[0m 
+--
+16840719-[2mvictory_gpu::host
+16840720-[2m:
+16840721:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16840722-[2m2026-12-06T20:42:52.250849Z
+16840723-[0m 
+--
+16840901-[2mvictory_gpu::host
+16840902-[2m:
+16840903:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16840904-[2m2026-12-06T20:42:53.290120Z
+16840905-[0m 
+--
+16841076-[2mvictory_gpu::host
+16841077-[2m:
+16841078:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16841079-[2m2026-12-06T20:42:54.301001Z
+16841080-[0m 
+--
+16841321-[2mvictory_gpu::host
+16841322-[2m:
+16841323:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16841324-[2m2026-12-06T20:42:55.336307Z
+16841325-[0m 
+--
+16841496-[2mvictory_gpu::host
+16841497-[2m:
+16841498:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16841499-[2m2026-12-06T20:42:56.369175Z
+16841500-[0m 
+--
+16841671-[2mvictory_gpu::host
+16841672-[2m:
+16841673:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16841674-[2m2026-12-06T20:42:57.402967Z
+16841675-[0m 
+--
+16841859-[2mvictory_gpu::host
+16841860-[2m:
+16841861:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16841862-[2m2026-12-06T20:42:58.406122Z
+16841863-[0m 
+--
+16842034-[2mvictory_gpu::host
+16842035-[2m:
+16842036:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16842037-[2m2026-12-06T20:42:59.435688Z
+16842038-[0m 
+--
+16842279-[2mvictory_gpu::host
+16842280-[2m:
+16842281:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16842282-[2m2026-12-06T20:43:00.453973Z
+16842283-[0m 
+--
+16842454-[2mvictory_gpu::host
+16842455-[2m:
+16842456:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16842457-[2m2026-12-06T20:43:01.471962Z
+16842458-[0m 
+--
+16842636-[2mvictory_gpu::host
+16842637-[2m:
+16842638:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16842639-[2m2026-12-06T20:43:02.482117Z
+16842640-[0m 
+--
+16842811-[2mvictory_gpu::host
+16842812-[2m:
+16842813:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16842814-[2m2026-12-06T20:43:03.515582Z
+16842815-[0m 
+--
+16842986-[2mvictory_gpu::host
+16842987-[2m:
+16842988:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16842989-[2m2026-12-06T20:43:04.519569Z
+16842990-[0m 
+--
+16843231-[2mvictory_gpu::host
+16843232-[2m:
+16843233:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16843234-[2m2026-12-06T20:43:05.530236Z
+16843235-[0m 
+--
+16843406-[2mvictory_gpu::host
+16843407-[2m:
+16843408:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16843409-[2m2026-12-06T20:43:06.542933Z
+16843410-[0m 
+--
+16843581-[2mvictory_gpu::host
+16843582-[2m:
+16843583:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16843584-[2m2026-12-06T20:43:07.566356Z
+16843585-[0m 
+--
+16843756-[2mvictory_gpu::host
+16843757-[2m:
+16843758:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16843759-[2m2026-12-06T20:43:08.583946Z
+16843760-[0m 
+--
+16843931-[2mvictory_gpu::host
+16843932-[2m:
+16843933:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16843934-[2m2026-12-06T20:43:09.602484Z
+16843935-[0m 
+--
+16844176-[2mvictory_gpu::host
+16844177-[2m:
+16844178:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16844179-[2m2026-12-06T20:43:10.637643Z
+16844180-[0m 
+--
+16844365-[2mvictory_gpu::host
+16844366-[2m:
+16844367:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16844368-[2m2026-12-06T20:43:11.659423Z
+16844369-[0m 
+--
+16844540-[2mvictory_gpu::host
+16844541-[2m:
+16844542:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16844543-[2m2026-12-06T20:43:12.697225Z
+16844544-[0m 
+--
+16844715-[2mvictory_gpu::host
+16844716-[2m:
+16844717:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16844718-[2m2026-12-06T20:43:13.705899Z
+16844719-[0m 
+--
+16844890-[2mvictory_gpu::host
+16844891-[2m:
+16844892:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16844893-[2m2026-12-06T20:43:14.744796Z
+16844894-[0m 
+--
+16845141-[2mvictory_gpu::host
+16845142-[2m:
+16845143:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16845144-[2m2026-12-06T20:43:15.779527Z
+16845145-[0m 
+--
+16845323-[2mvictory_gpu::host
+16845324-[2m:
+16845325:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16845326-[2m2026-12-06T20:43:16.810582Z
+16845327-[0m 
+--
+16845498-[2mvictory_gpu::host
+16845499-[2m:
+16845500:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16845501-[2m2026-12-06T20:43:17.844794Z
+16845502-[0m 
+--
+16845673-[2mvictory_gpu::host
+16845674-[2m:
+16845675:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16845676-[2m2026-12-06T20:43:18.844715Z
+16845677-[0m 
+--
+16845848-[2mvictory_gpu::host
+16845849-[2m:
+16845850:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16845851-[2m2026-12-06T20:43:19.872719Z
+16845852-[0m 
+--
+16846086-[2mvictory_gpu::host
+16846087-[2m:
+16846088:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16846089-[2m2026-12-06T20:43:20.879595Z
+16846090-[0m 
+--
+16846275-[2mvictory_gpu::host
+16846276-[2m:
+16846277:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16846278-[2m2026-12-06T20:43:21.893949Z
+16846279-[0m 
+--
+16846450-[2mvictory_gpu::host
+16846451-[2m:
+16846452:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16846453-[2m2026-12-06T20:43:22.914756Z
+16846454-[0m 
+--
+16846625-[2mvictory_gpu::host
+16846626-[2m:
+16846627:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16846628-[2m2026-12-06T20:43:23.920791Z
+16846629-[0m 
+--
+16846800-[2mvictory_gpu::host
+16846801-[2m:
+16846802:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16846803-[2m2026-12-06T20:43:24.951033Z
+16846804-[0m 
+--
+16847038-[2mvictory_gpu::host
+16847039-[2m:
+16847040:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16847041-[2m2026-12-06T20:43:25.979885Z
+16847042-[0m 
+--
+16847220-[2mvictory_gpu::host
+16847221-[2m:
+16847222:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16847223-[2m2026-12-06T20:43:27.010086Z
+16847224-[0m 
+--
+16847395-[2mvictory_gpu::host
+16847396-[2m:
+16847397:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16847398-[2m2026-12-06T20:43:28.018258Z
+16847399-[0m 
+--
+16847570-[2mvictory_gpu::host
+16847571-[2m:
+16847572:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16847573-[2m2026-12-06T20:43:29.046278Z
+16847574-[0m 
+--
+16847745-[2mvictory_gpu::host
+16847746-[2m:
+16847747:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16847748-[2m2026-12-06T20:43:30.055580Z
+16847749-[0m 
+--
+16847983-[2mvictory_gpu::host
+16847984-[2m:
+16847985:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16847986-[2m2026-12-06T20:43:31.058629Z
+16847987-[0m 
+--
+16848172-[2mvictory_gpu::host
+16848173-[2m:
+16848174:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16848175-[2m2026-12-06T20:43:32.089665Z
+16848176-[0m 
+--
+16848347-[2mvictory_gpu::host
+16848348-[2m:
+16848349:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16848350-[2m2026-12-06T20:43:33.114595Z
+16848351-[0m 
+--
+16848522-[2mvictory_gpu::host
+16848523-[2m:
+16848524:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16848525-[2m2026-12-06T20:43:34.145363Z
+16848526-[0m 
+--
+16848697-[2mvictory_gpu::host
+16848698-[2m:
+16848699:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16848700-[2m2026-12-06T20:43:35.164750Z
+16848701-[0m 
+--
+16848935-[2mvictory_gpu::host
+16848936-[2m:
+16848937:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16848938-[2m2026-12-06T20:43:36.168310Z
+16848939-[0m 
+--
+16849110-[2mvictory_gpu::host
+16849111-[2m:
+16849112:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16849113-[2m2026-12-06T20:43:37.194492Z
+16849114-[0m 
+--
+16849285-[2mvictory_gpu::host
+16849286-[2m:
+16849287:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16849288-[2m2026-12-06T20:43:38.234482Z
+16849289-[0m 
+--
+16849473-[2mvictory_gpu::host
+16849474-[2m:
+16849475:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16849476-[2m2026-12-06T20:43:39.250555Z
+16849477-[0m 
+--
+16849648-[2mvictory_gpu::host
+16849649-[2m:
+16849650:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16849651-[2m2026-12-06T20:43:40.258181Z
+16849652-[0m 
+--
+16849928-[2mvictory_gpu::host
+16849929-[2m:
+16849930:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16849931-[2m2026-12-06T20:43:41.263732Z
+16849932-[0m 
+--
+16850110-[2mvictory_gpu::host
+16850111-[2m:
+16850112:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16850113-[2m2026-12-06T20:43:42.261383Z
+16850114-[0m 
+--
+16850285-[2mvictory_gpu::host
+16850286-[2m:
+16850287:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16850288-[2m2026-12-06T20:43:43.270968Z
+16850289-[0m 
+--
+16850460-[2mvictory_gpu::host
+16850461-[2m:
+16850462:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16850463-[2m2026-12-06T20:43:44.282597Z
+16850464-[0m 
+--
+16850635-[2mvictory_gpu::host
+16850636-[2m:
+16850637:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16850638-[2m2026-12-06T20:43:45.305149Z
+16850639-[0m 
+--
+16850873-[2mvictory_gpu::host
+16850874-[2m:
+16850875:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16850876-[2m2026-12-06T20:43:46.338122Z
+16850877-[0m 
+--
+16851055-[2mvictory_gpu::host
+16851056-[2m:
+16851057:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16851058-[2m2026-12-06T20:43:47.370946Z
+16851059-[0m 
+--
+16851230-[2mvictory_gpu::host
+16851231-[2m:
+16851232:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16851233-[2m2026-12-06T20:43:48.399266Z
+16851234-[0m 
+--
+16851405-[2mvictory_gpu::host
+16851406-[2m:
+16851407:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16851408-[2m2026-12-06T20:43:49.414364Z
+16851409-[0m 
+--
+16851580-[2mvictory_gpu::host
+16851581-[2m:
+16851582:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16851583-[2m2026-12-06T20:43:50.429530Z
+16851584-[0m 
+--
+16851825-[2mvictory_gpu::host
+16851826-[2m:
+16851827:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16851828-[2m2026-12-06T20:43:51.442778Z
+16851829-[0m 
+--
+16852007-[2mvictory_gpu::host
+16852008-[2m:
+16852009:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16852010-[2m2026-12-06T20:43:52.466239Z
+16852011-[0m 
+--
+16852182-[2mvictory_gpu::host
+16852183-[2m:
+16852184:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16852185-[2m2026-12-06T20:43:53.485109Z
+16852186-[0m 
+--
+16852357-[2mvictory_gpu::host
+16852358-[2m:
+16852359:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16852360-[2m2026-12-06T20:43:54.503339Z
+16852361-[0m 
+--
+16852532-[2mvictory_gpu::host
+16852533-[2m:
+16852534:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16852535-[2m2026-12-06T20:43:55.525264Z
+16852536-[0m 
+--
+16852770-[2mvictory_gpu::host
+16852771-[2m:
+16852772:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16852773-[2m2026-12-06T20:43:56.548660Z
+16852774-[0m 
+--
+16852945-[2mvictory_gpu::host
+16852946-[2m:
+16852947:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16852948-[2m2026-12-06T20:43:57.568128Z
+16852949-[0m 
+--
+16853140-[2mvictory_gpu::host
+16853141-[2m:
+16853142:[0m indirect mesh dispatches: the largest group count asked for 0 (run: at most 65535), 0 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one 0 (0: under 2^22)
+16853143-[2m2026-12-06T20:43:58.602804Z
+16853144-[0m 
