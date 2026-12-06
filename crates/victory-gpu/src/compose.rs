@@ -54,6 +54,19 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
+/// Read live compositor controls from the pipeline skip file.
+pub(crate) fn read_live(text: &str) {
+    let v = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("@sharpen=")?.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && (0.0..=3.0).contains(value))
+        .unwrap_or(f32::NAN);
+    LIVE_SHARPEN.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+static LIVE_SHARPEN: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
