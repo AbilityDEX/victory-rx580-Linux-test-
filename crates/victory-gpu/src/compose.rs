@@ -170,6 +170,22 @@ impl Composer {
                 VS: code(&vs),
                 PS: code(&ps),
                 SampleMask: u32::MAX,
+                BlendState: D3D12_BLEND_DESC {
+                    AlphaToCoverageEnable: false.into(),
+                    IndependentBlendEnable: false.into(),
+                    RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC {
+                        BlendEnable: false.into(),
+                        LogicOpEnable: false.into(),
+                        SrcBlend: D3D12_BLEND_ONE,
+                        DestBlend: D3D12_BLEND_ZERO,
+                        BlendOp: D3D12_BLEND_OP_ADD,
+                        SrcBlendAlpha: D3D12_BLEND_ONE,
+                        DestBlendAlpha: D3D12_BLEND_ZERO,
+                        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                        LogicOp: D3D12_LOGIC_OP_NOOP,
+                        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                    }; 8],
+                },
                 RasterizerState: D3D12_RASTERIZER_DESC {
                     FillMode: D3D12_FILL_MODE_SOLID,
                     CullMode: D3D12_CULL_MODE_NONE,
@@ -184,8 +200,6 @@ impl Composer {
                 ..Default::default()
             };
             desc.RTVFormats[0] = format;
-            desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
-                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
             let pso = device.CreateGraphicsPipelineState(&desc)?;
             Ok(Composer {
                 root,
