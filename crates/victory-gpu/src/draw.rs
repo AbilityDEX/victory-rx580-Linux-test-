@@ -5629,7 +5629,7 @@ impl State {
                     // (The host takes 65,535 groups in a dimension: more is
                     // undefined there.)
                     if x > 65_535 || y > 65_535 || z > 65_535 {
-                        once!((x, y, z), "a mesh dispatch dimension exceeds the host limit of 65,535");
+                        once!(x, y, z, "a mesh dispatch dimension exceeds the host limit of 65,535");
                     }
                     // SAFETY: an open list with everything set.
                     let q = crate::draw_map::query_begin(&list.list);
