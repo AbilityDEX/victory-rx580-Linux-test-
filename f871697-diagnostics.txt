@@ -1,0 +1,115 @@
+=== RESTORED EXECUTABLE ===
+5ab005c6ed3782bc297e880cfb03145de948b2ad84965b75c5998ec296768766  /home/deck/Downloads/OldWolf-rx580-simo (2)/simo/victory.exe
+5ab005c6ed3782bc297e880cfb03145de948b2ad84965b75c5998ec296768766  /home/deck/Downloads/OldWolf-rx580-simo (2)/simo/victory.exe.before-f871697
+
+=== LATEST LOG FILES ===
+1796588571.0536157890 /home/deck/.local/share/Steam/steamapps/compatdata/2422988101/pfx/drive_c/users/steamuser/AppData/Local/OldWolf/logs/victory_simo_201441/run.log
+1796588077.7654101130 /home/deck/.local/share/Steam/steamapps/compatdata/2422988101/pfx/drive_c/users/steamuser/AppData/Local/OldWolf/logs/victory_simo_201437/run.log
+1796588068.3072644350 /home/deck/.local/share/Steam/steamapps/compatdata/2422988101/pfx/drive_c/users/steamuser/AppData/Local/OldWolf/logs/victory_simo_201427/run.log
+1796587462.3596989000 /home/deck/.local/share/Steam/steamapps/compatdata/2422988101/pfx/drive_c/users/steamuser/AppData/Local/OldWolf/logs/victory_simo_200020/run.log
+1796586884.1939787710 /home/deck/.local/share/Steam/steamapps/compatdata/2422988101/pfx/drive_c/users/steamuser/AppData/Local/OldWolf/logs/victory_simo_193944/run.log
+
+=== LATEST LOG: /home/deck/.local/share/Steam/steamapps/compatdata/2422988101/pfx/drive_c/users/steamuser/AppData/Local/OldWolf/logs/victory_simo_201441/run.log ===
+grep: /home/deck/.local/share/Steam/steamapps/compatdata/2422988101/pfx/drive_c/users/steamuser/AppData/Local/OldWolf/logs/victory_simo_201441/run.log: binary file matches
+
+=== LOG END ===
+[2m2026-12-06T20:22:50.545112Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01c60") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.545226Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01c80") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.545388Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01ca0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.549715Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01cc0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.549820Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01ce0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.549903Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01d00") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.545046Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0d150") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.542650Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01c80") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.530869Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e02200") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.552250Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e02220") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.552112Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0d060") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.552418Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0ccf0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.555927Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0cd00") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.556435Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0cbc0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.556522Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0ca70") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.556589Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0ca80") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.561521Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0ca90") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.561667Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0c930") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.561836Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0c880") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.561924Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0c740") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.561977Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0c1f0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.562256Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0c0d0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.562488Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0bfb0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.552186Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01ca0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.563447Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01cc0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.565295Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01ce0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.562812Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x4eb0bef0") [3mcounted[0m[2m=[0mfalse
+[2m2026-12-06T20:22:50.550029Z[0m [32m INFO[0m [2mvictory_gpu::list[0m[2m:[0m title indirect mesh execution [3mstride[0m[2m=[0m12 [3mmax[0m[2m=[0m1 [3maddress[0m[2m=[0mSome("0x189e01d20") [3mcounted[0m[2m=[0mfalse
+
+==================== EXIT SUMMARY (English, written by the launcher) ====================
+exit code: -1 (0xFFFFFFFF) = unknown (exit code not available)
+ran for: 8 min 9 s
+stopped by: the user
+memory at the last check: game 0.0 GB (highest 0.0 GB), free RAM 0.5 GB, RAM + page file left 32.5 GB (lowest 32.4 GB)
+PC: RAM 14 GB, page file about 39 GB
+GPU driver resets during the session (Windows event 4101): could not read
+likely cause: stopped by the user.
+=========================================================================================
+==================== SESSION DETAILS (written by the launcher) ====================
+launcher: OldWolf 0.3.2
+runtime: victory.exe 13.6 MB, built 2026-12-06 20:13, sha256 51ABBED7
+CPU: AMD Custom APU 0932 (8 threads)
+Windows: Windows 10 Pro 21H1 build 19045.5796
+check CPU: 8 threads · AVX2 [Ok]
+check RAM: 14 GB [Warn]
+check Page file: RAM + page file 54 GB [Ok]
+check GPU: Custom GPU 0932 (RADV VANGOGH) [Ok]
+check VRAM: 6 GB [Warn]
+check Mesh: Supported [Info]
+GPU the game used: adapter="AMD Custom GPU 0932 (RADV VANGOGH)" vendor=0x1002 device=0x1435 vram_mb=6144
+GPU driver: AMD Custom GPU 0932 (RADV VANGOGH) 35.0.99999.9999 (12-6-2026)
+game folder: Z:\home\deck\gta\GTA6.Xbox.v1.0.2.1-CYBERLEEK on an SSD
+fps-wave defaults OFF (VICTORY_FPS_WAVE=0 / @fps_wave=0): master=OFF cpu=OFF (0/28) gpu=OFF (0/5) host=OFF (0/3) â€” v0.2.7 defaults active
+settings the game got (87):
+  SHVI_EXPERIMENTAL_VEHICLE=1; VICTORY_AMBIENT=1; VICTORY_AMBIENT_FLOOR=0; VICTORY_ASIDE_THREADS=1; VICTORY_BAKE_TEXTURES_MS=8000; VICTORY_BATCH_FREE=1
+  VICTORY_BURY_ASYNC=1; VICTORY_CACHE_DIR=C:\users\steamuser\AppData\Local\OldWolf\cache-simo; VICTORY_CARD_AWAKE=0; VICTORY_CARD_BUFFERS_MB=1024; VICTORY_CARD_BUFFERS_MIN_MB=1; VICTORY_CARD_REHASH_RUNS=1
+  VICTORY_CARD_ROOM_FOR_BUFFERS=0; VICTORY_CARD_ROOM_FOR_TARGETS_MB=384; VICTORY_CARD_STEPS=2; VICTORY_DATA_DIR=C:\users\steamuser\AppData\Local\OldWolf\data-simo; VICTORY_DSTORAGE_IO=handles; VICTORY_DSTORAGE_STAGING_MB=128
+  VICTORY_DSTORAGE_WORKERS=4; VICTORY_EARLY_DEPTH=1; VICTORY_EMU_INDEXED=1; VICTORY_EMU_VS_CULL=1; VICTORY_FILL_TITLE=1; VICTORY_FPS_WAVE=0
+  VICTORY_INDIRECT_BATCH=2; VICTORY_INDIRECT_WINDOW=1; VICTORY_JOIN_COPIES=1; VICTORY_JOIN_PARTS=16; VICTORY_L0_MAX_MB=7168; VICTORY_LAND_THREADS=2
+  VICTORY_LEVELS_ON_DEMAND=0; VICTORY_LIBRARY_MAP=0; VICTORY_LIBRARY_SAVE_S=600; VICTORY_MAP_THREADS=1; VICTORY_MESH_BATCH=8; VICTORY_MESH_SLOT_MB=32
+  VICTORY_OUTPUT=1920x1080; VICTORY_PANEL=1; VICTORY_PATCH=0x28d0d60=31c0c3:ffc9f7c1f7ffffff0f94c0c3,0x1c9bea0=31c085c9b980000000c605c48b8b0601909090c4e279f7c9890582578b0683c007890d61578b0689055f578b06c3:31c085c9b980000000c605c48b8b06010f9fc0c4e279f7c9890582578b0683c007890d61578b0689055f578b06c3,0x224360a=b8cdcccc3d8905ebabf107c5f96ec090:c5fa1086d4000000c5fa1105e6abf107,0x2243651=c705f161600400006040909090909090:c5fa10860c010000c5fa1105eb616004,0x2243720=c70526d1d9060000c03f909090:c5fa108684010000e813bcca03,0x1df504d=c5f81105af913608:c5f81105ab913608,0x22436ff=31c990909090:8b8e78010000,0x2243715=31c990909090:8b8e78010000,0x22436e9=31c990909090:8a8e7c010000,0x224370a=31c990909090:8b8e80010000,0x2243738=31c931d29090909090909090:8b8e800000008b96b8000000,0x224375c=31c990909090:8b8e6c010000,0x2243751=31c990909090:8b8ea8000000,0x22436c7=31c990909090:8b8e94010000,0x22436d5=31c990909090:8b8e90010000,0x2243602=31c990:8b4e74,0x5702764=39c09090:83797400,0x5b830cf=b80001000090894604b89000000090894608:8b87a00100008946048b87a4010000894608,0x5b83101=31c990909090:8b8fbc010000,0x2243767=31c931d29090909090:8b4e608b96d0000000,0x224361f=31c931d29090909090:8b4e708b9628010000,0x2243639=31c090909090:8b86b0000000,0x1a66060=41b90100000090:448b8f8c010000,0x45f48b=9090909090909090:c5fa5f05457ab605; VICTORY_PIPELINE_BOOK=1; VICTORY_PIPELINE_SCREEN_WORKERS=1; VICTORY_PIPELINE_WORKERS=2
+  VICTORY_PLACED_ORDER=1; VICTORY_POOL_BLOCK_MB=8; VICTORY_POOL_FULLEST=1; VICTORY_POOL_SPARE_BLOCKS=4; VICTORY_POOL_STAGING_BLOCKS=2; VICTORY_PORT_CONSTANTS=1
+  VICTORY_PRELUDE_BATCH=1; VICTORY_PROCESS_PRIORITY=normal; VICTORY_RECOMP=0; VICTORY_RECORD_THREADS=3; VICTORY_RELAY=1; VICTORY_RELAY_COPY=2
+  VICTORY_RESIDENCY=1; VICTORY_RESIDENCY_LIMITED=1; VICTORY_RIPE_BLOCKS=2; VICTORY_SCRIPTHOOK=1; VICTORY_SCRIPTHOOK_DIR=Z:\home\deck\Downloads\OldWolf-rx580-simo (2)\trainer; VICTORY_SKIP_CLEAR=1
+  VICTORY_SKIP_FILE=C:\users\steamuser\AppData\Local\victory-rx580\skip.txt; VICTORY_SKIP_MOVIES=1; VICTORY_SKIP_WC_LAND=1; VICTORY_TABLE_SLOT_WORDS=1; VICTORY_TEXBACK_PARALLEL=1; VICTORY_TEXTURE_IDLE_FLOOR_MS=20000
+  VICTORY_TEXTURE_KEEP=2; VICTORY_TEXTURE_NO_WAIT=1; VICTORY_TEXTURE_OVERFLOW_L0=1; VICTORY_TEXTURE_POOL=1; VICTORY_THIN=1; VICTORY_THIN_THREADS=4
+  VICTORY_TITLE_HIGHEST=0; VICTORY_TITLE_PRIORITY_MAX=0; VICTORY_UNDER_THREADS=3; VICTORY_UPLOAD_RESIDENT=1; VICTORY_UPLOAD_THREADS=1; VICTORY_UPSCALER=6
+  VICTORY_VIEW_THREADS=2; VICTORY_VRAM_BUDGET_MB=5200; VICTORY_VRAM_MARGIN_MB=300; VICTORY_WIDE_BACK=1; VICTORY_WIDE_THREADS=2; VICTORY_WINDOW_IDLE_MS=10000
+  VICTORY_WINDOW_REUSE=1; VICTORY_WINDOW_TITLE=Old Wolf v0.3.2 | Runtime by Simo; VICTORY_XMA_PRIORITY=1
+fps in the world (75 samples of about 5 s, from minute 0): median 1.9, 10% low 1.0, worst 0.6, best 2.4; draws median 836
+fps minute by minute (average of the samples; low, high; draws):
+  min   0:  13.4 fps (0.7-30.1),    433 ms,    256 draws
+  min   1:   1.2 fps (0.6-2.0),    931 ms,    870 draws
+  min   2:   1.9 fps (1.8-2.4),    516 ms,    858 draws
+  min   3:   2.2 fps (2.1-2.4),    459 ms,    815 draws
+  min   4:   2.1 fps (1.8-2.3),    474 ms,    765 draws
+  min   5:   2.0 fps (1.6-2.2),    515 ms,    822 draws
+  min   6:   2.3 fps (1.7-3.0),    462 ms,    705 draws
+  min   7:   1.9 fps (1.5-2.2),    524 ms,    863 draws
+  min   8:   2.1 fps (1.9-2.2),    492 ms,    842 draws
+warnings and errors by kind (18 kinds, the 25 most frequent; count, first seen m:ss, one example):
+     200x 0:17  a texture picked by index changed after its upload with nothing to tell of it: uploaded again first_level=0 blocks_shown_elsewhere=34 slot=11664 address=0x74c600000 bytes=2211840 frames_after_upload=176 looks=3 changed=1
+      29x 0:03  a pipeline creation method that is not implemented: the title goes without this pipeline slot=0x218 calls=2 description=Some([55801f00, 145f141d0, 1c, 145f14318, 14, 189e20200, 200, 145f1432c, 158, 14867f880, 1486977c0, ...
+      13x 0:16  placed unordered texture view not mirrored (null: writes through it are lost): resource [3, 0, 0, 0, 256, 0, 256, 589888, 71, 1, 0, 266, 3145728, 0], view [71, 5, 5768, 0, 0, 15, 0, 4095, 0, 0] address=0x0 times=1
+       1x 0:04  no host pipeline library: pipelines are not kept
+       1x 0:04  host view heap capped at 1000000; views past it read a null slot count=1245184
+       1x 0:07  a dispatch without a host pipeline dropped pipeline=0x756476a0
+       1x 0:31  no host copies in the card's memory: the compare could not be made error=Call failed. (0x80004005)
+       1x 0:31  no batched argument clamp: records are clamped one at a time error=Call failed. (0x80004005)
+       1x 0:31  no argument clamp: indirect execution dropped error=Call failed. (0x80004005)
+       1x 0:39  host memory pressure: limiting texture prefetch and idle upload storage pid=784 frame=718 physical_free_mib=726 available_commit_mib=37693 buffer_mirror_span_mib=0 texture_staging_mib=124 spare_scratch_mib=0 game_filled_...
+       1x 0:39  a shader that reads title memory by address without a view heap to hold its views: the draw is dropped
+       1x 0:40  a shader of ours: error X3506: unrecognized compiler target 'cs_5_1'
+       1x 0:40  no stand-in for the indirect light error=0x8876086C
+       1x 0:40  no pipeline to draw a depth plane from its twin: such planes stay as they are error=Call failed. (0x80004005) steps=true format=45
+       1x 0:44  constant buffer not 256-byte aligned on the host address=0x4be1aa80
+       1x 0:44  renderer port 1: title memory not in place, a copy as before start=0x0 len=4194304 window=true why="not one stretch of a section: None"
+       1x 0:50  buffer view not on an element of its host copy offset=2 element=4
+       1x 1:03  the card's share of the PC's memory is nearly used: limiting texture prefetch and idle upload storage (VICTORY_SHARED_PRESSURE=0: off) frame=738 shared_used_mib=2626 shared_budget_mib=3072 buffer_mirror_span_mib=0 textur...
+=========================================================================================
