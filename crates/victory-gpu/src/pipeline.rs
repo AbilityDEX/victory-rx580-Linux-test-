@@ -578,8 +578,14 @@ fn skips_read() -> u32 {
     static BEGUN: std::sync::Once = std::sync::Once::new();
     BEGUN.call_once(|| {
         let mut fixed = parse_skip_hashes(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default());
-        for (hash, every) in crate::hang_guard::banned() {
-            fixed.entry(hash).or_insert(every);
+        // Keep collecting hang breadcrumbs, but allow a diagnostic run to
+        // restore shaders banned by earlier runs. This isolates the effect of
+        // the persistent hang blocklist without disabling the crash recorder.
+        // VICTORY_HANG_BANS=0 leaves the automatic bans out of this run.
+        if std::env::var_os("VICTORY_HANG_BANS").is_none_or(|v| v != "0") {
+            for (hash, every) in crate::hang_guard::banned() {
+                fixed.entry(hash).or_insert(every);
+            }
         }
         let file = std::env::var_os("VICTORY_SKIP_FILE").filter(|v| !v.is_empty());
         if fixed.is_empty() && file.is_none() {
