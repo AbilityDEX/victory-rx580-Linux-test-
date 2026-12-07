@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Configure paths for the user's existing OldWolf package and Steam AppID.
 set -Eeuo pipefail
-ROOT="$(cd -- "$(dirname -- "${d}{BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_DIR="$HOME/.config/oldwolf-test"
 CONFIG="$CONFIG_DIR/config"
 GAME="$HOME/gta/GTA6.Xbox.v1.0.2.1-CYBERLEEK/game_scarlett_master.exe"
 PROTON="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental/proton"
 PACKAGE="$HOME/Downloads/OldWolf-rx580-simo (2)"
 COMPAT="$HOME/.local/share/Steam/steamapps/compatdata/2422988101"
-
 [[ -f "$PACKAGE/OldWolf.exe" ]] || { echo "Existing package launcher not found: $PACKAGE/OldWolf.exe" >&2; exit 1; }
 [[ -s "$PACKAGE/simo/victory.exe" ]] || { echo "Packaged executable not found: $PACKAGE/simo/victory.exe" >&2; exit 1; }
 [[ -f "$GAME" ]] || { read -r -p "Full path to game_scarlett_master.exe: " GAME; }
@@ -31,7 +30,7 @@ echo "Existing launcher preserved: $PACKAGE/OldWolf.exe"
 echo "Build deploys to: $PACKAGE/simo/victory.exe"
 echo
 echo "No new Steam shortcut is created."
-echo "To enable automatic reports from your EXISTING Steam library entry, change"
+echo "To enable automatic reports from the EXISTING Steam library entry, change"
 echo "that entry's Target to /usr/bin/bash and Launch Options to:"
 echo "$ROOT/tools/steamdeck-play.sh"
 echo "Set Start In to: $ROOT"
