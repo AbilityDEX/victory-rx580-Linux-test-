@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-ROOT="$(cd -- "$(dirname -- "${dollar}{BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-RUNTIME_DIR="${dollar}{OLDWOLF_RUNTIME_DIR:-$HOME/Downloads/OldWolf-rx580-simo (2)/simo}"
+RUNTIME_DIR="${OLDWOLF_RUNTIME_DIR:-$HOME/Downloads/OldWolf-rx580-simo (2)/simo}"
 OUT="$ROOT/target/x86_64-pc-windows-msvc/release/victory.exe"
 DEST="$RUNTIME_DIR/victory.exe"
 [[ -d .git ]] || { echo "ERROR: $ROOT is not a Git checkout." >&2; exit 1; }
