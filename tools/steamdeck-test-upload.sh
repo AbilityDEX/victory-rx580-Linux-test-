@@ -76,6 +76,7 @@ find "$REPORT" -type f \( -name '*.log' -o -name '*.txt' \) -print0 |
   done
 find "$REPORT" -type f -size +20M -delete
 touch "$REPORT/.upload-ready"
+touch "$REPORT/.upload-ready"
 echo "Report saved locally: $REPORT"
 
 # Serialise uploads so simultaneous launches cannot corrupt the shared clone.
@@ -100,6 +101,7 @@ while IFS= read -r -d '' dir; do
   id="${dir##*/}"
   [[ -f "$dir/.upload-ready" ]] || continue
   [[ -f "$ROOT/.uploaded-$id" ]] && continue
+  [[ -f "$dir/.upload-ready" ]] || continue
   PENDING+=("$dir")
 done < <(find "$ROOT" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
 
