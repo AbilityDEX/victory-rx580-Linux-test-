@@ -1,33 +1,41 @@
 #!/usr/bin/env bash
-# Run a Steam Deck test command, collect diagnostics, and commit the report to main.
-# Usage: ./tools/steamdeck-test-upload.sh -- COMMAND [ARG ...]
+# Capture a test, retain it locally, and retry all pending GitHub uploads.
+# Usage: steamdeck-test-upload.sh -- COMMAND [ARG ...]
 set -Eeuo pipefail
-REPO_URL="$(printenv OLDWOLF_REPO_URL || printf '%s' 'https://github.com/AbilityDEX/victory-rx580-Linux-test-.git')"
-COMPAT="$(printenv OLDWOLF_COMPAT || printf '%s' "$HOME/.local/share/Steam/steamapps/compatdata/2422988101")"
-LABEL="$(printenv OLDWOLF_TEST_LABEL || printf '%s' manual)"
+REPO_URL="${OLDWOLF_REPO_URL:-https://github.com/AbilityDEX/victory-rx580-Linux-test-.git}"
+COMPAT="${OLDWOLF_COMPAT:-$HOME/.local/share/Steam/steamapps/compatdata/2422988101}"
+LABEL="${OLDWOLF_TEST_LABEL:-manual}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 ID="$STAMP-$(cat /proc/sys/kernel/random/uuid | cut -c1-8)"
 ROOT="$HOME/OldWolf-test-reports"
 REPORT="$ROOT/$ID"
 CLONE="$HOME/.cache/oldwolf-log-uploader/repo"
-mkdir -p "$REPORT" "$(dirname "$CLONE")"
-if [[ "$(printf '%s' "${1:-}")" != "--" || "$#" -lt 2 ]]; then
+SCRIPT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+mkdir -p "$REPORT" "$ROOT" "$(dirname "$CLONE")"
+
+if [[ "${1:-}" != "--" || "$#" -lt 2 ]]; then
   echo "Usage: $0 -- COMMAND [ARG ...]" >&2
   exit 2
 fi
 shift
+START_EPOCH="$(date +%s)"
+echo "OldWolf test $ID started. Close the game normally to collect and upload diagnostics."
 set +e
 "$@" 2>&1 | tee "$REPORT/test-console.log"
 TEST_EXIT=${PIPESTATUS[0]}
 set -e
+FINISH_EPOCH="$(date +%s)"
+
 {
   echo "test_id=$ID"
   echo "label=$LABEL"
   echo "started_utc=$STAMP"
   echo "finished_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "duration_seconds=$((FINISH_EPOCH - START_EPOCH))"
   echo "exit_code=$TEST_EXIT"
+  echo "source_commit=$(git -C "$SCRIPT_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
   echo "kernel=$(uname -srmo)"
-  grep -E '^(NAME|VERSION|PRETTY_NAME)=' /etc/os-release 2>/dev/null
+  grep -E '^(NAME|VERSION|PRETTY_NAME)=' /etc/os-release 2>/dev/null || true
   echo
   free -h
   echo
@@ -37,44 +45,84 @@ set -e
   echo
   lspci -nnk 2>/dev/null | grep -A4 -Ei 'VGA|3D|Display' || true
 } > "$REPORT/system-summary.txt" 2>&1
+if [[ -s "$SCRIPT_ROOT/target/x86_64-pc-windows-msvc/release/victory.exe" ]]; then
+  sha256sum "$SCRIPT_ROOT/target/x86_64-pc-windows-msvc/release/victory.exe" > "$REPORT/victory-exe-sha256.txt" 2>&1 || true
+fi
+
 if [[ -d "$COMPAT" ]]; then
   mkdir -p "$REPORT/oldwolf-logs"
   find "$COMPAT" -type f \( -iname 'run.log' -o -iname 'crashes.log' -o -iname '*.crash.log' -o -iname 'steam-*.log' -o -iname 'victory*.log' \) -size -20M -printf '%T@ %p\n' 2>/dev/null |
-    sort -nr | head -n 30 | while read -r _ file; do
+    sort -nr | head -n 40 | while read -r _ file; do
       [[ -f "$file" ]] || continue
-      safe="$(printf '%s' "$file" | sed 's#^.*/compatdata/#compatdata/#; s#[^A-Za-z0-9._/-]#_#g')"
+      relative="${file#"$COMPAT"/}"
+      safe="$(printf '%s' "$relative" | sed 's#[^A-Za-z0-9._/-]#_#g')"
       mkdir -p "$REPORT/oldwolf-logs/$(dirname "$safe")"
       cp -- "$file" "$REPORT/oldwolf-logs/$safe"
     done
 else
   printf 'Compatdata directory not found: %s\n' "$COMPAT" > "$REPORT/compatdata-not-found.txt"
 fi
-journalctl -k -b --no-pager -n 300 2>/dev/null |
+
+journalctl -k -b --no-pager -n 500 2>/dev/null |
   grep -Ei 'amdgpu|gpu|vulkan|vkd3d|oom|out of memory|killed process|hang|reset|fault' |
-  tail -n 200 > "$REPORT/kernel-gpu-events.txt" || true
+  tail -n 250 > "$REPORT/kernel-gpu-events.txt" || true
+HOME_SED="$(printf '%s' "$HOME" | sed 's/[&|]/\\&/g')"
 find "$REPORT" -type f \( -name '*.log' -o -name '*.txt' \) -print0 |
   while IFS= read -r -d '' file; do
-    sed -i "s|$HOME|\$HOME|g" "$file" 2>/dev/null || true
+    sed -i "s|$HOME_SED|\$HOME|g" "$file" 2>/dev/null || true
   done
 find "$REPORT" -type f -size +20M -delete
+echo "Report saved locally: $REPORT"
+
+# Serialise uploads so simultaneous launches cannot corrupt the shared clone.
+exec 9>"$ROOT/.upload.lock"
+flock 9
 if [[ ! -d "$CLONE/.git" ]]; then
   rm -rf "$CLONE"
-  git clone --depth 1 "$REPO_URL" "$CLONE" || {
-    echo "GitHub clone failed. Configure Git push authentication first." >&2
+  if ! git clone --depth 1 "$REPO_URL" "$CLONE"; then
+    echo "GitHub unavailable/authentication not configured; report queued locally." >&2
     exit "$TEST_EXIT"
-  }
-fi
-git -C "$CLONE" fetch origin main
-git -C "$CLONE" checkout -B main origin/main
-DEST="$CLONE/test-results/$ID"
-mkdir -p "$DEST"
-cp -a "$REPORT/." "$DEST/"
-git -C "$CLONE" add "test-results/$ID"
-if git -C "$CLONE" -c user.name="Steam Deck Test Uploader" -c user.email="actions@users.noreply.github.com" commit -m "Add Steam Deck test report $ID"; then
-  if git -C "$CLONE" push origin HEAD:main; then
-    echo "Uploaded: https://github.com/AbilityDEX/victory-rx580-Linux-test-/tree/main/test-results/$ID"
-  else
-    echo "Upload failed; report remains at $REPORT" >&2
   fi
+fi
+if ! git -C "$CLONE" fetch origin main; then
+  echo "GitHub unavailable; report queued for the next launch." >&2
+  exit "$TEST_EXIT"
+fi
+git -C "$CLONE" checkout -B main origin/main
+
+PENDING=()
+while IFS= read -r -d '' dir; do
+  id="${dir##*/}"
+  [[ -f "$ROOT/.uploaded-$id" ]] && continue
+  PENDING+=("$dir")
+done < <(find "$ROOT" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+
+if (("${#PENDING[@]}" == 0)); then
+  echo "No queued reports to upload."
+  exit "$TEST_EXIT"
+fi
+for dir in "${PENDING[@]}"; do
+  id="${dir##*/}"
+  dest="$CLONE/test-results/$id"
+  mkdir -p "$dest"
+  cp -a "$dir/." "$dest/"
+done
+git -C "$CLONE" add test-results
+if git -C "$CLONE" diff --cached --quiet; then
+  echo "No new report content to commit."
+else
+  if ! git -C "$CLONE" -c user.name="Steam Deck Test Uploader" -c user.email="actions@users.noreply.github.com" commit -m "Add Steam Deck test report batch"; then
+    echo "Could not commit reports; they remain queued locally." >&2
+    exit "$TEST_EXIT"
+  fi
+fi
+if git -C "$CLONE" push origin HEAD:main; then
+  for dir in "${PENDING[@]}"; do
+    id="${dir##*/}"
+    : > "$ROOT/.uploaded-$id"
+    echo "Uploaded: https://github.com/AbilityDEX/victory-rx580-Linux-test-/tree/main/test-results/$id"
+  done
+else
+  echo "Upload failed; all reports remain queued for the next launch." >&2
 fi
 exit "$TEST_EXIT"
