@@ -45,8 +45,11 @@ FINISH_EPOCH="$(date +%s)"
   echo
   lspci -nnk 2>/dev/null | grep -A4 -Ei 'VGA|3D|Display' || true
 } > "$REPORT/system-summary.txt" 2>&1
-if [[ -s "$SCRIPT_ROOT/target/x86_64-pc-windows-msvc/release/victory.exe" ]]; then
-  sha256sum "$SCRIPT_ROOT/target/x86_64-pc-windows-msvc/release/victory.exe" > "$REPORT/victory-exe-sha256.txt" 2>&1 || true
+RUNTIME_EXE="${OLDWOLF_RUNTIME_EXE:-$HOME/Downloads/OldWolf-rx580-simo (2)/simo/victory.exe}"
+if [[ -s "$RUNTIME_EXE" ]]; then
+  { echo "runtime_executable=$RUNTIME_EXE"; sha256sum "$RUNTIME_EXE"; } > "$REPORT/victory-exe-sha256.txt" 2>&1 || true
+else
+  echo "Runtime executable not found: $RUNTIME_EXE" > "$REPORT/victory-exe-sha256.txt"
 fi
 
 if [[ -d "$COMPAT" ]]; then
