@@ -1,15 +1,20 @@
-# Steam Deck OldWolf build, remote play, and automatic test reports
+# Steam Deck OldWolf build, existing Steam entry, and automatic reports
 
-The source checkout and packaged runtime are separate:
+## Preserve the existing Downloads package
 
-- Source checkout: `~/OldWolf-fresh` (Git repository and Rust source)
-- Runtime folder: `~/Downloads/OldWolf-rx580-simo (2)/simo/`
-- Runtime executable: `~/Downloads/OldWolf-rx580-simo (2)/simo/victory.exe`
-- Runtime support files such as `D3D12/` stay alongside that executable.
+The Rust source checkout and Steam runtime package are separate:
 
-The build helper compiles from `OldWolf-fresh`, backs up the existing runtime executable, then deploys the new build into the Downloads runtime folder. The Steam launcher runs that deployed copy from its runtime directory.
+- Source checkout: `~/OldWolf-fresh`
+- Existing package: `~/Downloads/OldWolf-rx580-simo (2)/`
+- Existing Steam launcher: `~/Downloads/OldWolf-rx580-simo (2)/OldWolf.exe`
+- Runtime executable replaced by each build: `~/Downloads/OldWolf-rx580-simo (2)/simo/victory.exe`
+- Runtime support files (including `simo/D3D12/`) remain in place.
+
+The build script compiles the current OldWolf source and atomically deploys the result to the existing package's `simo/victory.exe`. It makes a timestamped backup of the previous `victory.exe`. It does not replace `OldWolf.exe`, remove support files, or create another Steam library entry.
 
 ## One-time setup
+
+From the existing source checkout:
 
 ```sh
 cd ~/OldWolf-fresh
@@ -19,28 +24,44 @@ chmod +x tools/*.sh
 ./tools/setup-steamdeck.sh
 ```
 
-Setup records the game, Proton Experimental, runtime and compatdata paths in `~/.config/oldwolf-test/config` with private permissions. It creates `~/.local/share/applications/oldwolf-steamdeck-test.desktop`.
+The setup script checks the existing package, Proton Experimental, game path, and known Steam compatdata AppID `2422988101`. It stores these local paths in `~/.config/oldwolf-test/config` with private permissions. It does not create a new Steam shortcut.
 
-In Desktop Mode, add that desktop launcher to Steam using **Games → Add a Non-Steam Game → Browse**. If necessary, add `/usr/bin/bash` and set Launch Options to the full path to `~/OldWolf-fresh/tools/steamdeck-play.sh`, Start In to `~/OldWolf-fresh`. Rename it **OldWolf - Test**. This Steam UI step is one-time.
+## Automatic reporting from the existing Steam library entry
 
-Steam Link can then control the Deck remotely while it is powered on, awake, online, and Remote Play is enabled.
+To capture the game automatically without creating a duplicate entry, make a one-time adjustment to the **existing OldWolf Steam entry**:
+
+- Target: `/usr/bin/bash`
+- Launch Options: full path to `~/OldWolf-fresh/tools/steamdeck-play.sh` (use `/home/deck/OldWolf-fresh/tools/steamdeck-play.sh` if Steam does not expand `~`)
+- Start In: `/home/deck/OldWolf-fresh`
+
+Keep the same Steam library entry and its existing AppID/compatdata (`2422988101`). The wrapper then launches the original `OldWolf.exe` from the Downloads package through Proton Experimental and waits for it to exit. The packaged launcher and its UI remain the actual application being run; the wrapper only surrounds the launch to collect diagnostics.
+
+Steam Link continues to control that same Steam entry remotely. The Deck must be powered on, awake, online, and available for Remote Play.
 
 ## Normal cycle
 
-Build, update and deploy with:
+After I push source changes, run:
 
 ```sh
 ~/OldWolf-fresh/tools/build-steamdeck.sh
 ```
 
-Then press Play on **OldWolf - Test**. The launcher runs `~/Downloads/OldWolf-rx580-simo (2)/simo/victory.exe` through Proton Experimental with the working directory set to `simo/`. When the game exits, logs and system/GPU diagnostics are collected and uploaded to `test-results/<test-id>/` on GitHub. Offline reports stay in `~/OldWolf-test-reports/` and are retried on a later launch.
+This fast-forwards source `main`, builds with `cargo xwin`, backs up the current packaged `simo/victory.exe`, and deploys the new executable to the Downloads package.
 
-Git push permission must already be configured. No token is stored. Uploaded reports are public, so review any custom logs before sharing.
+Then press Play on the **existing OldWolf entry** (including through Steam Link). When OldWolf exits, the wrapper collects the console output, relevant OldWolf/Victory text logs, system memory/swap/disk details, GPU adapter summary, filtered kernel GPU/OOM events, source revision, and executable hash. It attempts to upload the report to `test-results/<test-id>/` on this repository's `main`.
 
-## Key paths
+Reports are also retained locally in `~/OldWolf-test-reports/`. If offline or GitHub push authentication is unavailable, reports remain queued and are retried on the next captured launch.
 
-- Source: `~/OldWolf-fresh`
+## Known paths
+
+- Source checkout: `~/OldWolf-fresh`
 - Build output: `~/OldWolf-fresh/target/x86_64-pc-windows-msvc/release/victory.exe`
-- Deployed executable: `~/Downloads/OldWolf-rx580-simo (2)/simo/victory.exe`
+- Existing Steam package: `~/Downloads/OldWolf-rx580-simo (2)`
+- Packaged executable: `~/Downloads/OldWolf-rx580-simo (2)/simo/victory.exe`
+- Packaged launcher: `~/Downloads/OldWolf-rx580-simo (2)/OldWolf.exe`
 - Proton Experimental: `~/.local/share/Steam/steamapps/common/Proton - Experimental/proton`
-- Known OldWolf compatdata: `~/.local/share/Steam/steamapps/compatdata/2422988101`
+- Existing Steam compatdata: `~/.local/share/Steam/steamapps/compatdata/2422988101`
+
+## GitHub authentication and report privacy
+
+The uploader uses existing Git credentials and does not store or request a token. Git push permission must already be configured. Reports uploaded to this public repository are public; review custom log content before sharing. The collector does not upload game files, save files, environment dumps, or binary crash dumps.
