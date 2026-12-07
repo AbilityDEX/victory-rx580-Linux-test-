@@ -54,7 +54,7 @@ fi
 
 if [[ -d "$COMPAT" ]]; then
   mkdir -p "$REPORT/oldwolf-logs"
-  find "$COMPAT" -type f \( -iname 'run.log' -o -iname 'crashes.log' -o -iname '*.crash.log' -o -iname 'steam-*.log' -o -iname 'victory*.log' \) -size -20M -printf '%T@ %p\n' 2>/dev/null |
+  find "$COMPAT" -type f -newermt "@$START_EPOCH" \( -iname 'run.log' -o -iname 'crashes.log' -o -iname '*.crash.log' -o -iname 'steam-*.log' -o -iname 'victory*.log' \) -size -20M -printf '%T@ %p\n' 2>/dev/null |
     sort -nr | head -n 40 | while read -r _ file; do
       [[ -f "$file" ]] || continue
       relative="${file#"$COMPAT"/}"
@@ -75,6 +75,7 @@ find "$REPORT" -type f \( -name '*.log' -o -name '*.txt' \) -print0 |
     sed -i "s|$HOME_SED|\$HOME|g" "$file" 2>/dev/null || true
   done
 find "$REPORT" -type f -size +20M -delete
+touch "$REPORT/.upload-ready"
 echo "Report saved locally: $REPORT"
 
 # Serialise uploads so simultaneous launches cannot corrupt the shared clone.
@@ -87,7 +88,8 @@ if [[ ! -d "$CLONE/.git" ]]; then
     exit "$TEST_EXIT"
   fi
 fi
-git -C "$CLONE" remote set-url origin "$REPO_URL"\nif ! git -C "$CLONE" fetch origin main; then
+git -C "$CLONE" remote set-url origin "$REPO_URL"
+if ! git -C "$CLONE" fetch origin main; then
   echo "GitHub unavailable; report queued for the next launch." >&2
   exit "$TEST_EXIT"
 fi
@@ -96,6 +98,7 @@ git -C "$CLONE" checkout -B main origin/main
 PENDING=()
 while IFS= read -r -d '' dir; do
   id="${dir##*/}"
+  [[ -f "$dir/.upload-ready" ]] || continue
   [[ -f "$ROOT/.uploaded-$id" ]] && continue
   PENDING+=("$dir")
 done < <(find "$ROOT" -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
