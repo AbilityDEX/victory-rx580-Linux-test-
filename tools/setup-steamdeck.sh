@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Configure paths and prepare the Steam-launchable OldWolf test wrapper.
 set -Eeuo pipefail
-ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "\${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_DIR="$HOME/.config/oldwolf-test"
 CONFIG="$CONFIG_DIR/config"
 mkdir -p "$CONFIG_DIR" "$HOME/.local/share/applications" "$ROOT/tools"
@@ -12,23 +11,15 @@ DEFAULT_COMPAT="$HOME/.local/share/Steam/steamapps/compatdata/2422988101"
 echo "OldWolf Steam Deck test setup"
 echo "Repository: $ROOT"
 GAME="$DEFAULT_GAME"
-if [[ ! -f "$GAME" ]]; then
-  GAME=""
-fi
-if [[ -z "$GAME" ]]; then
-  read -r -p "Full path to your game_scarlett_master.exe: " GAME
-fi
+if [[ ! -f "$GAME" ]]; then GAME=""; fi
+if [[ -z "$GAME" ]]; then read -r -p "Full path to your game_scarlett_master.exe: " GAME; fi
 [[ -f "$GAME" ]] || { echo "ERROR: game executable not found: $GAME" >&2; exit 1; }
 
 PROTON="$DEFAULT_PROTON"
-if [[ ! -x "$PROTON" ]]; then
-  read -r -p "Full path to Proton Experimental's proton script: " PROTON
-fi
+if [[ ! -x "$PROTON" ]]; then read -r -p "Full path to Proton Experimental's proton script: " PROTON; fi
 [[ -x "$PROTON" ]] || { echo "ERROR: Proton executable not found: $PROTON" >&2; exit 1; }
 
 COMPAT="$DEFAULT_COMPAT"
-# Prefer the known OldWolf compatdata if it exists; otherwise look for an
-# existing prefix containing OldWolf logs and use the most recently touched.
 if [[ ! -d "$COMPAT" ]]; then
   FOUND=""
   for d in "$HOME"/.local/share/Steam/steamapps/compatdata/*; do
@@ -70,14 +61,14 @@ echo "Proton:  $PROTON"
 echo "Prefix:  $COMPAT"
 echo "Config:  $CONFIG (private, mode 600)"
 echo
-echo "Next: add this launcher to Steam once:"
+echo "Add the launcher to Steam once in Desktop Mode:"
 echo "  $DESKTOP"
-echo "In Desktop Mode open Steam > Games > Add a Non-Steam Game > Browse."
-echo "If the file picker hides .desktop files, add /usr/bin/bash as the program,"
+echo "Steam > Games > Add a Non-Steam Game > Browse."
+echo "If Steam's picker cannot select the .desktop file, add /usr/bin/bash,"
 echo "then set Launch Options to: $ROOT/tools/steamdeck-play.sh"
 echo "Set Start In to: $ROOT"
-echo "After adding it, rename the Steam entry to 'OldWolf - Test'."
+echo "Rename the Steam entry to: OldWolf - Test"
 echo
 echo "Build with: $ROOT/tools/build-steamdeck.sh"
 echo "Then press Play on 'OldWolf - Test'. Closing the game triggers log capture"
-echo "and an upload attempt. Failed/offline uploads remain queued for the next run."
+echo "and upload. Failed/offline uploads remain queued for the next launch."
