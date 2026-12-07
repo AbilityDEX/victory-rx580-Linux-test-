@@ -1,0 +1,25 @@
+name: Validate Steam Deck helper scripts
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/*.sh"
+      - ".github/workflows/validate-steamdeck-tools.yml"
+  pull_request:
+    paths:
+      - "tools/*.sh"
+      - ".github/workflows/validate-steamdeck-tools.yml"
+
+jobs:
+  bash-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Bash syntax
+        run: |
+          set -eu
+          for script in tools/*.sh; do
+            bash -n "$script"
+            echo "OK: $script"
+          done
