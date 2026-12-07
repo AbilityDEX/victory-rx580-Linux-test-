@@ -2,7 +2,7 @@
 # Capture a test, retain it locally, and retry all pending GitHub uploads.
 # Usage: steamdeck-test-upload.sh -- COMMAND [ARG ...]
 set -Eeuo pipefail
-REPO_URL="${OLDWOLF_REPO_URL:-https://github.com/AbilityDEX/victory-rx580-Linux-test-.git}"
+REPO_URL="${OLDWOLF_REPO_URL:-git@github.com:AbilityDEX/victory-rx580-Linux-test-.git}"
 COMPAT="${OLDWOLF_COMPAT:-$HOME/.local/share/Steam/steamapps/compatdata/2422988101}"
 LABEL="${OLDWOLF_TEST_LABEL:-manual}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -87,7 +87,7 @@ if [[ ! -d "$CLONE/.git" ]]; then
     exit "$TEST_EXIT"
   fi
 fi
-if ! git -C "$CLONE" fetch origin main; then
+git -C "$CLONE" remote set-url origin "$REPO_URL"\nif ! git -C "$CLONE" fetch origin main; then
   echo "GitHub unavailable; report queued for the next launch." >&2
   exit "$TEST_EXIT"
 fi
