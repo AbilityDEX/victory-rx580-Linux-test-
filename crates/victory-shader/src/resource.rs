@@ -949,25 +949,19 @@ impl<'a> Tracer<'a> {
             _ => hi,
         };
         let s = self.sum(lo);
-        if s.dynamic.is_some() && extra.dynamic.is_some() {
-            return Err("an address with two computed terms");
-        }
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
-            if !self.high_half(hi, high) && !high.is_some_and(|h| self.carried(hi, h)) {
+            let carried = !(s.dynamic.is_some() && extra.dynamic.is_some())
+                && high.is_some_and(|h| self.carried(hi, h));
+            if !self.high_half(hi, high) && !carried {
                 return Err("an address with an untracked high half");
             }
             // A join of paths into tables in the code is the byte in the code
             // already: each path's `s_getpc_b64` counts as its own offset.
             let joined = s.dynamic.is_some_and(|d| self.code_join(d).is_some());
             let first = if joined { 0 } else { pc.machine.offset as u32 + 4 };
-            let carried = !(s.dynamic.is_some() && extra.dynamic.is_some())
-                && high.is_some_and(|h| self.carried(hi, h));
-            if !self.high_half(hi, high) && !carried {
-                return Err("an address with an untracked high half");
-            }
             return Ok(Address {
                 param: CODE,
                 offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
