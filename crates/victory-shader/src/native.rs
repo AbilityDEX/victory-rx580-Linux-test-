@@ -549,7 +549,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
                 // bound; descriptor-size metadata is not this interval.
                 let end = records
                     .iter()
-                    .filter(|next| next[0] == 0x41 && next[21] > u[0])
+                    .filter(|next| next[0] == 0x41 && next[21] > u.user_data)
                     .map(|next| next[21])
                     .min()
                     .unwrap_or(user_sgprs as u8);
