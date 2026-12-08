@@ -346,45 +346,39 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Xbox device slot 57 (0x1c8): DeserializeGraphicsPipelineStateX.
-/// Its 104-byte record is now measured, but its native graphics stages and
-/// fixed-function state still need a translation path. Keep refusing it
-/// until that path can return a real pipeline object.
+/// Xbox device slot 57 (0x1c8). The observed title call passes
+/// (device, descriptor, context), not the four arguments of a PC-style
+/// Create* method. In particular, there is no output pointer in R9.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
-    _iid: *const Iid,
-    out: *mut This,
+    context: *mut c_void,
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) };  2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
-    if !out.is_null() {
-        // SAFETY: the title's out pointer (a local of its own).
-        unsafe { *out = std::ptr::null() };
-    }
     if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
+        // The measured descriptor is exactly 104 bytes (13 qwords). Other
+        // pointed-to blocks remain opaque; read them only for diagnostics.
         #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
+        let words = |at: usize, size: usize| -> Option<Vec<u64>> {
+            let mut bytes = vec![0u8; size];
+            (at != 0
+                && size % 8 == 0
+                && crate::host::read_into(at as *const u8, &mut bytes))
+            .then(|| {
                 bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
+                    .chunks_exact(8)
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                     .collect()
             })
         };
         #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
+        let words = |_: usize, _: usize| None::<Vec<u64>>;
+        let description = words(desc as usize, 104);
         let first = description
             .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        // Slot 0x1c8's 104-byte record appears to contain a context pointer
-        // followed by six pointer/length pairs. Capture a short prefix of
-        // each pointed-to block before attempting to define its native layout.
+            .and_then(|w| words(w[0] as usize, 128));
         #[cfg(windows)]
         let payload_prefixes = description.as_ref().map(|w| {
             (0..6)
@@ -404,10 +398,11 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
+            context = format_args!("{context:p}"),
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
             payload_prefixes = format_args!("{payload_prefixes:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "an Xbox device method at this slot is not implemented"
         );
     }
     E_NOTIMPL
