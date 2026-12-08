@@ -9972,6 +9972,13 @@ impl<'a> Lower<'a> {
                     Some(v) => Some(self.i32_of(v)?),
                     None => None,
                 };
+                if let Some(v) = address.dynamic2 {
+                    let second = self.i32_of(v)?;
+                    x = Some(match x {
+                        Some(first) => self.s.m.bin(self.cur, Bin::Add, first, second),
+                        None => second,
+                    });
+                }
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
