@@ -510,14 +510,15 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
-    let mut layout: Vec<RootParam> = Vec::new();
-    let mut used = Vec::new();
-    for e in meta
+    let user_sgprs = (u32_at(packet, PACKET_RSRC2)? >> 1) & 0x1f;
+    let records = meta
         .get(FSPX_RECORDS..)
         .unwrap_or(&[])
         .as_chunks::<FSPX_RECORD>()
-        .0
-    {
+        .0;
+    let mut layout: Vec<RootParam> = Vec::new();
+    let mut used = Vec::new();
+    for e in records {
         match e[0] {
             0x41 => {}
             0x42 => continue,
@@ -542,6 +543,20 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             slot: e[22],
         };
         let sgprs = match root {
+            RootType::Constants => {
+                // Root constants occupy the user-SGPR interval up to the
+                // next root parameter. The packet supplies the hard upper
+                // bound; descriptor-size metadata is not this interval.
+                let end = records
+                    .iter()
+                    .filter(|next| next[0] == 0x41 && next[21] > u[0])
+                    .map(|next| next[21])
+                    .min()
+                    .unwrap_or(user_sgprs as u8);
+                u32::from(end.checked_sub(u.user_data)
+                    .filter(|span| *span > 0)
+                    .ok_or(Malformed("invalid FSPX constants user-data range"))?)
+            }
             RootType::Table => 1,
             RootType::Descriptor => 2,
             // The code holds its words; no user data.
