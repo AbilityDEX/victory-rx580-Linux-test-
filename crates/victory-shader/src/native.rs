@@ -1256,10 +1256,11 @@ mod tests {
         put32(&mut packet, PACKET_RSRC2, 6 << 1); // six user SGPRs
 
         let mut code = vec![0; 4];
-        put32(&mut code, 0, S_ENDPGM);
+        put32(&mut code, 0, 0xBF81_0000);
         let mut meta = vec![0; FSPX_RECORDS + 2 * FSPX_RECORD];
         put32(&mut meta, 0, 0x403);
-        put32(&mut meta, 4, (meta.len() - 0x14) as u32);
+        let meta_size = (meta.len() - 0x14) as u32;
+        put32(&mut meta, 4, meta_size);
         put32(&mut meta, 8, 1); // code size in dwords
         meta[0x14] = 0x40;
         meta[0x15] = 0;
@@ -1282,7 +1283,8 @@ mod tests {
             put32(&mut blob, at + 8, data.len() as u32);
             blob.extend_from_slice(data);
         }
-        put32(&mut blob, 12, blob.len() as u32);
+        let total_size = blob.len() as u32;
+        put32(&mut blob, 12, total_size);
 
         let program = fspx_program(&blob).unwrap();
         assert_eq!(
