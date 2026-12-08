@@ -382,11 +382,31 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        // Slot 0x1c8's 104-byte record appears to contain a context pointer
+        // followed by six pointer/length pairs. Capture a short prefix of
+        // each pointed-to block before attempting to define its native layout.
+        #[cfg(windows)]
+        let payload_prefixes = description.as_ref().map(|w| {
+            (0..6)
+                .map(|i| {
+                    let at = w[1 + i * 2] as usize;
+                    let size = (w[2 + i * 2] as usize).min(32);
+                    let mut bytes = vec![0u8; size];
+                    (at != 0
+                        && size != 0
+                        && crate::host::read_into(at as *const u8, &mut bytes))
+                    .then_some(bytes)
+                })
+                .collect::<Vec<_>>()
+        });
+        #[cfg(not(windows))]
+        let payload_prefixes = None::<Vec<Option<Vec<u8>>>>;
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
+            payload_prefixes = format_args!("{payload_prefixes:x?}"),
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
