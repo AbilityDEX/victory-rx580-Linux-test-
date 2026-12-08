@@ -54,6 +54,82 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/* Xbox device slot 67 (0x218): DeserializeComputePipelineStateX.
+   The console descriptor carries FSPX pointer/size pairs for kinds 0, 1,
+   6 and 7. Kind 6 is the native GFX10 compute program. */
+#[repr(C)]
+pub(crate) struct NativeComputeHead {
+    root: This,
+    kind0: Bytecode,
+    kind1: Bytecode,
+    kind6: Bytecode,
+    kind7: Bytecode,
+}
+
+fn native_pair(code: &Bytecode) -> Result<Vec<u8>, ()> {
+    const MAX_PART: usize = 16 * 1024 * 1024;
+    if code.code.is_null() || code.size == 0 {
+        return if code.code.is_null() && code.size == 0 { Ok(Vec::new()) } else { Err(()) };
+    }
+    if code.size > MAX_PART {
+        return Err(());
+    }
+    // SAFETY: the Xbox ABI supplies each non-null pointer with its byte size.
+    Ok(unsafe { std::slice::from_raw_parts(code.code, code.size) }.to_vec())
+}
+
+fn native_compute_container(desc: &NativeComputeHead) -> Result<Vec<u8>, ()> {
+    let pairs = [
+        (0u32, native_pair(&desc.kind0)?),
+        (1u32, native_pair(&desc.kind1)?),
+        (6u32, native_pair(&desc.kind6)?),
+        (7u32, native_pair(&desc.kind7)?),
+    ];
+    if pairs.iter().any(|(kind, bytes)| matches!(*kind, 0 | 6 | 7) && bytes.is_empty()) {
+        return Err(());
+    }
+
+    let count = pairs.iter().filter(|(_, bytes)| !bytes.is_empty()).count();
+    let directory = 16usize.checked_add(count.checked_mul(16).ok_or(())?).ok_or(())?;
+    let payload_size = pairs.iter().try_fold(0usize, |n, (_, b)| n.checked_add(b.len()).ok_or(()))?;
+    let payload_len = directory.checked_add(payload_size).ok_or(())?;
+    let payload_total = u32::try_from(payload_len).map_err(|_| ())?;
+
+    let mut payload = Vec::with_capacity(payload_len);
+    payload.extend_from_slice(b"FSPX");
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&(count as u32).to_le_bytes());
+    payload.extend_from_slice(&payload_total.to_le_bytes());
+
+    let mut offset = directory;
+    for (kind, bytes) in &pairs {
+        if bytes.is_empty() { continue; }
+        payload.extend_from_slice(&kind.to_le_bytes());
+        payload.extend_from_slice(&u32::try_from(offset).map_err(|_| ())?.to_le_bytes());
+        payload.extend_from_slice(&u32::try_from(bytes.len()).map_err(|_| ())?.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        offset = offset.checked_add(bytes.len()).ok_or(())?;
+    }
+    for (_, bytes) in &pairs {
+        payload.extend_from_slice(bytes);
+    }
+
+    // One ACCC part containing the assembled FSPX payload.
+    let total = 44usize.checked_add(payload.len()).ok_or(())?;
+    let mut container = Vec::with_capacity(total);
+    container.extend_from_slice(b"DXBC");
+    container.extend_from_slice(&[0; 16]);
+    container.extend_from_slice(&1u16.to_le_bytes());
+    container.extend_from_slice(&0u16.to_le_bytes());
+    container.extend_from_slice(&u32::try_from(total).map_err(|_| ())?.to_le_bytes());
+    container.extend_from_slice(&1u32.to_le_bytes());
+    container.extend_from_slice(&36u32.to_le_bytes());
+    container.extend_from_slice(b"ACCC");
+    container.extend_from_slice(&payload_total.to_le_bytes());
+    container.extend_from_slice(&payload);
+    Ok(container)
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -761,6 +837,33 @@ pub(crate) extern "system" fn create_graphics(
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
         shaders,
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
+}
+
+
+/* Xbox device slot 67 (0x218): DeserializeComputePipelineStateX. */
+pub(crate) extern "system" fn create_compute_fspx(
+    _: This,
+    desc: *const NativeComputeHead,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title supplies the console descriptor for this method.
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let Ok(container) = native_compute_container(desc) else {
+        tracing::warn!("Xbox native compute pipeline has an invalid FSPX descriptor");
+        return E_INVALIDARG;
+    };
+    let shader = shader("compute", &container);
+    tracing::debug!(bytes = container.len(), hash = %shader.hash, "Xbox native compute pipeline");
+    hand_out(
+        vec![shader],
         #[cfg(windows)]
         None,
         iid,
