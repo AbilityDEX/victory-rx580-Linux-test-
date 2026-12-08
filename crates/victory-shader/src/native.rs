@@ -554,7 +554,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
                     .min()
                     .unwrap_or(user_sgprs as u8);
                 u32::from(end.checked_sub(u.user_data)
-                    .filter(|span| *span > 0)
+                    .filter(|span| *span > 0 && u32::from(end) <= user_sgprs)
                     .ok_or(Malformed("invalid FSPX constants user-data range"))?)
             }
             RootType::Table => 1,
