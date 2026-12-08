@@ -1231,6 +1231,84 @@ mod tests {
     }
 
     #[test]
+    fn fspx_root_constants_use_the_next_parameter_as_their_sgpr_bound() {
+        fn put32(data: &mut [u8], at: usize, value: u32) {
+            data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn resource(root: u8, user_data: u8, slot: u8) -> [u8; FSPX_RECORD] {
+            let mut e = [0; FSPX_RECORD];
+            e[0] = 0x41;
+            e[4] = 0; // SRV
+            e[5] = root;
+            e[12..16].copy_from_slice(&1u32.to_le_bytes());
+            e[20] = 4;
+            e[21] = user_data;
+            e[22] = slot;
+            e
+        }
+
+        let mut packet = vec![0; 0x1c];
+        packet[PACKET_THREADS..PACKET_THREADS + 2].copy_from_slice(&8u16.to_le_bytes());
+        packet[PACKET_THREADS + 2..PACKET_THREADS + 4]
+            .copy_from_slice(&1u16.to_le_bytes());
+        packet[PACKET_THREADS + 4..PACKET_THREADS + 6]
+            .copy_from_slice(&1u16.to_le_bytes());
+        put32(&mut packet, PACKET_RSRC2, 6 << 1); // six user SGPRs
+
+        let mut code = vec![0; 4];
+        put32(&mut code, 0, S_ENDPGM);
+        let mut meta = vec![0; FSPX_RECORDS + 2 * FSPX_RECORD];
+        put32(&mut meta, 0, 0x403);
+        put32(&mut meta, 4, (meta.len() - 0x14) as u32);
+        put32(&mut meta, 8, 1); // code size in dwords
+        meta[0x14] = 0x40;
+        meta[0x15] = 0;
+        meta[0x16] = 2;
+        meta[FSPX_RECORDS..FSPX_RECORDS + FSPX_RECORD]
+            .copy_from_slice(&resource(0, 0, 0));
+        meta[FSPX_RECORDS + FSPX_RECORD..]
+            .copy_from_slice(&resource(3, 4, 1));
+
+        let entries = [(FSPX_PACKET, packet), (FSPX_CODE, code), (FSPX_METADATA, meta)];
+        let mut blob = vec![0; FSPX_HEADER + entries.len() * 16];
+        blob[..4].copy_from_slice(b"FSPX");
+        put32(&mut blob, 4, FSPX_VERSION);
+        put32(&mut blob, 8, entries.len() as u32);
+        for (i, (kind, data)) in entries.iter().enumerate() {
+            let at = FSPX_HEADER + i * 16;
+            let offset = blob.len() as u32;
+            put32(&mut blob, at, *kind);
+            put32(&mut blob, at + 4, offset);
+            put32(&mut blob, at + 8, data.len() as u32);
+            blob.extend_from_slice(data);
+        }
+        put32(&mut blob, 12, blob.len() as u32);
+
+        let program = fspx_program(&blob).unwrap();
+        assert_eq!(
+            program.layout,
+            [
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 1,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 1,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn pc_layout_has_none() {
         assert!(native_programs(&[0u8; 64]).unwrap().is_empty());
         assert!(
